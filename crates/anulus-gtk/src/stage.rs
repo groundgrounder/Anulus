@@ -70,6 +70,7 @@ pub struct SessionStage {
     pub widget: gtk4::Box,
     stack: gtk4::Stack,
     empty: adw::StatusPage,
+    first_launch: RefCell<Option<Rc<FirstLaunchControls>>>,
     sessions: RefCell<BTreeMap<String, Rc<ChatSessionView>>>,
 }
 
@@ -101,11 +102,13 @@ impl SessionStage {
             widget,
             stack,
             empty,
+            first_launch: RefCell::new(None),
             sessions: RefCell::new(BTreeMap::new()),
         }
     }
 
     pub fn show_ready(&self) {
+        self.first_launch.borrow_mut().take();
         self.empty.set_icon_name(Some("system-run-symbolic"));
         self.empty.set_title(text(Key::AppTitle));
         self.empty.set_description(Some(text(Key::SelectWorkspace)));
@@ -118,6 +121,7 @@ impl SessionStage {
 
     #[cfg(test)]
     pub fn show_config_missing(&self, detail: &str) {
+        self.first_launch.borrow_mut().take();
         let safe_detail = crate::worker::sanitize_config_error(detail.to_owned());
         self.empty.set_icon_name(Some("dialog-warning-symbolic"));
         self.empty.set_title(text(Key::ConfigErrorTitle));
@@ -193,9 +197,12 @@ impl SessionStage {
 
         let on_submit = Rc::new(on_submit);
         let submit = {
-            let controls = controls.clone();
+            let weak = Rc::downgrade(&controls);
             let on_submit = on_submit.clone();
             Rc::new(move || {
+                let Some(controls) = weak.upgrade() else {
+                    return;
+                };
                 if controls.submitting.get() {
                     return;
                 }
@@ -206,7 +213,7 @@ impl SessionStage {
                 }
                 controls.clear_error();
                 controls.set_busy(true);
-                on_submit(path, controls.clone());
+                on_submit(path, controls);
             })
         };
 
@@ -229,10 +236,12 @@ impl SessionStage {
             });
         }
         {
-            let choose_controls = controls.clone();
+            let weak = Rc::downgrade(&controls);
             controls.choose_btn.connect_clicked(move |_| {
-                if !choose_controls.submitting.get() {
-                    on_choose_folder(choose_controls.clone());
+                if let Some(controls) = weak.upgrade()
+                    && !controls.submitting.get()
+                {
+                    on_choose_folder(controls);
                 }
             });
         }
@@ -240,6 +249,7 @@ impl SessionStage {
         clamp.set_child(Some(&body));
         self.empty.set_child(Some(&clamp));
         self.stack.set_visible_child_name("welcome");
+        *self.first_launch.borrow_mut() = Some(controls.clone());
         controls
     }
 
@@ -251,6 +261,7 @@ impl SessionStage {
         detail: &str,
         on_reload: impl Fn() + 'static,
     ) {
+        self.first_launch.borrow_mut().take();
         let safe_detail = crate::worker::sanitize_config_error(detail.to_owned());
         self.empty.set_icon_name(Some("dialog-warning-symbolic"));
         self.empty.set_title(text(Key::ConfigErrorTitle));
@@ -489,6 +500,7 @@ impl SessionStage {
     }
 
     pub fn teardown_after_flush(&self) {
+        self.first_launch.borrow_mut().take();
         let views: Vec<Rc<ChatSessionView>> = std::mem::take(&mut *self.sessions.borrow_mut())
             .into_values()
             .collect();

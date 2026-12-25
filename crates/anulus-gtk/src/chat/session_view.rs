@@ -234,6 +234,7 @@ pub struct ChatSessionView {
     session_state: Cell<SessionState>,
     live_stream_state: Cell<LiveStreamState>,
     exited: Cell<bool>,
+    torn_down: Cell<bool>,
     abnormal_exit: Cell<bool>,
     had_retryable_error: Cell<bool>,
     restored_history: Cell<bool>,
@@ -651,6 +652,7 @@ impl ChatSessionView {
             session_state: Cell::new(SessionState::Starting),
             live_stream_state: Cell::new(LiveStreamState::None),
             exited: Cell::new(false),
+            torn_down: Cell::new(false),
             abnormal_exit: Cell::new(false),
             had_retryable_error: Cell::new(false),
             restored_history: Cell::new(false),
@@ -704,6 +706,9 @@ impl ChatSessionView {
             #[weak]
             view,
             move |_| {
+                if view.torn_down.get() {
+                    return;
+                }
                 if let Some(external_id) = view.engine_session_id.borrow().clone() {
                     (view.callbacks.on_resume)(external_id);
                 }
@@ -817,6 +822,9 @@ impl ChatSessionView {
             #[weak(rename_to = this)]
             self,
             move |adj| {
+                if this.torn_down.get() {
+                    return;
+                }
                 let width = (adj.page_size().min(820.0) - 40.0).max(240.0);
                 if adj.page_size() <= 160.0 {
                     return;
@@ -835,6 +843,9 @@ impl ChatSessionView {
                         this,
                         move || {
                             this.resize_source.borrow_mut().take();
+                            if this.torn_down.get() {
+                                return;
+                            }
                             let latest = this.content_width.get();
                             let restored = this.restored_cards.borrow().clone();
                             let turns: Vec<Rc<AssistantTurnCard>> =
@@ -872,6 +883,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |loaded: Option<BootstrapData>| {
+                    if this.torn_down.get() || this.exited.get() {
+                        return;
+                    }
                     if let Some((parsed_transcript, (history, receiver), pending_inputs)) = loaded {
                         if let Some(parsed) = parsed_transcript {
                             this.restore_parsed_transcript(parsed);
@@ -986,12 +1000,23 @@ impl ChatSessionView {
         if let Some(old) = self.poll_source.borrow_mut().take() {
             old.remove();
         }
+        if self.torn_down.get() || self.exited.get() {
+            return;
+        }
         let weak = Rc::downgrade(self);
         let source = glib::timeout_add_local(Duration::from_millis(20), move || {
             let Some(this) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
+            if this.torn_down.get() {
+                this.poll_source.borrow_mut().take();
+                return glib::ControlFlow::Break;
+            }
             for _ in 0..64 {
+                if this.torn_down.get() {
+                    this.poll_source.borrow_mut().take();
+                    return glib::ControlFlow::Break;
+                }
                 match receiver.try_recv() {
                     Ok(event) => this.apply_event(event),
                     Err(TryRecvError::Empty) => break,
@@ -1121,7 +1146,10 @@ impl ChatSessionView {
     }
 
     fn maybe_load_acp_replay(self: &Rc<Self>) {
-        if self.restored_history.get() || self.acp_replay_checked.replace(true) {
+        if self.torn_down.get()
+            || self.restored_history.get()
+            || self.acp_replay_checked.replace(true)
+        {
             return;
         }
         let id = self.session_id.clone();
@@ -1131,6 +1159,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |replayed: Vec<ReplayedEntry>| {
+                    if this.torn_down.get() {
+                        return;
+                    }
                     if !replayed.is_empty() {
                         this.apply_acp_replay(&replayed);
                     }
@@ -1140,6 +1171,9 @@ impl ChatSessionView {
     }
 
     fn refresh_controls_from_host(self: &Rc<Self>, trigger_restore: bool) {
+        if self.torn_down.get() {
+            return;
+        }
         let id = self.session_id.clone();
         self.worker.call(
             move |state| state.session_controls(&id),
@@ -1147,6 +1181,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |controls| {
+                    if this.torn_down.get() {
+                        return;
+                    }
                     if let Some(controls) = controls {
                         this.apply_controls(controls, trigger_restore);
                     } else if trigger_restore {
@@ -1200,7 +1237,8 @@ impl ChatSessionView {
     }
 
     pub fn maybe_restore_preferred_controls(self: &Rc<Self>) {
-        if self.exited.get()
+        if self.torn_down.get()
+            || self.exited.get()
             || self.is_dispatched_job.get()
             || self.user_selected_controls.get()
             || self.applied_engine_prefs.get()
@@ -1309,7 +1347,7 @@ impl ChatSessionView {
                     self,
                     move |result| {
                         this.restoring_prefs_in_flight.set(false);
-                        if this.exited.get() {
+                        if this.torn_down.get() || this.exited.get() {
                             return;
                         }
                         match result {
@@ -1352,7 +1390,7 @@ impl ChatSessionView {
                     self,
                     move |result| {
                         this.restoring_prefs_in_flight.set(false);
-                        if this.exited.get() {
+                        if this.torn_down.get() || this.exited.get() {
                             return;
                         }
                         match result {
@@ -1938,15 +1976,23 @@ impl ChatSessionView {
     }
 
     fn withdraw_queued_turn(self: &Rc<Self>, queued_id: u64) {
+        if self.torn_down.get() || self.exited.get() {
+            return;
+        }
         let id = self.session_id.clone();
         self.worker.call::<Outcome<Option<String>>>(
             move |state| state.cancel_queued_turn(&id, queued_id),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(outcome) => this.handle_withdraw_result(queued_id, outcome),
-                    Err(error) => this.show_host_error(&error),
+                move |result| {
+                    if this.torn_down.get() || this.exited.get() {
+                        return;
+                    }
+                    match result {
+                        Ok(outcome) => this.handle_withdraw_result(queued_id, outcome),
+                        Err(error) => this.show_host_error(&error),
+                    }
                 }
             ),
         );
@@ -2049,7 +2095,7 @@ impl ChatSessionView {
     }
 
     fn trigger_retry(&self) {
-        if self.is_dispatched_job.get() {
+        if self.torn_down.get() || self.is_dispatched_job.get() {
             return;
         }
         let target = RetryTarget {
@@ -2061,6 +2107,9 @@ impl ChatSessionView {
     }
 
     pub fn sync_overview(self: &Rc<Self>, session: &SessionOverview) {
+        if self.torn_down.get() {
+            return;
+        }
         if !session.engine.trim().is_empty() && *self.engine.borrow() != session.engine {
             *self.engine.borrow_mut() = session.engine.clone();
         }
@@ -2269,7 +2318,8 @@ impl ChatSessionView {
     }
 
     pub fn select_model(self: &Rc<Self>, model_id: String) {
-        if self.exited.get()
+        if self.torn_down.get()
+            || self.exited.get()
             || self.is_busy()
             || self.control_selection_in_flight.get()
             || self.restoring_prefs_in_flight.get()
@@ -2293,7 +2343,7 @@ impl ChatSessionView {
                 self,
                 move |result| {
                     this.control_selection_in_flight.set(false);
-                    if this.exited.get() {
+                    if this.torn_down.get() || this.exited.get() {
                         return;
                     }
                     match result {
@@ -2343,7 +2393,8 @@ impl ChatSessionView {
     }
 
     pub fn select_thought_level(self: &Rc<Self>, level_id: String) {
-        if self.exited.get()
+        if self.torn_down.get()
+            || self.exited.get()
             || self.is_busy()
             || self.control_selection_in_flight.get()
             || self.restoring_prefs_in_flight.get()
@@ -2367,7 +2418,7 @@ impl ChatSessionView {
                 self,
                 move |result| {
                     this.control_selection_in_flight.set(false);
-                    if this.exited.get() {
+                    if this.torn_down.get() || this.exited.get() {
                         return;
                     }
                     match result {
@@ -2417,7 +2468,7 @@ impl ChatSessionView {
     }
 
     pub fn select_permission_mode(self: &Rc<Self>, mode: ProtocolPermissionMode) {
-        if self.exited.get() || self.permission_locked.get() {
+        if self.torn_down.get() || self.exited.get() || self.permission_locked.get() {
             return;
         }
         if mode == ProtocolPermissionMode::Interactive && !self.can_switch_permission_live.get() {
@@ -2445,7 +2496,7 @@ impl ChatSessionView {
     }
 
     fn pump_permission_queue(self: &Rc<Self>) {
-        if self.exited.get() || self.permission_in_flight.get() {
+        if self.torn_down.get() || self.exited.get() || self.permission_in_flight.get() {
             return;
         }
         let Some(next_mode) = self.pending_permission_modes.borrow_mut().pop_front() else {
@@ -2476,7 +2527,7 @@ impl ChatSessionView {
                 self,
                 move |result| {
                     this.permission_in_flight.set(false);
-                    if this.exited.get() {
+                    if this.torn_down.get() || this.exited.get() {
                         this.pending_permission_modes.borrow_mut().clear();
                         return;
                     }
@@ -2523,6 +2574,9 @@ impl ChatSessionView {
     }
 
     fn submit_turn(self: &Rc<Self>, draft: SubmittedDraft) {
+        if self.torn_down.get() {
+            return;
+        }
         if self.exited.get() {
             self.handle_submit_rejected_at(
                 &draft.raw,
@@ -2565,6 +2619,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    if this.torn_down.get() {
+                        return;
+                    }
                     if let Err(error) = result {
                         this.handle_submit_rejected_at(&raw, Some(edit_generation), &error);
                     }
@@ -2574,7 +2631,7 @@ impl ChatSessionView {
     }
 
     fn drain_pending_submits(self: &Rc<Self>) {
-        if self.exited.get() || self.has_blocking_control_rpc() {
+        if self.torn_down.get() || self.exited.get() || self.has_blocking_control_rpc() {
             return;
         }
         loop {
@@ -2630,6 +2687,9 @@ impl ChatSessionView {
     }
 
     fn cancel_turn(self: &Rc<Self>) {
+        if self.torn_down.get() || self.exited.get() {
+            return;
+        }
         let backend_active = matches!(
             self.session_state.get(),
             SessionState::Running | SessionState::AwaitingApproval
@@ -2660,6 +2720,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    if this.torn_down.get() {
+                        return;
+                    }
                     if let Err(error) = result {
                         this.show_host_error(&error);
                     }
@@ -2669,6 +2732,9 @@ impl ChatSessionView {
     }
 
     fn decide_approval(self: &Rc<Self>, approval_id: ApprovalId, decision: ApprovalDecision) {
+        if self.torn_down.get() || self.exited.get() {
+            return;
+        }
         let id = self.session_id.clone();
         self.worker.call::<Outcome<()>>(
             move |state| {
@@ -2681,6 +2747,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    if this.torn_down.get() {
+                        return;
+                    }
                     if let Err(error) = result {
                         this.show_host_error(&error);
                     }
@@ -2695,7 +2764,10 @@ impl ChatSessionView {
         answers: Vec<UserInputAnswer>,
         redacted_summary: String,
     ) {
-        if !self.pending_user_inputs.borrow().contains_key(&req_id) {
+        if self.torn_down.get()
+            || self.exited.get()
+            || !self.pending_user_inputs.borrow().contains_key(&req_id)
+        {
             return;
         }
         self.pending_user_input_summaries
@@ -2714,6 +2786,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    if this.torn_down.get() || this.exited.get() {
+                        return;
+                    }
                     if let Err(error) = result {
                         this.pending_user_input_summaries
                             .borrow_mut()
@@ -2738,7 +2813,10 @@ impl ChatSessionView {
     }
 
     fn decline_user_input(self: &Rc<Self>, req_id: UserInputId) {
-        if !self.pending_user_inputs.borrow().contains_key(&req_id) {
+        if self.torn_down.get()
+            || self.exited.get()
+            || !self.pending_user_inputs.borrow().contains_key(&req_id)
+        {
             return;
         }
         self.pending_user_input_summaries
@@ -2757,6 +2835,9 @@ impl ChatSessionView {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
+                    if this.torn_down.get() || this.exited.get() {
+                        return;
+                    }
                     if let Err(error) = result
                         && this.pending_user_inputs.borrow().contains_key(&req_id)
                     {
@@ -2875,6 +2956,9 @@ impl ChatSessionView {
     }
 
     fn persist_transcript(self: &Rc<Self>) {
+        if self.torn_down.get() {
+            return;
+        }
         let Some((id, save_version, json)) = self.transcript_save_payload() else {
             return;
         };
@@ -2883,15 +2967,20 @@ impl ChatSessionView {
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(Some(truncated)) => {
-                        this.mark_transcript_saved(save_version);
-                        if truncated {
-                            this.truncated_strip.set_visible(true);
-                        }
+                move |result| {
+                    if this.torn_down.get() {
+                        return;
                     }
-                    Ok(None) => {}
-                    Err(error) => this.handle_transcript_save_error(&error),
+                    match result {
+                        Ok(Some(truncated)) => {
+                            this.mark_transcript_saved(save_version);
+                            if truncated {
+                                this.truncated_strip.set_visible(true);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => this.handle_transcript_save_error(&error),
+                    }
                 }
             ),
         );
@@ -2928,6 +3017,9 @@ impl ChatSessionView {
     }
 
     fn force_scroll_to_bottom(self: &Rc<Self>) {
+        if self.torn_down.get() {
+            return;
+        }
         self.pending_user_input_anchor.borrow_mut().take();
         self.bottom_tracking.borrow_mut().on_force_bottom();
         self.scroll_to_bottom_if_sticky();
@@ -2941,6 +3033,9 @@ impl ChatSessionView {
                 self,
                 move || {
                     this.scroll_confirm_source.borrow_mut().take();
+                    if this.torn_down.get() {
+                        return;
+                    }
                     this.scroll_to_bottom_if_sticky();
                 }
             ),
@@ -2949,7 +3044,10 @@ impl ChatSessionView {
     }
 
     fn scroll_to_bottom_if_sticky(self: &Rc<Self>) {
-        if !self.bottom_tracking.borrow().is_sticky() || self.scroll_pending.replace(true) {
+        if self.torn_down.get()
+            || !self.bottom_tracking.borrow().is_sticky()
+            || self.scroll_pending.replace(true)
+        {
             return;
         }
         glib::idle_add_local_once(glib::clone!(
@@ -2957,7 +3055,7 @@ impl ChatSessionView {
             self,
             move || {
                 this.scroll_pending.set(false);
-                if !this.bottom_tracking.borrow().is_sticky() {
+                if this.torn_down.get() || !this.bottom_tracking.borrow().is_sticky() {
                     return;
                 }
                 let adj = this.scroll.vadjustment();
@@ -3082,6 +3180,7 @@ impl ChatSessionView {
     }
 
     pub fn teardown_resources(&self) {
+        self.torn_down.set(true);
         self.composer.popdown_all();
         if let Some(source) = self.poll_source.borrow_mut().take() {
             source.remove();

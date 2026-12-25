@@ -281,6 +281,8 @@ pub(crate) struct SettingsController {
     configured_rows: RefCell<BTreeMap<u64, ConfiguredRowWidgets>>,
     syncing_form: Cell<bool>,
     probe_generation: Cell<u64>,
+    reload_generation: Cell<u64>,
+    discover_generation: Cell<u64>,
     checking_external: Cell<bool>,
     saving: Cell<bool>,
     closed: Cell<bool>,
@@ -979,6 +981,8 @@ fn present_window(
         configured_rows: RefCell::new(BTreeMap::new()),
         syncing_form: Cell::new(false),
         probe_generation: Cell::new(0),
+        reload_generation: Cell::new(0),
+        discover_generation: Cell::new(0),
         checking_external: Cell::new(false),
         saving: Cell::new(false),
         closed: Cell::new(false),
@@ -1240,6 +1244,10 @@ impl SettingsController {
         self.closed.set(true);
         self.probe_generation
             .set(self.probe_generation.get().wrapping_add(1));
+        self.reload_generation
+            .set(self.reload_generation.get().wrapping_add(1));
+        self.discover_generation
+            .set(self.discover_generation.get().wrapping_add(1));
         self.catalog_probe_generations.borrow_mut().clear();
         self.probing_drafts.borrow_mut().clear();
         self.invalidate_all_connection_probes(true);
@@ -1314,6 +1322,7 @@ impl SettingsController {
                     return;
                 }
                 this.invalidate_all_connection_probes(false);
+                this.invalidate_all_catalog_probes();
                 this.clear_footer_error();
             }
         ));
@@ -1335,6 +1344,7 @@ impl SettingsController {
                     return;
                 }
                 this.invalidate_all_connection_probes(false);
+                this.invalidate_all_catalog_probes();
                 this.clear_footer_error();
             }
         ));
@@ -1460,6 +1470,7 @@ impl SettingsController {
                     }
                 }
                 this.invalidate_connection_probe(key, false);
+                this.invalidate_catalog_probe(key);
                 this.sync_selected_summary();
                 this.sync_id_validation_style();
                 this.sync_catalog_card();
@@ -1490,6 +1501,7 @@ impl SettingsController {
                     }
                 }
                 this.invalidate_connection_probe(key, false);
+                this.invalidate_catalog_probe(key);
                 this.sync_protocol_dependent_controls();
                 this.sync_selected_summary();
                 this.clear_footer_error();
@@ -1514,6 +1526,7 @@ impl SettingsController {
                     }
                 }
                 this.invalidate_connection_probe(key, false);
+                this.invalidate_catalog_probe(key);
                 this.sync_selected_summary();
                 this.refresh_discovered_list();
                 this.trigger_command_probe(value);
@@ -1546,6 +1559,7 @@ impl SettingsController {
                     }
                 }
                 this.invalidate_connection_probe(key, false);
+                this.invalidate_catalog_probe(key);
                 this.clear_footer_error();
             }
         ));
@@ -1570,6 +1584,7 @@ impl SettingsController {
                     }
                 }
                 drop(drafts);
+                this.invalidate_catalog_probe(key);
                 this.clear_footer_error();
             }
         ));
@@ -1592,6 +1607,7 @@ impl SettingsController {
                     }
                 }
                 this.invalidate_connection_probe(key, false);
+                this.invalidate_catalog_probe(key);
                 this.sync_env_summary();
                 this.clear_footer_error();
             }
@@ -1615,6 +1631,7 @@ impl SettingsController {
                     }
                 }
                 this.invalidate_connection_probe(key, false);
+                this.invalidate_catalog_probe(key);
                 this.sync_env_summary();
                 this.clear_footer_error();
             }
@@ -1681,9 +1698,11 @@ impl SettingsController {
     }
 
     pub(crate) fn reload_from_disk(self: &Rc<Self>) {
-        if self.config_path.as_os_str().is_empty() || self.saving.get() {
+        if self.closed.get() || self.config_path.as_os_str().is_empty() || self.saving.get() {
             return;
         }
+        let generation = self.reload_generation.get().wrapping_add(1);
+        self.reload_generation.set(generation);
         let path = self.config_path.clone();
         self.worker.call::<Outcome<(SettingsSnapshot, Choices)>>(
             move |state| {
@@ -1714,19 +1733,30 @@ impl SettingsController {
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok((snapshot, choices)) => {
-                        this.apply_reloaded_snapshot(snapshot);
-                        if let Some(on_reloaded) = this.on_reloaded.as_ref() {
-                            on_reloaded(choices);
-                        }
+                move |result| {
+                    if this.closed.get()
+                        || this.saving.get()
+                        || this.reload_generation.get() != generation
+                    {
+                        return;
                     }
-                    Err(detail) => {
-                        let localized = localize_host_error_with_filter(
-                            &detail,
-                            this.worker.output_filter().as_deref(),
-                        );
-                        this.show_footer_error_text(localized.message, &localized.technical_detail);
+                    match result {
+                        Ok((snapshot, choices)) => {
+                            this.apply_reloaded_snapshot(snapshot);
+                            if let Some(on_reloaded) = this.on_reloaded.as_ref() {
+                                on_reloaded(choices);
+                            }
+                        }
+                        Err(detail) => {
+                            let localized = localize_host_error_with_filter(
+                                &detail,
+                                this.worker.output_filter().as_deref(),
+                            );
+                            this.show_footer_error_text(
+                                localized.message,
+                                &localized.technical_detail,
+                            );
+                        }
                     }
                 }
             ),
@@ -1783,6 +1813,8 @@ impl SettingsController {
         self.probing_drafts.borrow_mut().clear();
         self.catalog_errors.borrow_mut().clear();
         self.catalog_probe_generations.borrow_mut().clear();
+        self.discover_generation
+            .set(self.discover_generation.get().wrapping_add(1));
         self.invalidate_all_connection_probes(true);
         self.worker.call(
             |state| {
@@ -2348,12 +2380,20 @@ impl SettingsController {
     }
 
     pub(crate) fn rescan_discovered(self: &Rc<Self>) {
+        if self.closed.get() {
+            return;
+        }
+        let generation = self.discover_generation.get().wrapping_add(1);
+        self.discover_generation.set(generation);
         self.worker.call::<Vec<DiscoveredProtocolAgent>>(
             |state| anulus_core::discover_protocol_agents(state.resolved_path_env()),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |agents| {
+                    if this.closed.get() || this.discover_generation.get() != generation {
+                        return;
+                    }
                     this.set_discovered_agents(agents);
                 }
             ),
@@ -2841,6 +2881,32 @@ impl SettingsController {
         let next = self.catalog_probe_seq.get().saturating_add(1);
         self.catalog_probe_seq.set(next);
         next
+    }
+
+    fn invalidate_catalog_probe(&self, draft_key: u64) {
+        let next_gen = self.next_catalog_probe_generation();
+        self.catalog_probe_generations
+            .borrow_mut()
+            .insert(draft_key, next_gen);
+        let was_probing = self.probing_drafts.borrow_mut().remove(&draft_key);
+        let had_error = self
+            .catalog_errors
+            .borrow_mut()
+            .remove(&draft_key)
+            .is_some();
+        if (was_probing || had_error) && self.selected_key.get() == Some(draft_key) {
+            self.sync_catalog_card();
+        }
+    }
+
+    fn invalidate_all_catalog_probes(&self) {
+        let mut keys = BTreeSet::new();
+        keys.extend(self.probing_drafts.borrow().iter().copied());
+        keys.extend(self.catalog_errors.borrow().keys().copied());
+        keys.extend(self.catalog_probe_generations.borrow().keys().copied());
+        for key in keys {
+            self.invalidate_catalog_probe(key);
+        }
     }
 
     fn sync_catalog_card(&self) {
@@ -3984,6 +4050,8 @@ impl SettingsController {
         if self.saving.replace(true) {
             return;
         }
+        self.reload_generation
+            .set(self.reload_generation.get().wrapping_add(1));
         self.save_btn.set_sensitive(false);
         self.clear_footer_error();
         let submission = self.submission();

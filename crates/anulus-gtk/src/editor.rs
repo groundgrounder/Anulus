@@ -89,7 +89,7 @@ struct Entry {
 pub struct Editor {
     pub widget: adw::ToolbarView,
     worker: Worker,
-    window: gtk4::Widget,
+    window: glib::WeakRef<gtk4::Widget>,
     stack: gtk4::Stack,
     mode_stack: gtk4::Stack,
     preview_host: gtk4::Box,
@@ -120,9 +120,11 @@ pub struct Editor {
     edit_version: Cell<u64>,
     preview_gen: Cell<u64>,
     tree_revision: Cell<u64>,
+    root_load_gen: Rc<Cell<u64>>,
     watching: Cell<bool>,
     applying: Cell<bool>,
     poll_source: RefCell<Option<glib::SourceId>>,
+    highlight_source: RefCell<Option<glib::SourceId>>,
 }
 
 impl Editor {
@@ -272,7 +274,7 @@ impl Editor {
         let editor = Rc::new(Self {
             widget,
             worker: worker.clone(),
-            window: window.clone().upcast(),
+            window: window.upcast_ref::<gtk4::Widget>().downgrade(),
             stack,
             mode_stack,
             preview_host,
@@ -303,9 +305,11 @@ impl Editor {
             edit_version: Cell::new(0),
             preview_gen: Cell::new(0),
             tree_revision: Cell::new(0),
+            root_load_gen: Rc::new(Cell::new(0)),
             watching: Cell::new(false),
             applying: Cell::new(false),
             poll_source: RefCell::new(None),
+            highlight_source: RefCell::new(None),
         });
         editor.controls(false, false, false);
         editor.listing.append(&centered_message(Key::SelectFile));
@@ -418,7 +422,6 @@ impl Editor {
                 }
             }
         ));
-        let highlighting = Rc::new(RefCell::new(None::<glib::SourceId>));
         self.buffer.connect_changed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -431,7 +434,7 @@ impl Editor {
                 this.save.set_sensitive(true);
                 this.save.set_tooltip_text(Some(text(Key::SaveBtn)));
                 this.update_header();
-                if let Some(old) = highlighting.borrow_mut().take() {
+                if let Some(old) = this.highlight_source.borrow_mut().take() {
                     old.remove();
                 }
                 let source = glib::timeout_add_local_once(
@@ -439,15 +442,13 @@ impl Editor {
                     glib::clone!(
                         #[weak]
                         this,
-                        #[strong]
-                        highlighting,
                         move || {
-                            highlighting.borrow_mut().take();
+                            this.highlight_source.borrow_mut().take();
                             this.highlight();
                         }
                     ),
                 );
-                *highlighting.borrow_mut() = Some(source);
+                *this.highlight_source.borrow_mut() = Some(source);
             }
         ));
         let keys = gtk4::EventControllerKey::new();
@@ -488,11 +489,20 @@ impl Editor {
             #[weak(rename_to = this)]
             self,
             move |_| {
-                if let Some(source) = this.poll_source.borrow_mut().take() {
-                    source.remove();
-                }
+                this.cancel_timers();
             }
         ));
+    }
+
+    fn cancel_timers(&self) {
+        let poll = self.poll_source.borrow_mut().take();
+        if let Some(source) = poll {
+            source.remove();
+        }
+        let highlight = self.highlight_source.borrow_mut().take();
+        if let Some(source) = highlight {
+            source.remove();
+        }
     }
 
     pub fn set_callbacks(&self, callbacks: EditorCallbacks) {
@@ -564,8 +574,11 @@ impl Editor {
             next(self);
             return;
         }
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
         let dialog = super::window::question(
-            &self.window,
+            &window,
             Key::DiscardTitle,
             Key::DiscardMessage,
             Key::DiscardBtn,
@@ -848,14 +861,23 @@ impl Editor {
     fn browse(self: &Rc<Self>, dir: PathBuf) {
         self.show_tree();
         self.tree_revision.set(self.tree_revision.get() + 1);
-        self.load_directory(dir, &self.listing);
+        self.load_directory(dir, &self.listing, &self.root_load_gen, false);
     }
 
-    fn load_directory(self: &Rc<Self>, dir: PathBuf, target: &gtk4::Box) {
+    fn load_directory(
+        self: &Rc<Self>,
+        dir: PathBuf,
+        target: &gtk4::Box,
+        node_gen: &Rc<Cell<u64>>,
+        require_visible: bool,
+    ) {
         self.dismiss_context_popover();
         super::window::clear(target);
         target.append(&centered_message(Key::Loading));
         let revision = self.tree_revision.get();
+        let expected_node_gen = node_gen.get().wrapping_add(1);
+        node_gen.set(expected_node_gen);
+        let node_gen = node_gen.clone();
         self.worker.call::<Outcome<Vec<Entry>>>(
             move |_| read_directory(&dir).map_err(problem),
             glib::clone!(
@@ -864,7 +886,10 @@ impl Editor {
                 #[weak]
                 target,
                 move |result| {
-                    if this.tree_revision.get() != revision {
+                    if this.tree_revision.get() != revision
+                        || node_gen.get() != expected_node_gen
+                        || (require_visible && !target.is_visible())
+                    {
                         return;
                     }
                     this.dismiss_context_popover();
@@ -928,6 +953,7 @@ impl Editor {
             children.add_css_class("folder-children");
             children.set_visible(false);
             branch.append(&children);
+            let node_gen = Rc::new(Cell::new(0u64));
             row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -946,7 +972,9 @@ impl Editor {
                         "pan-end-symbolic"
                     }));
                     if expanded {
-                        this.load_directory(entry.path.clone(), &children);
+                        this.load_directory(entry.path.clone(), &children, &node_gen, true);
+                    } else {
+                        node_gen.set(node_gen.get().wrapping_add(1));
                     }
                 }
             ));
@@ -1151,7 +1179,11 @@ impl Editor {
     }
 
     fn reveal_with_file_launcher(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
-        let parent_win = self.window.root().and_downcast::<gtk4::Window>();
+        let parent_win = self
+            .window
+            .upgrade()
+            .and_then(|w| w.root())
+            .and_downcast::<gtk4::Window>();
         let fallback_dir = if is_dir {
             path.clone()
         } else {
@@ -1166,7 +1198,11 @@ impl Editor {
                 self,
                 move |result| {
                     if result.is_err() {
-                        let fallback_win = this.window.root().and_downcast::<gtk4::Window>();
+                        let fallback_win = this
+                            .window
+                            .upgrade()
+                            .and_then(|w| w.root())
+                            .and_downcast::<gtk4::Window>();
                         let fallback_launcher =
                             gtk4::FileLauncher::new(Some(&gio::File::for_path(&fallback_dir)));
                         fallback_launcher.launch(
@@ -1694,7 +1730,9 @@ impl Editor {
     }
 
     fn error(&self, title: Key, detail: &str) {
-        super::window::alert(&self.window, title, Some(detail));
+        if let Some(window) = self.window.upgrade() {
+            super::window::alert(&window, title, Some(detail));
+        }
     }
 
     fn external_open(self: &Rc<Self>) {
@@ -1737,8 +1775,13 @@ impl Editor {
 
     fn launch_system_file(self: &Rc<Self>, path: PathBuf) {
         let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(path)));
+        let parent_win = self
+            .window
+            .upgrade()
+            .and_then(|w| w.root())
+            .and_downcast::<gtk4::Window>();
         launcher.launch(
-            self.window.root().and_downcast::<gtk4::Window>().as_ref(),
+            parent_win.as_ref(),
             gio::Cancellable::NONE,
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -1849,6 +1892,17 @@ impl Editor {
     #[cfg(test)]
     pub fn test_document_path(&self) -> Option<PathBuf> {
         self.document.borrow().as_ref().map(|doc| doc.path.clone())
+    }
+
+    #[cfg(test)]
+    pub fn test_listing(&self) -> &gtk4::Box {
+        &self.listing
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.cancel_timers();
     }
 }
 

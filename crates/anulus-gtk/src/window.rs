@@ -240,6 +240,7 @@ pub struct Window {
     refreshing: Cell<bool>,
     refresh_pending: Cell<bool>,
     refresh_generation: Cell<u64>,
+    config_reload_gen: Cell<u64>,
     refresh_source: RefCell<Option<glib::SourceId>>,
     closing: Cell<bool>,
     single_instance: bool,
@@ -409,6 +410,7 @@ impl Window {
             refreshing: Cell::new(false),
             refresh_pending: Cell::new(false),
             refresh_generation: Cell::new(0),
+            config_reload_gen: Cell::new(0),
             refresh_source: RefCell::new(None),
             closing: Cell::new(false),
             single_instance,
@@ -497,6 +499,8 @@ impl Window {
     }
 
     pub(crate) fn start_host(self: &Rc<Self>) {
+        self.config_reload_gen
+            .set(self.config_reload_gen.get().wrapping_add(1));
         let config_path = self.config_path.borrow().clone();
         let home = self.home.clone();
         self.worker.call::<StartupOutcome>(
@@ -536,6 +540,8 @@ impl Window {
     }
 
     pub(crate) fn finish_host_start(self: &Rc<Self>, choices: Choices) {
+        self.config_reload_gen
+            .set(self.config_reload_gen.get().wrapping_add(1));
         *self.choices.borrow_mut() = Some(choices);
         self.stage.show_ready();
         self.render_context();
@@ -802,13 +808,15 @@ impl Window {
         if self.closing.get() {
             return;
         }
+        let generation = self.config_reload_gen.get().wrapping_add(1);
+        self.config_reload_gen.set(generation);
         self.worker.call::<Outcome<Choices>>(
             |state| state.reload_config(),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
-                    if this.closing.get() {
+                    if this.closing.get() || this.config_reload_gen.get() != generation {
                         return;
                     }
                     match result {
@@ -959,6 +967,8 @@ impl Window {
     }
 
     pub fn refresh_choices(self: &Rc<Self>, next: Choices) {
+        self.config_reload_gen
+            .set(self.config_reload_gen.get().wrapping_add(1));
         *self.choices.borrow_mut() = Some(next);
         self.stage.refresh_controls_display();
         self.refresh();
@@ -2844,10 +2854,16 @@ impl Window {
             dialog,
             #[strong]
             submitted,
-            #[strong]
+            #[weak]
             session_name,
-            #[strong]
+            #[weak]
+            engine,
+            #[weak]
             model,
+            #[weak]
+            proxy,
+            #[weak]
+            permission,
             move || {
                 let Some(chosen_engine) = engines
                     .get(engine.selected() as usize)

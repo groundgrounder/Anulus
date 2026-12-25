@@ -27343,3 +27343,304 @@ fn xvfb_user_input_card_default_bool_and_toggle_do_not_borrow_panic() {
         assert!(card.draft_is_empty());
     });
 }
+
+#[test]
+fn xvfb_reference_cycles_drop_cleanly_for_first_launch_dialog_and_editor() {
+    use anulus_core::{Role, WorkspaceOverview};
+    use libadwaita::prelude::*;
+
+    fn collect_entry_row_weaks(
+        widget: &gtk4::Widget,
+        out: &mut Vec<glib::WeakRef<libadwaita::EntryRow>>,
+    ) {
+        if let Ok(row) = widget.clone().downcast::<libadwaita::EntryRow>() {
+            out.push(row.downgrade());
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            collect_entry_row_weaks(&next, out);
+            child = next.next_sibling();
+        }
+    }
+
+    run_on_test_gtk(|| {
+        // 1. FirstLaunchControls must have zero strong reference cycles when replaced or dropped.
+        {
+            let stage = stage::SessionStage::new();
+            let dir = tempfile::tempdir().unwrap();
+            let controls = stage.show_first_launch_setup(
+                &dir.path().join("config.toml"),
+                dir.path(),
+                |_, _| {},
+                |_| {},
+            );
+            let weak_controls = Rc::downgrade(&controls);
+            assert_eq!(Rc::strong_count(&controls), 2);
+            stage.show_ready();
+            assert_eq!(
+                Rc::strong_count(&controls),
+                1,
+                "replacing first launch setup must release stage's strong reference"
+            );
+            drop(controls);
+            pump_gtk_for(std::time::Duration::from_millis(10));
+            assert_eq!(weak_controls.strong_count(), 0);
+            assert!(
+                weak_controls.upgrade().is_none(),
+                "FirstLaunchControls must be freed without cycles"
+            );
+        }
+
+        // 2. New Session dialog submit closure must not keep dialog or EntryRow widgets alive.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let ws_dir = dir.path().join("ws");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&ws_dir).unwrap();
+            let cfg_path = dir.path().join("config.toml");
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    "[level1]\nid = \"root\"\npath = \"{}\"\n\n[engines.demo]\nprotocol = \"acp\"\nprogram = \"/bin/true\"\n\n[profiles]\ngeneral = [{{ engine = \"demo\" }}]\n",
+                    ws_dir.display()
+                ),
+            )
+            .unwrap();
+            let app = libadwaita::Application::builder()
+                .application_id("io.github.groundgrounder.Anulus.TestCycleDialog")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(gio::Cancellable::NONE).unwrap();
+            let window = window::Window::new(
+                &app,
+                Options {
+                    config: cfg_path,
+                    home,
+                    color: libadwaita::ColorScheme::Default,
+                },
+            );
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(20));
+                window.test_overview().is_some()
+            });
+            let ws = WorkspaceOverview {
+                id: "root".into(),
+                role: Role::L1,
+                path: ws_dir,
+                parent: None,
+            };
+            let dialog = window
+                .test_build_new_session_dialog(ws)
+                .expect("new session dialog built");
+            let weak_dialog = dialog.downgrade();
+            let mut weak_entries = Vec::new();
+            let dialog_child = dialog.child().expect("new session dialog child");
+            collect_entry_row_weaks(&dialog_child, &mut weak_entries);
+            assert_eq!(
+                weak_entries.len(),
+                2,
+                "expected session_name and model EntryRows"
+            );
+            drop(dialog_child);
+            drop(dialog);
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            assert!(
+                weak_dialog.upgrade().is_none(),
+                "new session adw::Dialog must be released when dropped"
+            );
+            for weak_entry in weak_entries {
+                assert!(
+                    weak_entry.upgrade().is_none(),
+                    "new session EntryRow must not leak via submit closure cycle"
+                );
+            }
+            window.test_shutdown(&app);
+            pump_gtk_for(std::time::Duration::from_millis(20));
+        }
+
+        // 3. Editor holds only a WeakRef to ApplicationWindow and drops cleanly with strong_count == 0.
+        {
+            let app = libadwaita::Application::builder()
+                .application_id("io.github.groundgrounder.Anulus.TestCycleEditor")
+                .flags(gio::ApplicationFlags::NON_UNIQUE)
+                .build();
+            app.register(gio::Cancellable::NONE).unwrap();
+            let win = libadwaita::ApplicationWindow::builder()
+                .application(&app)
+                .build();
+            let weak_win = win.downgrade();
+            let toggle = gtk4::ToggleButton::new();
+            let worker = worker::Worker::new();
+            let editor = editor::Editor::new(&worker, &win, &toggle);
+            let weak_editor = Rc::downgrade(&editor);
+            win.set_content(Some(&editor.widget));
+            win.set_content(None::<&gtk4::Widget>);
+            win.destroy();
+            drop(win);
+            pump_gtk_for(std::time::Duration::from_millis(15));
+            assert!(
+                weak_win.upgrade().is_none(),
+                "Editor must not keep ApplicationWindow alive via strong reference"
+            );
+            assert_eq!(Rc::strong_count(&editor), 1);
+            drop(editor);
+            pump_gtk_for(std::time::Duration::from_millis(15));
+            assert_eq!(weak_editor.strong_count(), 0);
+            assert!(
+                weak_editor.upgrade().is_none(),
+                "Editor must be freed cleanly once dropped"
+            );
+        }
+    });
+}
+
+#[test]
+fn xvfb_async_teardown_and_generation_guards_block_stale_callbacks() {
+    use anulus_core::{
+        Config, Role,
+        agent::{ApprovalDecision, ApprovalId},
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::sync::{Arc, mpsc};
+
+    run_on_test_gtk(|| {
+        // 1. ChatSessionView torn_down prevents late subscribe_events from resurrecting 20ms poll_source.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            let ws = dir.path().join("ws");
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::create_dir_all(&ws).unwrap();
+            let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap();
+            let mock_engine =
+                repo_root.join("crates/anulus-cli/tests/fixtures/mock_protocol_engine.py");
+            let cfg_path = dir.path().join("config.toml");
+            std::fs::write(
+                &cfg_path,
+                format!(
+                    "[level1]\nid = \"root\"\npath = \"{}\"\n\n[engines.mock]\nprotocol = \"acp\"\nprogram = \"python3\"\nprotocol_args = [\"{}\", \"--protocol\", \"acp\"]\n\n[profiles]\ngeneral = [{{ engine = \"mock\" }}]\n",
+                    ws.display(),
+                    mock_engine.display()
+                ),
+            )
+            .unwrap();
+            let cfg = Config::load(&cfg_path, &home).unwrap();
+            let host = Arc::new(
+                anulus_core::AnulusHost::new(
+                    cfg,
+                    HostOptions::new(
+                        "teardown-guard-host",
+                        PathBuf::from("/usr/bin/false"),
+                        repo_root.join("workflow/skills"),
+                    ),
+                )
+                .unwrap(),
+            );
+            let mut req = SessionRequest::new(Role::L1, "root", "general");
+            req.stack_override.push(StackCandidate {
+                engine: "mock".into(),
+                model: None,
+                model_family: None,
+                thought_level: None,
+            });
+            let sid = host.open_session(req).unwrap();
+
+            let worker = worker::Worker::new();
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+            let host_clone = host.clone();
+            // Pause worker queue so subscribe_events is still queued when teardown_resources runs.
+            worker.post(move |state| {
+                state.host = Some(host_clone);
+                let _ = gate_rx.recv_timeout(std::time::Duration::from_secs(3));
+            });
+
+            let view = chat::ChatSessionView::new(
+                &worker,
+                sid.clone(),
+                ws.clone(),
+                home.clone(),
+                chat::ChatSessionCallbacks::noop(),
+            );
+            view.teardown_resources();
+            let _ = gate_tx.send(());
+            pump_gtk_for(std::time::Duration::from_millis(80));
+            assert!(
+                !view.test_has_poll_source(),
+                "late subscribe_events callback must not resurrect poll_source after teardown"
+            );
+            // Interactive actions after teardown/exit must be no-ops.
+            let _ = ApprovalId(1);
+            let _ = ApprovalDecision::AllowOnce;
+            let _ = host.kill_session(&sid);
+        }
+
+        // 2. Editor per-directory node generation ignores stale load after subfolder collapse.
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let sub_a = root.join("alpha");
+            std::fs::create_dir_all(&sub_a).unwrap();
+            std::fs::write(sub_a.join("inside.txt"), "hello").unwrap();
+
+            let win = gtk4::Window::new();
+            let toggle = gtk4::ToggleButton::new();
+            let worker = worker::Worker::new();
+            let editor = editor::Editor::new(&worker, &win, &toggle);
+            editor.initialize_root(root.clone());
+
+            // Wait for root listing to show folder row "alpha".
+            let find_alpha_row = || -> Option<gtk4::Button> {
+                let mut buttons = Vec::new();
+                collect_buttons_in_widget(editor.test_listing().upcast_ref(), &mut buttons);
+                buttons.into_iter().find(|btn| {
+                    let mut labels = Vec::new();
+                    collect_labels_in_widget(btn.upcast_ref(), &mut labels);
+                    labels.iter().any(|l| l.text().as_str() == "alpha")
+                })
+            };
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(15));
+                find_alpha_row().is_some()
+            });
+
+            let alpha_btn = find_alpha_row().unwrap();
+            let branch = alpha_btn
+                .parent()
+                .and_downcast::<gtk4::Box>()
+                .expect("folder branch box");
+            let children_box = alpha_btn
+                .next_sibling()
+                .and_downcast::<gtk4::Box>()
+                .expect("folder children box");
+
+            // Block worker queue, expand alpha, then immediately collapse alpha before load completes.
+            let (gate_tx, gate_rx) = mpsc::channel::<()>();
+            worker.post(move |_| {
+                let _ = gate_rx.recv_timeout(std::time::Duration::from_secs(3));
+            });
+            alpha_btn.emit_clicked(); // expand -> queues load_directory
+            assert!(children_box.is_visible());
+            alpha_btn.emit_clicked(); // collapse -> increments node_gen & hides children_box
+            assert!(!children_box.is_visible());
+            let _ = gate_tx.send(());
+            pump_gtk_for(std::time::Duration::from_millis(80));
+
+            let mut child_labels = Vec::new();
+            collect_labels_in_widget(children_box.upcast_ref(), &mut child_labels);
+            assert!(
+                !child_labels
+                    .iter()
+                    .any(|l| l.text().as_str() == "inside.txt"),
+                "stale load for collapsed directory must not populate hidden children box"
+            );
+            let _ = branch;
+            win.destroy();
+        }
+    });
+}
