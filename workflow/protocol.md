@@ -12,7 +12,7 @@
 - **纯终端模式**。在宿主之外手动执行任务和验收，用 `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` 记录已知的结果。可显式补充模型、版本、报告、耗时和用量等字段，完整选项见 `anulus record --help`。事件追加到工作区的 `runs/<host>.cli.jsonl`，由 `anulus stats` 与宿主分片合并并按 `event_id` 去重。纯终端模式不启动引擎、总线或验收会话。
 
 - **通道 A · 结构化会话与交互**。宿主统一经 `anulus-agent` 通过无伪终端（zero-PTY）有界 stdio JSON-RPC 与引擎交互，支持 `protocol = "acp"`（ACP）与 `protocol = "codex"`（Codex `app-server`）两种协议（已知 `agy`/`omp` 自动推断 `acp`，`codex` 自动推断 `codex`，`generic` 须显式声明 `protocol`），收发结构化回合、流式正文/思考/工具事件、原生审批请求与退出结果，并在桌面端原生对话界面中呈现。
-- **通道 B · 内置 MCP / 本地 IPC**。Agent 通过 MCP 单发、并行派发、热答复和结单。结构化会话通过 ACP `mcpServers` 或 Codex `config.mcp_servers` 挂载 `anulus mcp`。宿主仅向该 MCP 进程环境传递专属身份与路径凭证，不将 `ANULUS_SESSION_TOKEN` 暴露给底层引擎主进程或持久化配置文件。
+- **通道 B · 内置 MCP / 本地 IPC**。Agent 通过 MCP 单发、并行派发、热答复和结单。结构化会话通过 ACP `mcpServers` 或 Codex `config.mcp_servers` 挂载 `anulus mcp` 并连接宿主私有 `unix://` 本地套接字总线。宿主不将 `ANULUS_SESSION_TOKEN` 写入引擎主进程环境变量或持久化配置文件，仅经会话级内存 MCP stdio 配置转交 `anulus mcp` 子进程。
 - **状态双面分离**：
   - **`plan.yaml`（规划与决策面）**：由人与 L2 维护，只存目标、排期、处置、`decision_log` 与 `open_questions`。多项目二级工作区除根级 `plan.yaml` 外，亦自动扫描相对深度 1–2 层非隐藏普通子目录中的 `<subproject>/plan.yaml`（跳过目录符号链接与 `prompts`/`reports`/`handoffs`/`runs`/`evidence`/`codex`/`archive`/`node_modules`/`target`/`build`/`dist`/`vendor` 等非项目目录）；解析采用宽容模式并提取 1-based 行号供桌面端定位。
   - **`runs/<host>.jsonl`（运行与审计账本）**：由 `anulus-core` 只追加写入，按主机名分片避免多机文件同步冲突；记录全部派发、并行批、热答复、交付、验收、人工签收与轻量完结事件。读取侧自动只读合并已发现子目录下既有的 `<subproject>/runs/*.jsonl`（跳过符号链接目录，按 `event_id` 去重），新事件仍统一追加至工作区根级配置模板（`runs/<host>.jsonl`）。
@@ -20,15 +20,18 @@
 
 ## 2. 宿主注入环境变量
 
-Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何会话密钥写入持久配置文件；在 `home_mode = "native"` 真实桌面模式下直接继承用户 `$HOME`、登录态与真实项目工作目录 `execution_cwd`，不复制认证文件、不挂接 Keyring 代理、不改换项目 `cwd`）。跨引擎默认经共享 stdio MCP 桥接（`anulus mcp`）连接宿主私有 Unix domain socket 总线；服务端以已登记的 `(session_id, role, workspace, token)` 四元组做常数时间联合鉴权，不信任客户端自报字段。当用户在 Anulus 外部独立运行 CLI（未设置或空置 `ANULUS_BUS_ADDR`）时，`anulus mcp` 自动进入外部静默模式：`initialize` 与 `ping` 正常握手，**`tools/list` 返回空列表 `{"tools": []}`**，`tools/call` 仍返回 `ERR_UNAUTHORIZED`。
+Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入身份与路径（严禁将 `ANULUS_SESSION_TOKEN` 等任何会话密钥写入引擎主进程环境变量或持久配置文件；在 `home_mode = "native"` 真实桌面模式下直接继承用户 `$HOME`、登录态与真实项目工作目录 `execution_cwd`，不复制认证文件、不挂接 Keyring 代理、不改换项目 `cwd`）。跨引擎默认经共享 stdio MCP 桥接（`anulus mcp`）连接宿主私有 Unix domain socket 总线；服务端以已登记的 `(session_id, role, workspace, token)` 四元组做常数时间联合鉴权，不信任客户端自报字段。当用户在 Anulus 外部独立运行 CLI（未设置或空置 `ANULUS_BUS_ADDR`）时，`anulus mcp` 自动进入外部静默模式：`initialize` 与 `ping` 正常握手，**`tools/list` 返回空列表 `{"tools": []}`**，`tools/call` 仍返回 `ERR_UNAUTHORIZED`。
 
 | 变量名 | 适用角色 | 示例 / 说明 |
 |---|---|---|
-| `ANULUS_BUS_ADDR` | 全部 | `unix:///run/user/1000/anulus.sock`（父目录 `0700`、socket `0600`）或本地 loopback HTTP；未设置或空置时 `anulus mcp` 进入外部静默模式（`tools/list` 返空数组） |
+| `ANULUS_BUS_ADDR` | 全部 | `unix:///run/user/1000/anulus.sock`（仅 `unix://` 绝对路径本地套接字，父目录 `0700`、socket `0600`）；未设置或空置时 `anulus mcp` 进入外部静默模式（`tools/list` 返空数组） |
 | `ANULUS_SESSION_ID` | 全部 | `sess_01jf...`；宿主登记的当前会话唯一 ID（底层 CLI 引擎自身会话 ID 另记为 `engine_session_id`） |
-| `ANULUS_SESSION_TOKEN` | 全部 | 每会话独立生成的 256-bit 随机十六进制凭证（64 hex chars），随会话退出撤销；**严禁写入提示词、日志或运行账本** |
+| `ANULUS_SESSION_TOKEN` | 全部 | 每会话独立生成的 256-bit 随机十六进制凭证（64 hex chars），随会话退出撤销；**严禁写入引擎主进程环境、持久配置、提示词、日志或运行账本** |
 | `ANULUS_ROLE` | 全部 | `L1` \| `L2_INTERACTIVE` \| `L2_HANDOFF` \| `L3` \| `VERIFY` |
 | `ANULUS_WORKSPACE` | 全部 | `app/core`；当前绑定的逻辑工作区/项目标识 |
+| `ANULUS_ACCESS_MODE` | 全部 | `write` \| `read_only`；当前会话的写入范围（`VERIFY` 恒为 `read_only`） |
+| `ANULUS_EXECUTION_CWD` | 全部 | 当前会话绑定执行目录的绝对路径 |
+| `ANULUS_MCP_PROGRAM` | 全部 | 宿主挂载 `anulus mcp` 子进程时使用的 `anulus` 可执行文件路径 |
 | `ANULUS_JOB_ID` | `L2_HANDOFF` / `L3` / `VERIFY` | `job_01jf...`；被派发作业 ID（顶层交互会话或手动新建会话为空） |
 | `ANULUS_BATCH_ID` | `L3` / `VERIFY` | `batch_01jf...`；并行复数派发时的批次分组 ID（单发为空） |
 | `ANULUS_CALL_CHAIN` | 全部 | `["docs/site","app/core"]`；只读调用链快照 |
@@ -124,7 +127,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "summary": "A1–A6 独立复验全部通过"
 }
 ```
-> 底层可观测性口径：`model`、`engine_session_id` 与 `usage` 一律由结构化协议适配器从真实回合事件流中提取（缺失时置 `null`，严禁根据请求参数、展示名、环境变量或 provider 猜测填充）；`usage` 保留缓存读写与推理 token 原始细项，并将引擎估算费用（`cost_estimated: true`）与真实账单区分记录，不影响核心耗时与返工质量统计。
+> 底层可观测性口径：`model`、`engine_session_id` 与 `usage` 一律由结构化协议适配器从真实回合事件流中提取（缺失时置 `null`，严禁根据请求参数、展示名、环境变量或 provider 猜测填充）；`usage` 保留缓存读写与推理 token 原始细项（JSON / CSV / Markdown 统计导出均包含 `cache_write_tokens` 列，且 CSV 导出自动中和公式前导符），并将引擎估算费用（`cost_estimated: true`）与真实账单区分记录，不影响核心耗时与返工质量统计。
 
 **事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed` | `interactive_turn`。
 
@@ -165,20 +168,25 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "brief_version": "v1",
   "tier": "standard | strict",
   "brief_path": "prompts/CORE-01-v1.md",
+  "report_path": "reports/CORE-01-v1.md",
   "execution_cwd": "../repos/app-core-task-01",
+  "target_workspace": "app/core",
   "access_mode": "write | read_only",
   "profile": "code",
   "stack_override": [],
   "model_override": null,
+  "proxy_override": "follow_rules",
   "kind": "initial | rework | verify",
   "auto_verify": true,
   "verify_profile": "verify",
   "batch_id": null,
   "notify_mode": "each | on_batch_complete",
+  "parent_job_id": null,
   "summary": "实现配置加载、结构化会话与运行账本"
 }
 ```
-- `stack_override` 可为候选指定 `thought_level`。ACP 会在引擎提供对应档位时应用该值，Codex 会将其作为 `turn/start` 的 `effort`。
+- `target_workspace`：可选，用于存在多个或嵌套 `level3` 工作区时显式指定目标逻辑工作区 ID；`report_path` 可显式指定符合目录与后缀约束的报告路径；`parent_job_id` 可选，供手动 `VERIFY` 绑定到指定 L3 交付作业。
+- `model_override`、`stack_override` 与 `proxy_override`：`model_override` 临时覆写所选路由的模型 ID（用于 `VERIFY` 时仍先应用覆写再做异构校验）；`stack_override` 提供有序候选链 `{ engine, model?, model_family?, thought_level? }`，ACP 会在引擎提供对应档位时应用 `thought_level`，Codex 会将其作为 `turn/start` 的 `effort`；`proxy_override` 支持 `"follow_rules"`（默认）、`"force_disable"` 或 `{"force_enable": "<profile>" | null}`。
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
 - **全局写派发脏工作树门禁（`ERR_DIRTY_WORKTREE`）**：对任意角色发起的 `access_mode="write"` 派发，若目标 `execution_cwd` 位于 Git 工作树内且 `git status --porcelain=v1 --untracked-files=normal` 非空（存在未提交的跟踪修改、暂存修改或未忽略新文件），宿主一律拦截并返回 `ERR_DIRTY_WORKTREE`；`read_only`（含 `VERIFY`）与非 Git 目录不拦。
 - **`L2_HANDOFF` 双轨强制 `git worktree` 隔离、非 Git `level3` 写锁直派与总写派发上限**：`level3` 支持单个独立 Git 仓库根目录、包含多个独立 Git 子仓的容器根目录（容器内按 `execution_cwd` 所在子仓根执行隔离，严禁借父仓子目录或外部 linked worktree 逃逸出 `level3`），以及纯非 Git `level3` 目录（如媒体/业务/创作重资产目录）。`L2_HANDOFF` 发起 `access_mode="write"` 派发时绝不允许直接在 Git 主仓目录施工：
@@ -188,7 +196,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   4. **结单保留原则**：无论 `delivered`、`escalated` 或 `failed`，宿主严禁自动合入 `main`、严禁自动删除已产生提交的 worktree 或分支；
   5. **单次 Handoff 总写派发上限**：除单任务返工与 `gap_blocked` 热答复受 `handoff_retry_limit`（默认 `2`）约束外，单次 `L2_HANDOFF` 会话内允许发起的 `L3` 写派发总数上限为 `handoff_retry_limit + 1`（默认最多 `3` 次），防止切换 `task_id` 绕过上限无限空转；触顶返回 `ERR_RETRY_LIMIT`。
 - `batch_id` 与 `notify_mode`：L2 并行启动复数 L3 时可传入相同 `batch_id` 分组（并在侧栏汇总展示进度）。`notify_mode="each"`（默认）谁先结单先回注；`notify_mode="on_batch_complete"` 时，宿主在整批所有作业均结单后一次性打包汇总唤醒 L2。
-- `auto_verify`：仅对 `role="L3"` 生效。代码/正文交付默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2）；只读测试/调研/双盲验证类三级任务可显式设为 `false`。`skip_auto_verify` 默认 `false`；用户开启后，宿主跳过 L3 交付后的自动独立验收并直接向 L2 投递 `role=L3 status=delivered`（L2 核查 L3 报告后自主决定后续推进，仍可在需要时显式手动调用 `anulus_dispatch(role="VERIFY")`）。
+- `auto_verify`：仅对 `role="L3"` 生效。未显式传入时，仅在 `access_mode="write"` 的 L3 上默认 `true`（L3 提交 `delivered` 后宿主直接按 `verify_profile` 的性价比异构链衔接隔离 `VERIFY`，验收完一次性唤醒 L2），`access_mode="read_only"` 的 L3 默认 `false`（只读类 L3 如需自动衔接验收可显式设为 `true`）。`skip_auto_verify` 默认 `false`；用户开启后，宿主跳过 L3 交付后的自动独立验收并直接向 L2 投递 `role=L3 status=delivered`（L2 核查 L3 报告后自主决定后续推进，仍可在需要时显式手动调用 `anulus_dispatch(role="VERIFY")`）。
 - 宿主校验 `brief_version` 单调递增（`initial` 须为 `v1`，`rework` 须为上一版 `+1`；同一 `batch_id` 下并行多路可共用同一 `brief_version` 但各自独立 `report_path`），防止误覆写历史任务书。
 
 **返回（立即返回，不阻塞）**：
@@ -197,16 +205,18 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "ok": true,
   "job_id": "job_01jf...",
   "batch_id": null,
-  "status": "queued | awaiting_approval | running",
+  "status": "awaiting_approval | running",
   "engine": "engine-b",
-  "model": "model-id-example",
+  "model": null,
+  "requested_model": "model-id-example",
   "session_id": "sess_01jf...",
   "engine_session_id": null,
+  "usage": null,
   "execution_cwd": "/path/to/repo-handoff-fix-01-a1b2c3d4",
   "worktree_branch": "handoff/fix-01-a1b2c3d4"
 }
 ```
-> 返回中的 `session_id` 为宿主登记会话 ID；底层 CLI 引擎生成的 `engine_session_id` 在会话握手完成后经 `anulus_status` 与运行账本可见。当未传 `model_override` 且所选路由项留空 `model` 时，启动命令省略模型参数以跟随引擎默认追新，返回中 `model` 可为 `null` 并于结单时回填真实模型 ID。
+> 当开启 `confirm_before_dispatch` 时，本接口返回 `ok: true`、`status: "awaiting_approval"` 并等待用户在桌面或终端确认；关闭该开关时直接启动并返回 `status: "running"`。返回中的 `session_id` 为宿主登记会话 ID，`requested_model` 为本次调度请求的模型 ID，`model`、`engine_session_id` 与 `usage` 仅反映引擎已真实观测到的值（派发返回时通常为 `null`，随后经 `anulus_status` 与运行账本更新）。当未传 `model_override` 且所选路由项留空 `model` 时，启动命令省略模型参数以跟随引擎默认追新，返回中 `requested_model` 与 `model` 均为 `null` 并于结单时回填真实观测模型 ID。
 
 ### 6.2 `anulus_reply`（热答复与中止）
 
@@ -254,7 +264,7 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 **批汇总与兜底**：
 - 属于 `notify_mode="on_batch_complete"` 的单个成员结单时，宿主写入账本并更新侧栏进度，待整批所有作业结单后再一次性打包 `[ANULUS BATCH OUTCOME]` 唤醒原 L2（若某成员出现 `gap_blocked` 需即刻答复，则立即单条通知 L2 不阻塞整批）。
-- 宿主在收齐结构化会话事件后，**严格以 `anulus_report_outcome` 回执判定结单**；由于部分 CLI 在工具审批被拒或异常中止时仍可能以退出码 `0` 退出，**仅凭退出码 `0` 绝不可视为任务成功或合法结单**。凡会话启动失败或进程退出但未收到合法结单回执，宿主须同时记录真实 `exit_code` 与 `signal`，自动写入 `failed`（`env_issue`）事件、撤权释锁、结束受理会话的未完子作业并唤醒上级，防止永久挂起。
+- 宿主在收齐结构化会话事件后，**严格以 `anulus_report_outcome` 回执判定结单**；由于部分 CLI 在工具审批被拒或异常中止时仍可能以退出码 `0` 退出，**仅凭退出码 `0` 绝不可视为任务成功或合法结单**。当存活中的 `L3` 会话在回合结束时未调用 `anulus_report_outcome`，宿主自动将其转为 `gap_blocked`（正常完成回合记 `reason_code="spec_gap"`，失败或取消回合记 `reason_code="env_issue"`）并保活会话、唤醒派发方，供 L2 通过 `anulus_reply(action="resume" | "abort")` 恢复或中止。对 `VERIFY` 或无活跃子作业等待中的 `L2_HANDOFF`，未结单即结束回合、以及任何作业启动失败或进程退出但未收到合法结单回执时，宿主须同时记录真实 `exit_code` 与 `signal`，自动写入 `failed`（`env_issue`；若只读快照被改写则为 `scope_conflict`）事件、撤权释锁、结束受理会话的未完子作业并唤醒上级，防止永久挂起。
 
 ### 6.4 `anulus_record_event`（非子会话闭环）
 
@@ -299,7 +309,9 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
   "handoff_path": "/abs/path/to/handoffs/2026-12-15-to-app-crash-repro.md",
   "kind": "bug_report",
   "engine": "engine-a",
-  "model": "model-id-example",
+  "model": null,
+  "requested_model": "model-id-example",
+  "usage": null,
   "session_id": "sess_01jf...",
   "engine_session_id": null
 }
@@ -335,7 +347,10 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 | `ERR_DIRTY_WORKTREE` | 写派发目标 Git 工作树存在未提交改动（`git status --porcelain=v1 --untracked-files=normal` 非空），或 `L2_HANDOFF` 写派发指向无有效 `HEAD` 的 Git 仓、含损坏/逃逸 `.git` 标记的目录（或越界出 `level3` 根 / 外部父仓子目录）；路径向上至 `level3` 根均无 `.git` 的纯非 Git `level3` 目录改由写锁保护放行 | L2 可自处：先排查目录状态，清理/提交或改用合法干净 linked worktree / `read_only` 后重试（`L2_HANDOFF` 在派发上限内可核查重试一次）；确无解再上报用户或回执 `escalated` |
 | `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | L2 可自处：按 `anulus_status` 返回的下一合法版本补齐或更新任务书后重试 |
 | `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 宿主防失控熔断：停止自动流转，打包历史差距交用户拍板（`L2_HANDOFF` 向发起方返回 `escalated`） |
-| `ERR_HUMAN_GATE_REQUIRED` | 用户主动开启派发前确认开关（`confirm_before_dispatch`），或在 `anulus_report_outcome` 中 `needs_human` 的 `reason_code` 非 `human_gate` | 开关命中时等待用户在桌面或终端确认（属硬边界）；若因回执枚举校验触发，补齐 `reason_code="human_gate"` 后重报 |
+| `ERR_HUMAN_GATE_REQUIRED` | 在 `anulus_report_outcome` 中上报 `status="needs_human"` 时 `reason_code` 非 `human_gate` | 补齐 `reason_code="human_gate"` 后重报（注：用户开启 `confirm_before_dispatch` 时不返回错误码，而是返回 `ok: true, status: "awaiting_approval"` 等待用户确认） |
+| `ERR_INVALID_ARGUMENT` | 请求参数格式非法、必填项或任务书结构门禁缺失、报告路径未命中预留路径、字段超体积预算或作业当前状态不允许该操作 | 按 `message` 与附带规范路径修正参数或任务书后重试 |
+| `ERR_RUNTIME` | 宿主运行时/文件系统/配置/路由选型或账本读写错误 | 排查对应路径、配置或环境状态；必要时上浮用户 |
+| `ERR_BUS_UNAVAILABLE` | `anulus mcp` 无法连接本地 `unix://` 宿主总线、请求超时或总线响应异常 | 检查宿主是否存活及 `ANULUS_BUS_ADDR` 状态，勿盲目重复写派发；确认不可恢复时上报用户 |
 
 ## 8. 首条指令、回执与热答复
 
@@ -347,13 +362,13 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 
 ```text
 # 单作业结单（若由 auto_verify 完结，一并附带 L3 报告与验收记录路径）
-[ANULUS OUTCOME] job=job_01jf... role=VERIFY task=CORE-01 brief=v1 status=passed reason=ok engine=engine-b model=model-id-example report=reports/CORE-01-v1-verify.md artifact=a1b2c3d | 摘要：A1–A6 独立复验全部通过
+[ANULUS OUTCOME] job=job_01jf... role=VERIFY task=CORE-01 brief=v1 status=passed reason=ok engine=engine-b model="model-id-example" report="reports/CORE-01-v1-verify.md" artifact="a1b2c3d" l3_report="reports/CORE-01-v1.md" verify_report="reports/CORE-01-v1-verify.md" details={} | 摘要：A1–A6 独立复验全部通过
 
 # 跨区 Handoff 原路回执（唤醒发起方 L2_INTERACTIVE）
-[ANULUS OUTCOME] job=job_01jf... role=L2_HANDOFF target_workspace=app/core task=HO-a1b2c3d4 status=delivered reason=ok engine=engine-a model=model-id-example report="reports/FIX-01-v1-verify.md" artifact="a1b2c3d" details=null | 摘要：已在隔离 worktree 修复并验收通过
+[ANULUS OUTCOME] job=job_01jf... role=L2_HANDOFF target_workspace=app/core task=HO-a1b2c3d4 status=delivered reason=ok engine=engine-a model="model-id-example" report="reports/FIX-01-v1-verify.md" artifact="a1b2c3d" details=null | 摘要：已在隔离 worktree 修复并验收通过
 
-# 并行批齐活汇总（notify_mode="on_batch_complete"）
-[ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=[reports/TEST-01-a.md,reports/TEST-01-b.md] | 摘要：2 路双盲测试全部完成，请对比裁决
+# 并行批齐活汇总（notify_mode="on_batch_complete"，不含摘要后缀）
+[ANULUS BATCH OUTCOME] batch=batch_01jf... task=TEST-01 total=2 passed=2 failed=0 reports=["reports/TEST-01-a.md","reports/TEST-01-b.md"]
 ```
 
 单作业回执的 `rework` 与 `gap_blocked` 在摘要后另附父会话规范路径和下一步操作：前者提示升版并以 `kind="rework"` 派发，后者提示调用 `anulus_reply(action="resume" 或 "abort")`。回执头和并行批汇总格式保持兼容。
@@ -365,4 +380,4 @@ Anulus 通过会话级 MCP 进程环境注入身份与路径（严禁将任何�
 - **引擎沙盒**。Codex 通过 `thread/start` 或 `thread/resume` 启动。无预留可写目录的只读会话使用 `read-only` 沙盒，自动放行时使用 `never`，每次询问时使用引擎配置中的非 `never` 策略或 `on-request`。有预留报告与证据目录的只读作业默认使用 `workspace-write`、`writable_roots` 与 `on-request`，也接受引擎显式配置。ACP 使用 `protocol_read_only_args`（可回落 `read_only_args`）。Linux Landlock 启用时，仅允许 ACP 写入会话运行目录和位于目标目录之外的预留报告、证据目录。模型参数可经 `protocol_model_arg`（可回落 `model_arg`）或协议 RPC 传递。
 - **只读作业校验**。ACP 的编辑、删除、移动审批和 Codex 的文件变更审批必须提供目标路径，且所有规范化路径均须位于预留可写目录内，否则直接拒绝。命令执行及其他审批遵循会话策略。宿主在只读作业和 VERIFY 启动前记录目标 Git 工作树的 HEAD 与状态，排除预留报告文件、证据目录和 Git 忽略的构建产物。受理回执时发现变更会返回 `ERR_DIRTY_WORKTREE`。终态落账前再次校验，发现变更则记录为 `failed` 与 `scope_conflict`。非 Git 目录跳过 Git 校验。
 - **状态与可观测性**：`anulus_status` 返回结构化会话的协议类型、写入范围、状态、待审批 ID、待发队列数、活动回合、已协商能力、`engine_session_id` 与退出信息。执行账本只采用引擎确认的模型，优先使用最近回合确认值，其次使用会话确认值；调度请求模型单列为 `requested_model`，未知模型保持空值。
-- **用量口径**：用量按作用域去重。会话累计（`UsageScope::Session`）采用按字段合并的最新快照（新快照缺项保留先前已确认值）；回合用量仅保留每回合最新快照后求和；未声明作用域的数据按回合或最新快照保留。缺失分项保持空值，支持缓存写入 token，USD 费用按引擎报告值记录。结构化会话在完成回执所在回合后提交终态账本，以收齐最后一笔用量。
+- **用量口径**：用量按作用域去重。会话累计（`UsageScope::Session`）采用按字段合并的最新快照（新快照缺项保留先前已确认值）；回合用量仅保留每回合最新快照后求和；未声明作用域的数据按回合或最新快照保留。缺失分项保持空值，支持缓存写入 token（JSON / CSV / Markdown 统计导出均含 `cache_write_tokens` 列），USD 费用按引擎报告值记录。结构化会话在完成回执所在回合后提交终态账本，以收齐最后一笔用量。
