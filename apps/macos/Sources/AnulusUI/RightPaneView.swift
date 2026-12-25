@@ -22,6 +22,12 @@ public struct RightPaneView: View {
     let onCopiedCode: () -> Void
 
     @State private var treeScrollOffset: CGFloat = 0
+    @State private var externalPollWasPaused = false
+
+    private struct ExternalPollKey: Equatable {
+        let url: URL?
+        let active: Bool
+    }
 
     public init(
         inspector: FileInspectorStore,
@@ -91,20 +97,30 @@ public struct RightPaneView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: inspector.isTextDocument ? inspector.document?.url : nil) {
-            guard inspector.isTextDocument else { return }
-            while !Task.isCancelled {
+        .task(id: ExternalPollKey(
+            url: inspector.document?.url,
+            active: inspector.shouldPollExternalChanges
+        )) {
+            guard inspector.shouldPollExternalChanges else {
+                externalPollWasPaused = true
+                return
+            }
+            if externalPollWasPaused {
+                externalPollWasPaused = false
+                _ = await inspector.checkForExternalChanges()
+            }
+            while !Task.isCancelled && inspector.shouldPollExternalChanges {
                 try? await Task.sleep(for: .seconds(1))
-                if Task.isCancelled { break }
+                if Task.isCancelled || !inspector.shouldPollExternalChanges { break }
                 _ = await inspector.checkForExternalChanges()
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard inspector.isTextDocument else { return }
+            guard inspector.shouldPollExternalChanges else { return }
             Task { await inspector.checkForExternalChanges() }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { _ in
-            guard inspector.isTextDocument else { return }
+            guard inspector.shouldPollExternalChanges else { return }
             Task { await inspector.checkForExternalChanges() }
         }
         .alert(
@@ -408,7 +424,11 @@ public struct RightPaneView: View {
                 documentLoadToken: inspector.documentLoadToken,
                 scrollRequestCounter: inspector.scrollRequestCounter,
                 dark: dark,
-                increasedContrast: increasedContrast,
+                increasedContrast: increasedContrast || reduceTransparency,
+                draftRevision: inspector.draftRevision,
+                onEditorTextChange: { newText, lineCount in
+                    inspector.updateDraftTextFromEditor(newText, lineCount: lineCount)
+                },
                 onCompositionChanged: { token, composing in
                     if inspector.documentLoadToken == token {
                         inspector.isComposingText = composing

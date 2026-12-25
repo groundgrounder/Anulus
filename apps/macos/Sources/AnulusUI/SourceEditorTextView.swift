@@ -2,11 +2,261 @@ import AnulusCore
 import AppKit
 import SwiftUI
 
+/// UTF-16 line-start offset index supporting `O(log L)` offset-to-line binary search,
+/// `O(1)` line-to-range lookup, and incremental edit patching.
+public struct LineOffsetIndex: Equatable, Sendable {
+    public private(set) var lineStarts: [Int]
+    public private(set) var utf16Length: Int
+    private var hasNonLFLineBreaks: Bool
+    private var explicitLFLineCount: Int?
+
+    public nonisolated var lineCount: Int {
+        lineStarts.count
+    }
+
+    /// Exact count of `0x0A` (`\n`) bytes plus one, matching `FileInspectorStore.draftLineCount`.
+    public nonisolated var lfLineCount: Int {
+        explicitLFLineCount ?? lineStarts.count
+    }
+
+    public nonisolated init(_ text: String) {
+        var starts: [Int] = [0]
+        let units = Array(text.utf16)
+        let count = units.count
+        var lfBreaks = 0
+        var nonLF = false
+        var i = 0
+        while i < count {
+            let unit = units[i]
+            if unit == 0x000A {
+                lfBreaks += 1
+                starts.append(i + 1)
+            } else if unit == 0x000D {
+                if i + 1 < count && units[i + 1] == 0x000A {
+                    // CRLF breaks once after `\n`.
+                } else {
+                    nonLF = true
+                    starts.append(i + 1)
+                }
+            } else if unit == 0x2028 || unit == 0x2029 {
+                nonLF = true
+                starts.append(i + 1)
+            }
+            i += 1
+        }
+        self.lineStarts = starts
+        self.utf16Length = count
+        self.hasNonLFLineBreaks = nonLF
+        self.explicitLFLineCount = nonLF ? (lfBreaks + 1) : nil
+    }
+
+    public nonisolated init(nsString: NSString) {
+        let count = nsString.length
+        var starts: [Int] = [0]
+        var lfBreaks = 0
+        var nonLF = false
+        if count > 0 {
+            let chunkSize = 4096
+            var buffer = [unichar](repeating: 0, count: min(count, chunkSize))
+            var offset = 0
+            while offset < count {
+                let len = min(chunkSize, count - offset)
+                nsString.getCharacters(&buffer, range: NSRange(location: offset, length: len))
+                for idx in 0..<len {
+                    let unit = buffer[idx]
+                    let pos = offset + idx
+                    if unit == 0x000A {
+                        lfBreaks += 1
+                        starts.append(pos + 1)
+                    } else if unit == 0x000D {
+                        let nextIsLF: Bool
+                        if idx + 1 < len {
+                            nextIsLF = buffer[idx + 1] == 0x000A
+                        } else if pos + 1 < count {
+                            nextIsLF = nsString.character(at: pos + 1) == 0x000A
+                        } else {
+                            nextIsLF = false
+                        }
+                        if !nextIsLF {
+                            nonLF = true
+                            starts.append(pos + 1)
+                        }
+                    } else if unit == 0x2028 || unit == 0x2029 {
+                        nonLF = true
+                        starts.append(pos + 1)
+                    }
+                }
+                offset += len
+            }
+        }
+        self.lineStarts = starts
+        self.utf16Length = count
+        self.hasNonLFLineBreaks = nonLF
+        self.explicitLFLineCount = nonLF ? (lfBreaks + 1) : nil
+    }
+
+    /// Incrementally updates line starts after an `NSTextStorage` edit in `fullText`.
+    public nonisolated mutating func applyEdit(in fullText: NSString, editedRange: NSRange, changeInLength: Int) {
+        let newTotal = fullText.length
+        let oldTotal = utf16Length
+        guard oldTotal + changeInLength == newTotal, oldTotal > 0, newTotal > 0 else {
+            self = LineOffsetIndex(nsString: fullText)
+            return
+        }
+        let patchStart = max(0, editedRange.location - 1)
+        let oldReplacedLen = max(0, editedRange.length - changeInLength)
+        let oldPatchEnd = min(oldTotal, editedRange.location + oldReplacedLen + 1)
+        let newPatchEnd = min(newTotal, NSMaxRange(editedRange) + 1)
+
+        var newBreaks: [Int] = []
+        var sawNonLFInPatch = false
+        if patchStart < newPatchEnd {
+            let scanLen = newPatchEnd - patchStart
+            var buffer = [unichar](repeating: 0, count: scanLen)
+            fullText.getCharacters(&buffer, range: NSRange(location: patchStart, length: scanLen))
+            for idx in 0..<scanLen {
+                let unit = buffer[idx]
+                let pos = patchStart + idx
+                if unit == 0x000A {
+                    newBreaks.append(pos + 1)
+                } else if unit == 0x000D {
+                    let nextIsLF: Bool
+                    if idx + 1 < scanLen {
+                        nextIsLF = buffer[idx + 1] == 0x000A
+                    } else if pos + 1 < newTotal {
+                        nextIsLF = fullText.character(at: pos + 1) == 0x000A
+                    } else {
+                        nextIsLF = false
+                    }
+                    if !nextIsLF {
+                        sawNonLFInPatch = true
+                        newBreaks.append(pos + 1)
+                    }
+                } else if unit == 0x2028 || unit == 0x2029 {
+                    sawNonLFInPatch = true
+                    newBreaks.append(pos + 1)
+                }
+            }
+        }
+
+        // Keep prefix `<= patchStart`, drop `(patchStart, oldPatchEnd]`, shift `> oldPatchEnd`.
+        let dropStartIdx = firstIndexGreaterThan(patchStart)
+        let dropEndIdx = firstIndexGreaterThan(oldPatchEnd)
+        if changeInLength != 0 && dropEndIdx < lineStarts.count {
+            for idx in dropEndIdx..<lineStarts.count {
+                lineStarts[idx] += changeInLength
+            }
+        }
+        lineStarts.replaceSubrange(dropStartIdx..<dropEndIdx, with: newBreaks)
+        utf16Length = newTotal
+
+        if sawNonLFInPatch {
+            hasNonLFLineBreaks = true
+        }
+        if hasNonLFLineBreaks {
+            explicitLFLineCount = Self.countLF(in: fullText) + 1
+        } else {
+            explicitLFLineCount = nil
+        }
+    }
+
+    /// 1-based line number for a UTF-16 character offset using `O(log L)` binary search.
+    public nonisolated func lineNumber(forUTF16Offset offset: Int) -> Int {
+        guard !lineStarts.isEmpty else { return 1 }
+        let clamped = min(max(0, offset), utf16Length)
+        var lo = 0
+        var hi = lineStarts.count - 1
+        while lo < hi {
+            let mid = (lo + hi + 1) >> 1
+            if lineStarts[mid] <= clamped {
+                lo = mid
+            } else {
+                hi = mid - 1
+            }
+        }
+        return lo + 1
+    }
+
+    /// UTF-16 range (including trailing line break) for a 1-based line number in `O(1)`.
+    public nonisolated func utf16Range(forLine lineNumber: Int) -> NSRange? {
+        guard lineNumber >= 1, lineNumber <= lineStarts.count else { return nil }
+        let start = lineStarts[lineNumber - 1]
+        let end = lineNumber < lineStarts.count ? lineStarts[lineNumber] : utf16Length
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    private nonisolated func firstIndexGreaterThan(_ value: Int) -> Int {
+        var lo = 0
+        var hi = lineStarts.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if lineStarts[mid] <= value {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private nonisolated static func countLF(in nsString: NSString) -> Int {
+        let count = nsString.length
+        guard count > 0 else { return 0 }
+        let chunkSize = 4096
+        var buffer = [unichar](repeating: 0, count: min(count, chunkSize))
+        var offset = 0
+        var total = 0
+        while offset < count {
+            let len = min(chunkSize, count - offset)
+            nsString.getCharacters(&buffer, range: NSRange(location: offset, length: len))
+            for idx in 0..<len where buffer[idx] == 0x000A {
+                total += 1
+            }
+            offset += len
+        }
+        return total
+    }
+}
+
+public enum SourceHighlightMode: Equatable, Sendable {
+    case full
+    case visibleWindow
+    case skipLongLine
+}
+
+private struct HighlightedTokenRange: Sendable {
+    let range: NSRange
+    let kind: SyntaxTokenKind
+}
+
 /// Native AppKit monospaced source editor with line-number ruler, target-line highlight,
-/// IME-safe typing, full Undo/Redo, debounced Rust syntax highlighting (via temporary attributes
+/// IME-safe typing, full Undo/Redo, background Rust syntax highlighting (via temporary attributes
 /// so undo history stays clean), and `Cmd+S` save dispatch.
 public struct SourceEditorTextView: NSViewRepresentable {
     public nonisolated static let codeLineSpacing: CGFloat = ChromeMetrics.codeLineSpacing
+    public nonisolated static let fullHighlightMaxBytes: Int = 512 * 1024
+    public nonisolated static let maxSingleLineBytes: Int = 16 * 1024
+    private nonisolated static let visibleWindowBufferLines: Int = 60
+    private nonisolated static let visibleWindowMaxUTF16Length: Int = 64 * 1024
+
+    public nonisolated static func highlightMode(for source: String) -> SourceHighlightMode {
+        let utf8Count = source.utf8.count
+        if utf8Count <= maxSingleLineBytes {
+            return .full
+        }
+        var currentLineBytes = 0
+        for byte in source.utf8 {
+            if byte == 0x0A {
+                currentLineBytes = 0
+            } else {
+                currentLineBytes += 1
+                if currentLineBytes > maxSingleLineBytes {
+                    return .skipLongLine
+                }
+            }
+        }
+        return utf8Count > fullHighlightMaxBytes ? .visibleWindow : .full
+    }
 
     @Binding var text: String
     let language: String?
@@ -15,6 +265,8 @@ public struct SourceEditorTextView: NSViewRepresentable {
     let scrollRequestCounter: Int
     let dark: Bool
     let increasedContrast: Bool
+    let draftRevision: UInt64?
+    let onEditorTextChange: ((String, Int) -> UInt64)?
     let onCompositionChanged: (UUID, Bool) -> Void
     let onSave: () -> Void
 
@@ -26,6 +278,8 @@ public struct SourceEditorTextView: NSViewRepresentable {
         scrollRequestCounter: Int,
         dark: Bool,
         increasedContrast: Bool,
+        draftRevision: UInt64? = nil,
+        onEditorTextChange: ((String, Int) -> UInt64)? = nil,
         onCompositionChanged: @escaping (UUID, Bool) -> Void = { _, _ in },
         onSave: @escaping () -> Void
     ) {
@@ -36,6 +290,8 @@ public struct SourceEditorTextView: NSViewRepresentable {
         self.scrollRequestCounter = scrollRequestCounter
         self.dark = dark
         self.increasedContrast = increasedContrast
+        self.draftRevision = draftRevision
+        self.onEditorTextChange = onEditorTextChange
         self.onCompositionChanged = onCompositionChanged
         self.onSave = onSave
     }
@@ -99,7 +355,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
             height: CGFloat.greatestFiniteMagnitude
         )
         textView.textContainer?.lineFragmentPadding = 4
-        textView.string = text
+        textView.setTextResettingLineIndex(text)
         Self.applyParagraphStyle(to: textView)
         textView.highlightedLine = highlightedLine
         textView.darkTheme = dark
@@ -137,7 +393,8 @@ public struct SourceEditorTextView: NSViewRepresentable {
         context.coordinator.textView = textView
         context.coordinator.scrollView = scrollView
         context.coordinator.rulerView = gutter
-        context.coordinator.applySyntaxHighlightingImmediate()
+        context.coordinator.installScrollObserver(on: scrollView)
+        context.coordinator.scheduleSyntaxHighlighting(debounceMs: 0)
         context.coordinator.scrollToHighlightedLineIfNeeded(force: true)
         return container
     }
@@ -177,29 +434,46 @@ public struct SourceEditorTextView: NSViewRepresentable {
 
         if loadChanged {
             coordinator.lastLoadToken = documentLoadToken
+            coordinator.lastLanguage = language
+            coordinator.clearEditorSyncMarkers()
             coordinator.isProgrammaticUpdate = true
             textView.unmarkText()
-            textView.string = text
+            textView.setTextResettingLineIndex(text)
             Self.applyParagraphStyle(to: textView)
             coordinator.editorUndoManager.removeAllActions()
             coordinator.wasComposing = false
             coordinator.isProgrammaticUpdate = false
-            coordinator.applySyntaxHighlightingImmediate()
+            coordinator.scheduleSyntaxHighlighting(debounceMs: 0)
             coordinator.rulerView?.needsDisplay = true
-        } else if !textView.hasMarkedText(), textView.string != text {
-            coordinator.isProgrammaticUpdate = true
-            let savedSelection = textView.selectedRange()
-            textView.string = text
-            Self.applyParagraphStyle(to: textView)
-            let maxLoc = (text as NSString).length
-            let clamped = NSRange(location: min(savedSelection.location, maxLoc), length: 0)
-            textView.setSelectedRange(clamped)
-            coordinator.isProgrammaticUpdate = false
-            coordinator.applySyntaxHighlightingImmediate()
-            coordinator.rulerView?.needsDisplay = true
+        } else if !textView.hasMarkedText() {
+            let needsExternalSync: Bool
+            if let rev = draftRevision, rev == coordinator.lastEditorCommittedRevision {
+                needsExternalSync = false
+            } else if draftRevision == nil, coordinator.matchesLastEmittedText(text) {
+                needsExternalSync = false
+            } else {
+                needsExternalSync = textView.string != text
+            }
+            if needsExternalSync {
+                coordinator.clearEditorSyncMarkers()
+                coordinator.isProgrammaticUpdate = true
+                let savedSelection = textView.selectedRange()
+                textView.setTextResettingLineIndex(text)
+                Self.applyParagraphStyle(to: textView)
+                let maxLoc = (text as NSString).length
+                let clamped = NSRange(location: min(savedSelection.location, maxLoc), length: 0)
+                textView.setSelectedRange(clamped)
+                coordinator.isProgrammaticUpdate = false
+                coordinator.scheduleSyntaxHighlighting(debounceMs: 0)
+                coordinator.rulerView?.needsDisplay = true
+            } else if themeChanged || langChanged {
+                coordinator.lastLanguage = language
+                coordinator.scheduleSyntaxHighlighting(debounceMs: 0)
+                coordinator.rulerView?.needsDisplay = true
+            }
         } else if themeChanged || langChanged {
             coordinator.lastLanguage = language
-            coordinator.applySyntaxHighlightingImmediate()
+            coordinator.scheduleSyntaxHighlighting(debounceMs: 0)
             coordinator.rulerView?.needsDisplay = true
         }
 
@@ -210,6 +484,7 @@ public struct SourceEditorTextView: NSViewRepresentable {
     }
 
     public static func dismantleNSView(_ nsView: NSView, coordinator: Coordinator) {
+        coordinator.teardown()
         guard let textView = coordinator.textView else { return }
         textView.onMarkedTextChanged = nil
         textView.delegate = nil
@@ -248,7 +523,14 @@ public struct SourceEditorTextView: NSViewRepresentable {
         var lastDark: Bool
         var lastIncreasedContrast: Bool
         var isProgrammaticUpdate = false
+        var lastEditorCommittedRevision: UInt64?
+        private var lastEmittedStorageAddress: UInt?
+        private var lastEmittedUTF8Count: Int = -1
+        private var highlightGeneration: UInt64 = 0
         private var highlightTask: Task<Void, Never>?
+        private var activeHighlightMode: SourceHighlightMode = .full
+        private var lastHighlightedWindowRange: NSRange?
+        private nonisolated(unsafe) var scrollBoundsObserver: NSObjectProtocol?
 
         init(parent: SourceEditorTextView) {
             self.parent = parent
@@ -262,6 +544,69 @@ public struct SourceEditorTextView: NSViewRepresentable {
 
         deinit {
             highlightTask?.cancel()
+            if let scrollBoundsObserver {
+                NotificationCenter.default.removeObserver(scrollBoundsObserver)
+            }
+        }
+
+        func teardown() {
+            highlightGeneration &+= 1
+            highlightTask?.cancel()
+            highlightTask = nil
+            if let scrollBoundsObserver {
+                NotificationCenter.default.removeObserver(scrollBoundsObserver)
+                self.scrollBoundsObserver = nil
+            }
+        }
+
+        func installScrollObserver(on scrollView: NSScrollView) {
+            if let scrollBoundsObserver {
+                NotificationCenter.default.removeObserver(scrollBoundsObserver)
+                self.scrollBoundsObserver = nil
+            }
+            scrollBoundsObserver = NotificationCenter.default.addObserver(
+                forName: NSView.boundsDidChangeNotification,
+                object: scrollView.contentView,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.activeHighlightMode == .visibleWindow else { return }
+                    self.scheduleSyntaxHighlighting(debounceMs: 60)
+                }
+            }
+        }
+
+        func clearEditorSyncMarkers() {
+            lastEditorCommittedRevision = nil
+            lastEmittedStorageAddress = nil
+            lastEmittedUTF8Count = -1
+        }
+
+        func matchesLastEmittedText(_ candidate: String) -> Bool {
+            guard let expectedAddress = lastEmittedStorageAddress,
+                  candidate.utf8.count == lastEmittedUTF8Count else {
+                return false
+            }
+            let currentAddress = candidate.utf8.withContiguousStorageIfAvailable { buffer -> UInt? in
+                buffer.baseAddress.map { UInt(bitPattern: $0) }
+            } ?? nil
+            return currentAddress == expectedAddress
+        }
+
+        private func commitEditorTextToParent(_ textView: SourceEditorNSTextView) {
+            let current = textView.string
+            if let onEditorTextChange = parent.onEditorTextChange {
+                lastEditorCommittedRevision = onEditorTextChange(current, textView.lineOffsetIndex.lfLineCount)
+                lastEmittedStorageAddress = nil
+                lastEmittedUTF8Count = -1
+            } else {
+                lastEditorCommittedRevision = nil
+                lastEmittedUTF8Count = current.utf8.count
+                lastEmittedStorageAddress = current.utf8.withContiguousStorageIfAvailable { buffer -> UInt? in
+                    buffer.baseAddress.map { UInt(bitPattern: $0) }
+                } ?? nil
+                parent.text = current
+            }
         }
 
         public func undoManager(for view: NSTextView) -> UndoManager? {
@@ -273,7 +618,9 @@ public struct SourceEditorTextView: NSViewRepresentable {
             let marked = textView.hasMarkedText()
             guard marked != wasComposing else { return }
             wasComposing = marked
-            if !marked { parent.text = textView.string }
+            if !marked {
+                commitEditorTextToParent(textView)
+            }
             parent.onCompositionChanged(lastLoadToken, marked)
         }
 
@@ -281,58 +628,194 @@ public struct SourceEditorTextView: NSViewRepresentable {
             guard !isProgrammaticUpdate, let textView else { return }
             syncComposition()
             if !textView.hasMarkedText() {
-                parent.text = textView.string
+                commitEditorTextToParent(textView)
             }
             rulerView?.needsDisplay = true
-            scheduleDebouncedSyntaxHighlight()
+            scheduleSyntaxHighlighting(debounceMs: 120)
         }
 
         func triggerSave() {
             guard let textView, !textView.hasMarkedText() else { return }
-            if parent.text != textView.string {
-                parent.text = textView.string
+            if let rev = parent.draftRevision, rev == lastEditorCommittedRevision {
+                // Already synced with FileInspectorStore.
+            } else if parent.text != textView.string {
+                commitEditorTextToParent(textView)
             }
             parent.onSave()
         }
 
-        private func scheduleDebouncedSyntaxHighlight() {
+        func scheduleSyntaxHighlighting(debounceMs: Int) {
+            highlightGeneration &+= 1
+            let generation = highlightGeneration
             highlightTask?.cancel()
-            highlightTask = Task { @MainActor [weak self] in
-                try? await Task.sleep(for: .milliseconds(120))
-                guard !Task.isCancelled else { return }
-                self?.applySyntaxHighlightingImmediate()
-            }
-        }
+            highlightTask = nil
 
-        func applySyntaxHighlightingImmediate() {
-            highlightTask?.cancel()
-            guard let textView,
-                  let layoutManager = textView.layoutManager else { return }
-            let source = textView.string
-            let nsLen = (source as NSString).length
-            let fullRange = NSRange(location: 0, length: nsLen)
-            let palette = MarkdownVisualPalette.forTheme(
-                dark: parent.dark,
-                increasedContrast: parent.increasedContrast
-            )
-            layoutManager.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+            guard let textView, let layoutManager = textView.layoutManager else { return }
+            let nsText = textView.string as NSString
+            let nsLen = nsText.length
             guard nsLen > 0, let lang = parent.language, !lang.isEmpty else {
+                activeHighlightMode = .full
+                lastHighlightedWindowRange = nil
+                if nsLen > 0 {
+                    layoutManager.removeTemporaryAttribute(
+                        .foregroundColor,
+                        forCharacterRange: NSRange(location: 0, length: nsLen)
+                    )
+                }
                 textView.needsDisplay = true
                 return
             }
-            let tokens = highlightSyntax(language: lang, source: source)
-            guard !tokens.isEmpty else { return }
-            let mapper = ScalarUTF16Mapper(source)
-            for token in tokens {
-                guard let range = mapper.nsRange(scalarStart: Int(token.start), scalarEnd: Int(token.end)),
-                      NSMaxRange(range) <= nsLen else { continue }
-                layoutManager.addTemporaryAttribute(
-                    .foregroundColor,
-                    value: palette.nsColor(for: token.kind),
-                    forCharacterRange: range
-                )
+
+            let source = textView.string
+            let dark = parent.dark
+            let increasedContrast = parent.increasedContrast
+
+            // Large files (> 512 KB) use a visible-line slice so we never scan or apply millions
+            // of temporary attributes on the main thread.
+            let byteCount = source.utf8.count
+            if byteCount > SourceEditorTextView.fullHighlightMaxBytes {
+                activeHighlightMode = .visibleWindow
+                guard let windowRange = computeVisibleHighlightRange(for: textView) else { return }
+                let slice = nsText.substring(with: windowRange)
+                highlightTask = Task { @MainActor [weak self] in
+                    if debounceMs > 0 {
+                        try? await Task.sleep(for: .milliseconds(debounceMs))
+                    }
+                    guard let self, !Task.isCancelled, self.highlightGeneration == generation else { return }
+                    let result: [HighlightedTokenRange]? = await Task.detached(priority: .utility) {
+                        guard SourceEditorTextView.highlightMode(for: slice) != .skipLongLine else {
+                            return nil
+                        }
+                        let tokens = highlightSyntax(language: lang, source: slice)
+                        guard !tokens.isEmpty else { return [] }
+                        let mapper = ScalarUTF16Mapper(slice)
+                        var mapped: [HighlightedTokenRange] = []
+                        mapped.reserveCapacity(tokens.count)
+                        for token in tokens {
+                            guard let localRange = mapper.nsRange(
+                                scalarStart: Int(token.start),
+                                scalarEnd: Int(token.end)
+                            ) else { continue }
+                            mapped.append(HighlightedTokenRange(
+                                range: NSRange(
+                                    location: windowRange.location + localRange.location,
+                                    length: localRange.length
+                                ),
+                                kind: token.kind
+                            ))
+                        }
+                        return mapped
+                    }.value
+                    guard !Task.isCancelled,
+                          self.highlightGeneration == generation,
+                          let currentTextView = self.textView,
+                          let currentLayout = currentTextView.layoutManager else { return }
+                    let currentLen = (currentTextView.string as NSString).length
+                    guard currentLen == nsLen, NSMaxRange(windowRange) <= currentLen else { return }
+                    if let previous = self.lastHighlightedWindowRange, NSMaxRange(previous) <= currentLen {
+                        currentLayout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: previous)
+                    }
+                    currentLayout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: windowRange)
+                    guard let mapped = result else {
+                        self.lastHighlightedWindowRange = nil
+                        currentTextView.needsDisplay = true
+                        return
+                    }
+                    let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
+                    for item in mapped where NSMaxRange(item.range) <= currentLen {
+                        currentLayout.addTemporaryAttribute(
+                            .foregroundColor,
+                            value: palette.nsColor(for: item.kind),
+                            forCharacterRange: item.range
+                        )
+                    }
+                    self.lastHighlightedWindowRange = windowRange
+                    currentTextView.needsDisplay = true
+                }
+                return
             }
-            textView.needsDisplay = true
+
+            activeHighlightMode = .full
+            highlightTask = Task { @MainActor [weak self] in
+                if debounceMs > 0 {
+                    try? await Task.sleep(for: .milliseconds(debounceMs))
+                }
+                guard let self, !Task.isCancelled, self.highlightGeneration == generation else { return }
+                let outcome: (mode: SourceHighlightMode, spans: [HighlightedTokenRange]) =
+                    await Task.detached(priority: .utility) {
+                        let mode = SourceEditorTextView.highlightMode(for: source)
+                        guard mode == .full else { return (mode, []) }
+                        let tokens = highlightSyntax(language: lang, source: source)
+                        guard !tokens.isEmpty else { return (.full, []) }
+                        let mapper = ScalarUTF16Mapper(source)
+                        var mapped: [HighlightedTokenRange] = []
+                        mapped.reserveCapacity(tokens.count)
+                        for token in tokens {
+                            guard let range = mapper.nsRange(
+                                scalarStart: Int(token.start),
+                                scalarEnd: Int(token.end)
+                            ) else { continue }
+                            mapped.append(HighlightedTokenRange(range: range, kind: token.kind))
+                        }
+                        return (.full, mapped)
+                    }.value
+                guard !Task.isCancelled,
+                      self.highlightGeneration == generation,
+                      let currentTextView = self.textView,
+                      let currentLayout = currentTextView.layoutManager else { return }
+                let currentLen = (currentTextView.string as NSString).length
+                guard currentLen == nsLen else { return }
+                self.activeHighlightMode = outcome.mode
+                self.lastHighlightedWindowRange = nil
+                let fullRange = NSRange(location: 0, length: currentLen)
+                currentLayout.removeTemporaryAttribute(.foregroundColor, forCharacterRange: fullRange)
+                if outcome.mode == .full && !outcome.spans.isEmpty {
+                    let palette = MarkdownVisualPalette.forTheme(dark: dark, increasedContrast: increasedContrast)
+                    for item in outcome.spans where NSMaxRange(item.range) <= currentLen {
+                        currentLayout.addTemporaryAttribute(
+                            .foregroundColor,
+                            value: palette.nsColor(for: item.kind),
+                            forCharacterRange: item.range
+                        )
+                    }
+                }
+                currentTextView.needsDisplay = true
+            }
+        }
+
+        private func computeVisibleHighlightRange(for textView: SourceEditorNSTextView) -> NSRange? {
+            guard let layoutManager = textView.layoutManager,
+                  let container = textView.textContainer else { return nil }
+            let totalLen = (textView.string as NSString).length
+            guard totalLen > 0 else { return nil }
+            let index = textView.lineOffsetIndex
+            let visibleRect = textView.visibleRect
+            let originY = textView.textContainerOrigin.y
+            let queryRect = NSRect(
+                x: 0,
+                y: max(0, visibleRect.minY - originY),
+                width: max(1, visibleRect.maxX),
+                height: max(200, visibleRect.height)
+            )
+            let visibleGlyphs = layoutManager.glyphRange(forBoundingRect: queryRect, in: container)
+            let firstChar: Int
+            let lastChar: Int
+            if visibleGlyphs.location != NSNotFound {
+                let charRange = layoutManager.characterRange(forGlyphRange: visibleGlyphs, actualGlyphRange: nil)
+                firstChar = min(charRange.location, totalLen)
+                lastChar = min(NSMaxRange(charRange), totalLen)
+            } else {
+                firstChar = 0
+                lastChar = min(totalLen, SourceEditorTextView.visibleWindowMaxUTF16Length)
+            }
+            let startLine = max(1, index.lineNumber(forUTF16Offset: firstChar) - SourceEditorTextView.visibleWindowBufferLines)
+            let endLine = min(index.lineCount, index.lineNumber(forUTF16Offset: lastChar) + SourceEditorTextView.visibleWindowBufferLines)
+            let startLoc = index.utf16Range(forLine: startLine)?.location ?? 0
+            let endRange = index.utf16Range(forLine: endLine)
+            let endLoc = min(totalLen, endRange.map { NSMaxRange($0) } ?? totalLen)
+            let cappedLen = min(max(0, endLoc - startLoc), SourceEditorTextView.visibleWindowMaxUTF16Length)
+            guard cappedLen > 0 else { return nil }
+            return NSRange(location: startLoc, length: cappedLen)
         }
 
         func scrollToHighlightedLineIfNeeded(force: Bool) {
@@ -340,22 +823,10 @@ public struct SourceEditorTextView: NSViewRepresentable {
                   let textView else { return }
             let nsText = textView.string as NSString
             guard nsText.length > 0 else { return }
-            var currentLine = 1
-            var lineRange = NSRange(location: 0, length: 0)
-            var index = 0
-            while index <= nsText.length {
-                lineRange = nsText.lineRange(for: NSRange(location: min(index, max(0, nsText.length - 1)), length: 0))
-                if currentLine == targetLine {
-                    break
-                }
-                let nextIndex = NSMaxRange(lineRange)
-                if nextIndex <= index || nextIndex >= nsText.length {
-                    break
-                }
-                index = nextIndex
-                currentLine += 1
-            }
-            let targetStartRange = NSRange(location: lineRange.location, length: 0)
+            let index = textView.lineOffsetIndex
+            let clampedLine = min(targetLine, index.lineCount)
+            let lineLoc = index.utf16Range(forLine: clampedLine)?.location ?? 0
+            let targetStartRange = NSRange(location: min(lineLoc, nsText.length), length: 0)
             DispatchQueue.main.async { [weak textView, weak scrollView, weak rulerView] in
                 guard let textView else { return }
                 textView.scrollRangeToVisible(targetStartRange)
@@ -373,12 +844,65 @@ public struct SourceEditorTextView: NSViewRepresentable {
     }
 }
 
-/// Custom editable `NSTextView` with target-line highlight band and `Cmd+S` save key handling.
+/// Custom editable `NSTextView` with `LineOffsetIndex`-backed target-line highlight band
+/// and `Cmd+S` save key handling.
 public final class SourceEditorNSTextView: NSTextView {
     public var highlightedLine: Int?
     public var darkTheme: Bool = false
     public var onSaveShortcut: (() -> Void)?
     var onMarkedTextChanged: (() -> Void)?
+    public private(set) var lineOffsetIndex = LineOffsetIndex("")
+    private var suppressIncrementalIndexUpdates = false
+    private nonisolated(unsafe) var storageEditingObserver: NSObjectProtocol?
+
+    public override init(frame frameRect: NSRect, textContainer container: NSTextContainer?) {
+        super.init(frame: frameRect, textContainer: container)
+        installStorageObserver()
+    }
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        installStorageObserver()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        installStorageObserver()
+    }
+
+    deinit {
+        if let storageEditingObserver {
+            NotificationCenter.default.removeObserver(storageEditingObserver)
+        }
+    }
+
+    private func installStorageObserver() {
+        guard storageEditingObserver == nil, let storage = textStorage else { return }
+        storageEditingObserver = NotificationCenter.default.addObserver(
+            forName: NSTextStorage.didProcessEditingNotification,
+            object: storage,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self,
+                      !self.suppressIncrementalIndexUpdates,
+                      let editedStorage = self.textStorage,
+                      editedStorage.editedMask.contains(.editedCharacters) else { return }
+                self.lineOffsetIndex.applyEdit(
+                    in: editedStorage.string as NSString,
+                    editedRange: editedStorage.editedRange,
+                    changeInLength: editedStorage.changeInLength
+                )
+            }
+        }
+    }
+
+    func setTextResettingLineIndex(_ newText: String) {
+        suppressIncrementalIndexUpdates = true
+        self.string = newText
+        self.lineOffsetIndex = LineOffsetIndex(newText)
+        suppressIncrementalIndexUpdates = false
+    }
 
     public override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange)
@@ -410,21 +934,9 @@ public final class SourceEditorNSTextView: NSTextView {
         let nsText = string as NSString
         guard nsText.length > 0 else { return }
 
-        var currentLine = 1
-        var index = 0
-        var lineCharRange: NSRange?
-        while index < nsText.length {
-            let range = nsText.lineRange(for: NSRange(location: index, length: 0))
-            if currentLine == targetLine {
-                lineCharRange = range
-                break
-            }
-            let next = NSMaxRange(range)
-            if next <= index { break }
-            index = next
-            currentLine += 1
-        }
-        guard let charRange = lineCharRange else { return }
+        guard let charRange = lineOffsetIndex.utf16Range(forLine: targetLine),
+              charRange.location < nsText.length,
+              charRange.length > 0 else { return }
         let glyphRange = layoutManager.glyphRange(forCharacterRange: charRange, actualCharacterRange: nil)
         guard glyphRange.location != NSNotFound else { return }
         var lineRect = layoutManager.boundingRect(forGlyphRange: glyphRange, in: textContainer)
@@ -508,6 +1020,14 @@ public final class LineNumberRulerView: NSView {
             return
         }
 
+        let index: LineOffsetIndex
+        if let sourceTextView = textView as? SourceEditorNSTextView,
+           sourceTextView.lineOffsetIndex.utf16Length == nsText.length {
+            index = sourceTextView.lineOffsetIndex
+        } else {
+            index = LineOffsetIndex(nsString: nsText)
+        }
+
         let fullWidth = NSRect(
             x: 0, y: max(0, visibleTop - originY),
             width: max(bounds.width, visibleRect.maxX), height: visibleRect.height
@@ -516,21 +1036,12 @@ public final class LineNumberRulerView: NSView {
         guard visibleGlyphRange.location != NSNotFound else { return }
         let firstChar = visibleGlyphRange.length == 0
             ? nsText.length : layoutManager.characterIndexForGlyph(at: visibleGlyphRange.location)
-        // Count lines preceding the first visible character.
-        var lineNumber = 1
-        var scanIdx = 0
-        while scanIdx < firstChar && scanIdx < nsText.length {
-            let lineRange = nsText.lineRange(for: NSRange(location: scanIdx, length: 0))
-            let next = NSMaxRange(lineRange)
-            if next <= scanIdx { break }
-            scanIdx = next
-            lineNumber += 1
-        }
+        var lineNumber = index.lineNumber(forUTF16Offset: firstChar)
 
-        var charIndex = firstChar
         let visibleCharEnd = NSMaxRange(layoutManager.characterRange(forGlyphRange: visibleGlyphRange, actualGlyphRange: nil))
-        while charIndex <= visibleCharEnd && charIndex < nsText.length {
-            let lineRange = nsText.lineRange(for: NSRange(location: charIndex, length: 0))
+        while let lineRange = index.utf16Range(forLine: lineNumber),
+              lineRange.location <= visibleCharEnd,
+              lineRange.location < nsText.length {
             let glyphIndex = layoutManager.glyphIndexForCharacter(at: lineRange.location)
             var effectiveRange = NSRange(location: 0, length: 0)
             let lineRect = layoutManager.lineFragmentRect(forGlyphAt: glyphIndex, effectiveRange: &effectiveRange)
@@ -547,9 +1058,7 @@ public final class LineNumberRulerView: NSView {
                 font: font,
                 color: isHighlighted ? activeColor : normalColor
             )
-            let next = NSMaxRange(lineRange)
-            if next <= charIndex { break }
-            charIndex = next
+            if lineRange.length == 0 { break }
             lineNumber += 1
         }
 
@@ -558,9 +1067,10 @@ public final class LineNumberRulerView: NSView {
             let extra = layoutManager.extraLineFragmentRect
             if extra.height > 0 {
                 let y = extra.minY + originY - visibleTop
-                let isHighlighted = highlightedLine == lineNumber
+                let trailingLine = index.lineCount
+                let isHighlighted = highlightedLine == trailingLine
                 drawLineNumber(
-                    lineNumber,
+                    trailingLine,
                     y: y,
                     height: extra.height,
                     font: font,

@@ -146,15 +146,47 @@ public final class FileInspectorStore {
     public var entries: [FileDirectoryEntry] = []
     public var expandedDirectoryPaths: Set<String> = []
     public var treeReloadToken: Int = 0
-    public var document: FileDocumentSnapshot?
+    public var document: FileDocumentSnapshot? {
+        didSet {
+            baselineUTF8Count = document?.text.utf8.count ?? 0
+            refreshDerivedDraftState(recountLines: false)
+        }
+    }
     public private(set) var previewImage: NSImage?
-    public var draftText: String = ""
+    public var draftText: String = "" {
+        didSet {
+            draftRevision &+= 1
+            let precomputed = pendingEditorLineCount
+            pendingEditorLineCount = nil
+            if let precomputed {
+                if draftLineCount != precomputed {
+                    draftLineCount = precomputed
+                }
+                refreshDerivedDraftState(recountLines: false)
+            } else {
+                refreshDerivedDraftState(recountLines: true)
+            }
+        }
+    }
+    public private(set) var draftRevision: UInt64 = 0
+    public private(set) var isDirty: Bool = false
+    public private(set) var draftLineCount: Int = 1
+    public var isInspectorVisible: Bool = true
+    public var isHostWindowVisible: Bool = true
     public var isComposingText = false
     private var isSaving = false
     private var documentOpenRequest = UUID()
     private var diskCheckRequest = UUID()
-    private var passiveCheck: Task<ExternalFileChangeResult, Never>?
-    public var errorMessage: String?
+    @ObservationIgnored private var passiveCheck: Task<ExternalFileChangeResult, Never>?
+    @ObservationIgnored private var directoryRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var directoryRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var baselineUTF8Count: Int = 0
+    @ObservationIgnored private var pendingEditorLineCount: Int?
+    public var errorMessage: String? {
+        didSet {
+            refreshDerivedDraftState(recountLines: false)
+        }
+    }
     public var saveErrorMessage: String?
     public var externalConflictText: String?
     public var externalConflictFingerprint: FileDiskFingerprint?
@@ -169,17 +201,16 @@ public final class FileInspectorStore {
         errorMessage == nil && document?.content == .text
     }
 
+    public var shouldPollExternalChanges: Bool {
+        isTextDocument && isInspectorVisible && isHostWindowVisible
+    }
+
     public var canTogglePreviewAndSource: Bool {
         guard let document, errorMessage == nil else { return false }
         return isTextDocument || Self.isSVG(document.url)
     }
 
     public var isEditableDocument: Bool { isTextDocument }
-
-    public var isDirty: Bool {
-        guard isTextDocument, let document else { return false }
-        return !draftText.utf8.elementsEqual(document.text.utf8)
-    }
 
     public var hasUnsavedEdits: Bool { isTextDocument && (isDirty || isComposingText) }
 
@@ -191,8 +222,51 @@ public final class FileInspectorStore {
         isEditableDocument && !isSaving && !isComposingText && (isDirty || hasExternalConflict)
     }
 
-    public var draftLineCount: Int {
-        draftText.utf8.reduce(1) { count, byte in count + (byte == 0x0A ? 1 : 0) }
+    @discardableResult
+    public func updateDraftTextFromEditor(_ newText: String, lineCount: Int) -> UInt64 {
+        pendingEditorLineCount = max(1, lineCount)
+        draftText = newText
+        return draftRevision
+    }
+
+    private func refreshDerivedDraftState(recountLines: Bool) {
+        if recountLines {
+            let nextCount = Self.countDraftLines(in: draftText)
+            if draftLineCount != nextCount {
+                draftLineCount = nextCount
+            }
+        }
+        let nextDirty: Bool
+        if isTextDocument, let document {
+            if draftText.utf8.count != baselineUTF8Count {
+                nextDirty = true
+            } else {
+                nextDirty = !draftText.utf8.elementsEqual(document.text.utf8)
+            }
+        } else {
+            nextDirty = false
+        }
+        if isDirty != nextDirty {
+            isDirty = nextDirty
+        }
+    }
+
+    private nonisolated static func countDraftLines(in text: String) -> Int {
+        var count = 1
+        for byte in text.utf8 where byte == 0x0A {
+            count += 1
+        }
+        return count
+    }
+
+    public func teardown() {
+        passiveCheck?.cancel()
+        passiveCheck = nil
+        directoryRefreshGeneration &+= 1
+        directoryRefreshTask?.cancel()
+        directoryRefreshTask = nil
+        documentOpenRequest = UUID()
+        diskCheckRequest = UUID()
     }
 
     public var headerTitle: String {
@@ -489,13 +563,13 @@ public final class FileInspectorStore {
         let loadsImage = Self.isImagePath(stdURL) && svgMode != .source
         let request = UUID()
         documentOpenRequest = request
-        let previousDraft = draftText
+        let previousRevision = draftRevision
         let wasComposing = isComposingText
         let result = await Task.detached(priority: .userInitiated) {
             Self.readDisk(stdURL, loadsImage: loadsImage)
         }.value
         guard documentOpenRequest == request else { return }
-        if !draftText.utf8.elementsEqual(previousDraft.utf8) || (isComposingText && !wasComposing) {
+        if draftRevision != previousRevision || (isComposingText && !wasComposing) {
             pendingUnsavedAction = .openFile(url: stdURL, line: line, preferredMode: preferredMode)
             return
         }
@@ -514,7 +588,8 @@ public final class FileInspectorStore {
         previewImage = nil
         errorMessage = nil
         switch result {
-        case let .file(loaded, loadedLines, loadedFingerprint):
+        case let .file(loaded, loadedLines, loadedFingerprint),
+             let .sameContentMetadataUpdated(loaded, loadedLines, loadedFingerprint):
             (text, lines, fingerprint) = (loaded, loadedLines, loadedFingerprint)
             content = .text
         case let .image(metadata, image):
@@ -539,6 +614,7 @@ public final class FileInspectorStore {
             fingerprint: fingerprint,
             content: content
         )
+        pendingEditorLineCount = max(1, lines.count)
         draftText = text
         isComposingText = false
         externalConflictText = nil
@@ -637,7 +713,16 @@ public final class FileInspectorStore {
         diskCheckRequest = request
         let conflict = externalConflictFingerprint
         let known = forceRead ? nil : (conflict ?? doc.fingerprint)
-        let result = await Task.detached(priority: .utility) { Self.readDisk(doc.url, matching: known) }.value
+        let baseline = doc.fingerprint
+        let baselineText = doc.text
+        let result = await Task.detached(priority: .utility) {
+            Self.readDisk(
+                doc.url,
+                matching: known,
+                baselineFingerprint: baseline,
+                baselineText: baselineText
+            )
+        }.value
         guard documentLoadToken == token, diskCheckRequest == request, let current = document else {
             return .unavailable
         }
@@ -645,25 +730,23 @@ public final class FileInspectorStore {
         switch result {
         case .matches:
             return conflict == nil ? .unchanged : .conflictDetected
+        case let .sameContentMetadataUpdated(diskText, lines, fingerprint):
+            if fingerprint != baseline || hasExternalConflict {
+                updateBaseline(current, text: diskText, lines: lines, fingerprint: fingerprint)
+            }
+            return .unchanged
         case .image, .nonText, .unavailable:
             externalConflictText = nil
             externalConflictFingerprint = nil
             return .unavailable
         case let .file(diskText, lines, fingerprint):
-            if let baseline = doc.fingerprint,
-               fingerprint.contentHash == baseline.contentHash,
-               diskText.utf8.elementsEqual(doc.text.utf8) {
-                if fingerprint != baseline || hasExternalConflict {
-                    updateBaseline(current, text: diskText, lines: lines, fingerprint: fingerprint)
-                }
-                return .unchanged
-            }
             if hasUnsavedEdits {
                 externalConflictText = diskText
                 externalConflictFingerprint = fingerprint
                 return .conflictDetected
             }
             updateBaseline(current, text: diskText, lines: lines, fingerprint: fingerprint)
+            pendingEditorLineCount = max(1, lines.count)
             draftText = diskText
             saveErrorMessage = nil
             documentLoadToken = UUID()
@@ -704,6 +787,7 @@ public final class FileInspectorStore {
 
     private enum DiskRead: Sendable {
         case matches
+        case sameContentMetadataUpdated(String, [String], FileDiskFingerprint)
         case file(String, [String], FileDiskFingerprint)
         case image(FileImageMetadata, NSImage)
         case nonText(Int64, FileNonTextReason)
@@ -741,7 +825,9 @@ public final class FileInspectorStore {
     private nonisolated static func readDisk(
         _ url: URL,
         loadsImage: Bool = false,
-        matching known: FileDiskFingerprint? = nil
+        matching known: FileDiskFingerprint? = nil,
+        baselineFingerprint: FileDiskFingerprint? = nil,
+        baselineText: String? = nil
     ) -> DiskRead {
         let resolved = url.resolvingSymlinksInPath()
         guard let before = diskMetadata(resolved) else { return .unavailable }
@@ -766,7 +852,14 @@ public final class FileInspectorStore {
             guard !data.contains(0), let text = String(data: data, encoding: .utf8) else {
                 return .nonText(after.size, .binary)
             }
-            return .file(text, lines(in: text), FileDiskFingerprint.compute(data: data, modificationDate: after.date))
+            let computed = FileDiskFingerprint.compute(data: data, modificationDate: after.date)
+            if let baselineFingerprint,
+               let baselineText,
+               computed.contentHash == baselineFingerprint.contentHash,
+               text.utf8.elementsEqual(baselineText.utf8) {
+                return .sameContentMetadataUpdated(text, lines(in: text), computed)
+            }
+            return .file(text, lines(in: text), computed)
         } catch {
             return .unavailable
         }
@@ -865,6 +958,40 @@ public final class FileInspectorStore {
         homeDir: String = NSHomeDirectory()
     ) -> Bool {
         guard let command = externalEditor else { return NSWorkspace.shared.open(url) }
+        return Self.launchExternalEditor(at: url, command: command, pathEnv: pathEnv, homeDir: homeDir)
+    }
+
+    /// Probes the configured external editor executable and spawns the process off `@MainActor`.
+    @discardableResult
+    public func openEntryExternallyAsync(
+        at url: URL,
+        externalEditor: [String]?,
+        pathEnv: String? = nil,
+        homeDir: String = NSHomeDirectory()
+    ) async -> Bool {
+        guard let command = externalEditor else { return NSWorkspace.shared.open(url) }
+        return await Task.detached(priority: .userInitiated) {
+            Self.launchExternalEditor(at: url, command: command, pathEnv: pathEnv, homeDir: homeDir)
+        }.value
+    }
+
+    @discardableResult
+    public func openCurrentExternallyAsync(
+        externalEditor: [String]?,
+        pathEnv: String? = nil,
+        homeDir: String = NSHomeDirectory()
+    ) async -> Bool {
+        guard let url = document?.url else { return false }
+        if !isTextDocument, errorMessage == nil { return NSWorkspace.shared.open(url) }
+        return await openEntryExternallyAsync(at: url, externalEditor: externalEditor, pathEnv: pathEnv, homeDir: homeDir)
+    }
+
+    public nonisolated static func launchExternalEditor(
+        at url: URL,
+        command: [String],
+        pathEnv: String?,
+        homeDir: String
+    ) -> Bool {
         guard let program = command.first, !program.isEmpty else { return false }
 
         var environment = ProcessInfo.processInfo.environment
@@ -883,6 +1010,33 @@ public final class FileInspectorStore {
         } catch {
             return false
         }
+    }
+
+    public func reloadDirectoryEntriesAsync() async {
+        directoryRefreshGeneration &+= 1
+        let generation = directoryRefreshGeneration
+        directoryRefreshTask?.cancel()
+        directoryRefreshTask = nil
+        guard let dir = currentDirectoryURL else {
+            entries = []
+            treeReloadToken += 1
+            return
+        }
+        let targetPath = dir.standardizedFileURL.path
+        let task = Task { @MainActor [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                Self.listDirectoryEntries(at: dir)
+            }.value
+            guard let self,
+                  !Task.isCancelled,
+                  self.directoryRefreshGeneration == generation,
+                  self.currentDirectoryURL?.standardizedFileURL.path == targetPath else { return }
+            self.entries = loaded
+            self.treeReloadToken += 1
+            self.directoryRefreshTask = nil
+        }
+        directoryRefreshTask = task
+        await task.value
     }
 
     public nonisolated static func listDirectoryEntries(at dir: URL) -> [FileDirectoryEntry] {

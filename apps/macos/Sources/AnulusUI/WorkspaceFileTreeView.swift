@@ -240,7 +240,13 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
                 if let rootURL {
                     let rootReal = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
                     let ancestors: Set<String> = [rootReal]
-                    let rootEntries = FileInspectorStore.listDirectoryEntries(at: rootURL)
+                    let rootEntries: [FileDirectoryEntry]
+                    if let currentDirPath = inspector.currentDirectoryURL?.standardizedFileURL.path,
+                       currentDirPath == normalizedRoot {
+                        rootEntries = inspector.entries
+                    } else {
+                        rootEntries = FileInspectorStore.listDirectoryEntries(at: rootURL)
+                    }
                     roots = rootEntries.map { WorkspaceFileTreeNode(entry: $0, ancestorRealPaths: ancestors) }
                 } else {
                     roots = []
