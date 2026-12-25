@@ -4,6 +4,7 @@
     <img src="docs/images/hero-light.svg" alt="Anulus — Native host for orchestrating local CLI agents" width="100%">
   </picture>
 </p>
+<p align="center"><sub><i>Annulo cingitur, tenui, plano, nusquam cohaerente.</i> (“It is surrounded by a thin, flat ring, nowhere touching.” — Christiaan Huygens, 1659)</sub></p>
 <p align="center"><a href="README.zh-CN.md">简体中文</a></p>
 
 <p align="center">
@@ -150,5 +151,3 @@ The `anulus` binary exposes five public subcommands, and `anulus run` reuses the
 ## License
 
 Anulus is licensed under the GNU AGPL-3.0-only license; see [LICENSE](LICENSE). Contributions are accepted under AGPL-3.0-only without a CLA.
-
-The name comes from Christiaan Huygens's 1659 Latin description of Saturn's ring, *Annulo cingitur, tenui, plano, nusquam cohaerente* ("It is surrounded by a thin, flat ring, nowhere touching").

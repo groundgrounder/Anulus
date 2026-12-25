@@ -4,6 +4,7 @@
     <img src="docs/images/hero-zh-light.svg" alt="Anulus — 面向本机 CLI Agent 的原生多工具编排宿主" width="100%">
   </picture>
 </p>
+<p align="center"><sub><i>Annulo cingitur, tenui, plano, nusquam cohaerente.</i>（「它被一道薄而平、处处不相接触的环所围绕。」— 惠更斯，1659）</sub></p>
 <p align="center"><a href="README.md">English</a></p>
 
 <p align="center">
@@ -150,5 +151,3 @@ Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流
 ## 许可证
 
 Anulus 采用 GNU AGPL-3.0-only 许可证，详见 [LICENSE](LICENSE)。外部贡献按 AGPL-3.0-only 接收，无需签署 CLA。
-
-名称取自克里斯蒂安·惠更斯 1659 年描述土星环的拉丁文 *Annulo cingitur, tenui, plano, nusquam cohaerente*（意为「它被一道薄而平、处处不相接触的环所围绕」）。
