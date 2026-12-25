@@ -36,9 +36,38 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     path::PathBuf,
     rc::Rc,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, RecvTimeoutError},
+    },
     time::Duration,
 };
+
+const INITIAL_RESTORED_ENTRIES: usize = 32;
+const RESTORED_LOAD_BATCH: usize = 24;
+const HISTORY_AUTOLOAD_TOP_MARGIN_PX: f64 = 200.0;
+const EVENT_PUMP_RECV_TIMEOUT_MS: u64 = 250;
+const EVENT_PUMP_MAX_BATCH: usize = 64;
+
+static NEXT_EVENT_PUMP_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static SESSION_WAKE_REGISTRY: RefCell<BTreeMap<u64, std::rc::Weak<ChatSessionView>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+struct EventPumpState {
+    queue: VecDeque<HostSessionEvent>,
+    wake_pending: bool,
+    disconnected: bool,
+    stop: bool,
+}
+
+struct EventPumpHandle {
+    id: u64,
+    state: Arc<Mutex<EventPumpState>>,
+}
 
 pub type ResumeSessionCallback = Rc<dyn Fn(EngineSessionId)>;
 pub type RetrySessionCallback = Rc<dyn Fn(RetryTarget)>;
@@ -206,6 +235,9 @@ pub struct ChatSessionView {
     composer: Rc<ChatComposer>,
     turns: RefCell<BTreeMap<TurnId, Rc<AssistantTurnCard>>>,
     restored_cards: RefCell<Vec<Rc<AssistantTurnCard>>>,
+    pending_older_entries: RefCell<Vec<TranscriptEntry>>,
+    loading_older_history: Cell<bool>,
+    width_relayout_pending: Cell<bool>,
     turn_usage: RefCell<BTreeMap<TurnId, TurnUsage>>,
     timeline: RefCell<Vec<TimelineItem>>,
     applied_submitted_turns: RefCell<BTreeSet<TurnId>>,
@@ -253,7 +285,8 @@ pub struct ChatSessionView {
     pending_user_input_anchor: RefCell<Option<glib::WeakRef<gtk4::Widget>>>,
     suppressing_scroll: Cell<bool>,
     scroll_pending: Cell<bool>,
-    poll_source: RefCell<Option<glib::SourceId>>,
+    event_pump: RefCell<Option<EventPumpHandle>>,
+    event_sub_active: Cell<bool>,
     resize_source: RefCell<Option<glib::SourceId>>,
     scroll_confirm_source: RefCell<Option<glib::SourceId>>,
     callbacks: ChatSessionCallbacks,
@@ -263,6 +296,8 @@ pub struct ChatSessionView {
     on_card_rendered: Rc<dyn Fn()>,
     #[cfg(test)]
     cancel_count: Cell<usize>,
+    #[cfg(test)]
+    wake_count: Cell<usize>,
 }
 
 impl ChatSessionView {
@@ -624,6 +659,9 @@ impl ChatSessionView {
             composer,
             turns: RefCell::new(BTreeMap::new()),
             restored_cards: RefCell::new(Vec::new()),
+            pending_older_entries: RefCell::new(Vec::new()),
+            loading_older_history: Cell::new(false),
+            width_relayout_pending: Cell::new(false),
             turn_usage: RefCell::new(BTreeMap::new()),
             timeline: RefCell::new(Vec::new()),
             applied_submitted_turns: RefCell::new(BTreeSet::new()),
@@ -671,7 +709,8 @@ impl ChatSessionView {
             pending_user_input_anchor: RefCell::new(None),
             suppressing_scroll: Cell::new(false),
             scroll_pending: Cell::new(false),
-            poll_source: RefCell::new(None),
+            event_pump: RefCell::new(None),
+            event_sub_active: Cell::new(false),
             resize_source: RefCell::new(None),
             scroll_confirm_source: RefCell::new(None),
             callbacks,
@@ -681,6 +720,8 @@ impl ChatSessionView {
             on_card_rendered,
             #[cfg(test)]
             cancel_count: Cell::new(0),
+            #[cfg(test)]
+            wake_count: Cell::new(0),
         });
         *self_holder.borrow_mut() = Some(Rc::downgrade(&view));
 
@@ -799,6 +840,15 @@ impl ChatSessionView {
                 } else {
                     tracking.on_value_changed(val, page, upper);
                 }
+                drop(tracking);
+                if val <= HISTORY_AUTOLOAD_TOP_MARGIN_PX
+                    && !this.pending_older_entries.borrow().is_empty()
+                {
+                    this.load_older_history_batch();
+                }
+                if this.width_relayout_pending.get() {
+                    this.relayout_visible_diagram_cards(this.content_width.get());
+                }
             }
         ));
         vadj.connect_upper_notify(glib::clone!(
@@ -847,21 +897,42 @@ impl ChatSessionView {
                                 return;
                             }
                             let latest = this.content_width.get();
-                            let restored = this.restored_cards.borrow().clone();
-                            let turns: Vec<Rc<AssistantTurnCard>> =
-                                this.turns.borrow().values().cloned().collect();
-                            for card in restored {
-                                card.relayout_to_width(latest);
-                            }
-                            for card in turns {
-                                card.relayout_to_width(latest);
-                            }
+                            this.width_relayout_pending.set(true);
+                            this.relayout_visible_diagram_cards(latest);
                         }
                     ),
                 );
                 *this.resize_source.borrow_mut() = Some(source);
             }
         ));
+    }
+
+    fn card_intersects_viewport(&self, widget: &gtk4::Widget) -> bool {
+        let adj = self.scroll.vadjustment();
+        let page = adj.page_size();
+        if page <= 0.0 || !self.messages_box.is_mapped() {
+            return false;
+        }
+        let Some(bounds) = widget.compute_bounds(&self.messages_box) else {
+            return false;
+        };
+        let top = f64::from(bounds.y());
+        let bottom = top + f64::from(bounds.height());
+        let view_top = adj.value() - 160.0;
+        let view_bottom = adj.value() + page + 160.0;
+        bottom >= view_top && top <= view_bottom
+    }
+
+    fn relayout_visible_diagram_cards(&self, width: f64) {
+        let restored = self.restored_cards.borrow().clone();
+        let turns: Vec<Rc<AssistantTurnCard>> = self.turns.borrow().values().cloned().collect();
+        for card in restored.into_iter().chain(turns) {
+            if card.has_diagrams() && self.card_intersects_viewport(card.widget.upcast_ref()) {
+                card.relayout_to_width(width);
+            } else {
+                card.update_content_width(width);
+            }
+        }
     }
 
     fn subscribe_events(self: &Rc<Self>) {
@@ -997,38 +1068,169 @@ impl ChatSessionView {
     }
 
     fn start_polling(self: &Rc<Self>, receiver: Receiver<HostSessionEvent>) {
-        if let Some(old) = self.poll_source.borrow_mut().take() {
-            old.remove();
-        }
+        self.stop_event_pump();
         if self.torn_down.get() || self.exited.get() {
             return;
         }
-        let weak = Rc::downgrade(self);
-        let source = glib::timeout_add_local(Duration::from_millis(20), move || {
-            let Some(this) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            if this.torn_down.get() {
-                this.poll_source.borrow_mut().take();
-                return glib::ControlFlow::Break;
-            }
-            for _ in 0..64 {
-                if this.torn_down.get() {
-                    this.poll_source.borrow_mut().take();
-                    return glib::ControlFlow::Break;
-                }
-                match receiver.try_recv() {
-                    Ok(event) => this.apply_event(event),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        this.poll_source.borrow_mut().take();
-                        return glib::ControlFlow::Break;
+        let pump_id = NEXT_EVENT_PUMP_ID.fetch_add(1, Ordering::Relaxed);
+        let state = Arc::new(Mutex::new(EventPumpState {
+            queue: VecDeque::new(),
+            wake_pending: false,
+            disconnected: false,
+            stop: false,
+        }));
+        SESSION_WAKE_REGISTRY.with(|registry| {
+            registry.borrow_mut().insert(pump_id, Rc::downgrade(self));
+        });
+        *self.event_pump.borrow_mut() = Some(EventPumpHandle {
+            id: pump_id,
+            state: state.clone(),
+        });
+        self.event_sub_active.set(true);
+
+        let main_context = glib::MainContext::default();
+        let _ = std::thread::Builder::new()
+            .name("anulus-session-events".to_owned())
+            .spawn(move || {
+                loop {
+                    match receiver.recv_timeout(Duration::from_millis(EVENT_PUMP_RECV_TIMEOUT_MS)) {
+                        Ok(first) => {
+                            let should_wake = {
+                                let Ok(mut guard) = state.lock() else {
+                                    break;
+                                };
+                                if guard.stop {
+                                    break;
+                                }
+                                guard.queue.push_back(first);
+                                for _ in 1..EVENT_PUMP_MAX_BATCH {
+                                    match receiver.try_recv() {
+                                        Ok(event) => guard.queue.push_back(event),
+                                        Err(_) => break,
+                                    }
+                                }
+                                if guard.wake_pending {
+                                    false
+                                } else {
+                                    guard.wake_pending = true;
+                                    true
+                                }
+                            };
+                            if should_wake {
+                                main_context.invoke(move || {
+                                    ChatSessionView::drain_event_pump(pump_id);
+                                });
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {
+                            let Ok(guard) = state.lock() else {
+                                break;
+                            };
+                            if guard.stop {
+                                break;
+                            }
+                        }
+                        Err(RecvTimeoutError::Disconnected) => {
+                            let should_wake = {
+                                let Ok(mut guard) = state.lock() else {
+                                    break;
+                                };
+                                if guard.stop {
+                                    break;
+                                }
+                                guard.disconnected = true;
+                                if guard.wake_pending {
+                                    false
+                                } else {
+                                    guard.wake_pending = true;
+                                    true
+                                }
+                            };
+                            if should_wake {
+                                main_context.invoke(move || {
+                                    ChatSessionView::drain_event_pump(pump_id);
+                                });
+                            }
+                            break;
+                        }
                     }
                 }
-            }
-            glib::ControlFlow::Continue
+            });
+    }
+
+    fn drain_event_pump(pump_id: u64) {
+        let view = SESSION_WAKE_REGISTRY.with(|registry| {
+            registry
+                .borrow()
+                .get(&pump_id)
+                .and_then(std::rc::Weak::upgrade)
         });
-        *self.poll_source.borrow_mut() = Some(source);
+        let Some(this) = view else {
+            SESSION_WAKE_REGISTRY.with(|registry| {
+                registry.borrow_mut().remove(&pump_id);
+            });
+            return;
+        };
+        let state = match this.event_pump.borrow().as_ref() {
+            Some(handle) if handle.id == pump_id => handle.state.clone(),
+            _ => return,
+        };
+        let (batch, has_more, disconnected, stopped) = {
+            let Ok(mut guard) = state.lock() else {
+                this.stop_event_pump();
+                return;
+            };
+            guard.wake_pending = false;
+            if guard.stop {
+                (Vec::new(), false, false, true)
+            } else {
+                let mut batch = Vec::with_capacity(guard.queue.len().min(EVENT_PUMP_MAX_BATCH));
+                for _ in 0..EVENT_PUMP_MAX_BATCH {
+                    match guard.queue.pop_front() {
+                        Some(event) => batch.push(event),
+                        None => break,
+                    }
+                }
+                let has_more = !guard.queue.is_empty();
+                if has_more {
+                    guard.wake_pending = true;
+                }
+                (batch, has_more, guard.disconnected, false)
+            }
+        };
+        if stopped || this.torn_down.get() {
+            this.stop_event_pump();
+            return;
+        }
+        #[cfg(test)]
+        this.wake_count.set(this.wake_count.get().saturating_add(1));
+        for event in batch {
+            if this.torn_down.get() {
+                this.stop_event_pump();
+                return;
+            }
+            this.apply_event(event);
+        }
+        if has_more {
+            glib::idle_add_local_once(move || {
+                ChatSessionView::drain_event_pump(pump_id);
+            });
+        } else if disconnected {
+            this.stop_event_pump();
+        }
+    }
+
+    fn stop_event_pump(&self) {
+        self.event_sub_active.set(false);
+        if let Some(handle) = self.event_pump.borrow_mut().take() {
+            SESSION_WAKE_REGISTRY.with(|registry| {
+                registry.borrow_mut().remove(&handle.id);
+            });
+            if let Ok(mut guard) = handle.state.lock() {
+                guard.stop = true;
+                guard.queue.clear();
+            }
+        }
     }
 
     pub fn restore_parsed_transcript(
@@ -1072,11 +1274,66 @@ impl ChatSessionView {
     }
 
     fn render_restored_entries(self: &Rc<Self>, entries: &[TranscriptEntry], prepend: bool) {
+        if !prepend && entries.len() > INITIAL_RESTORED_ENTRIES {
+            let split_idx = entries.len() - INITIAL_RESTORED_ENTRIES;
+            *self.pending_older_entries.borrow_mut() = entries[..split_idx].to_vec();
+            self.mount_restored_slice(&entries[split_idx..], false);
+            return;
+        }
+        self.mount_restored_slice(entries, prepend);
+    }
+
+    fn load_older_history_batch(self: &Rc<Self>) -> usize {
+        if self.torn_down.get() || self.loading_older_history.replace(true) {
+            return 0;
+        }
+        let batch: Vec<TranscriptEntry> = {
+            let mut pending = self.pending_older_entries.borrow_mut();
+            if pending.is_empty() {
+                self.loading_older_history.set(false);
+                return 0;
+            }
+            let take = pending.len().min(RESTORED_LOAD_BATCH);
+            let start = pending.len() - take;
+            pending.split_off(start)
+        };
+        let count = batch.len();
+        let adj = self.scroll.vadjustment();
+        let old_upper = adj.upper();
+        let old_value = adj.value();
+        self.mount_restored_slice(&batch, true);
+        glib::idle_add_local_once(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move || {
+                this.loading_older_history.set(false);
+                if this.torn_down.get() {
+                    return;
+                }
+                let adj = this.scroll.vadjustment();
+                let delta = adj.upper() - old_upper;
+                if delta > 0.0 {
+                    this.suppressing_scroll.set(true);
+                    adj.set_value((old_value + delta).max(adj.lower()));
+                    this.bottom_tracking
+                        .borrow_mut()
+                        .on_programmatic_scroll(adj.value(), adj.upper());
+                    this.suppressing_scroll.set(false);
+                }
+            }
+        ));
+        count
+    }
+
+    fn mount_restored_slice(self: &Rc<Self>, entries: &[TranscriptEntry], prepend: bool) {
         self.welcome_box.set_visible(false);
         let width = self.current_measure_width();
         let dark = self.dark.get();
         let mut widgets: Vec<gtk4::Widget> = Vec::with_capacity(entries.len());
         let mut new_timeline: Vec<TimelineItem> = Vec::with_capacity(entries.len());
+        let mut new_bubbles = Vec::new();
+        let mut new_gov_cards = Vec::new();
+        let mut new_restored_cards = Vec::new();
 
         for entry in entries {
             match entry {
@@ -1089,7 +1346,7 @@ impl ChatSessionView {
                         self.callbacks.on_open.clone(),
                     );
                     widgets.push(bubble.widget.clone().upcast());
-                    self.user_bubbles.borrow_mut().push(bubble);
+                    new_bubbles.push(bubble);
                     new_timeline.push(TimelineItem::User(text.clone()));
                 }
                 TranscriptEntry::Governance { origin, text } => {
@@ -1102,7 +1359,7 @@ impl ChatSessionView {
                         self.callbacks.on_open.clone(),
                     );
                     widgets.push(card.widget.clone().upcast());
-                    self.gov_cards.borrow_mut().push(card);
+                    new_gov_cards.push(card);
                     new_timeline.push(TimelineItem::Governance(*origin, text.clone()));
                 }
                 TranscriptEntry::Assistant(assistant) => {
@@ -1121,7 +1378,7 @@ impl ChatSessionView {
                     card.set_on_rendered(self.on_card_rendered.clone());
                     card.populate_from_transcript(assistant);
                     widgets.push(card.widget.clone().upcast());
-                    self.restored_cards.borrow_mut().push(card);
+                    new_restored_cards.push(card);
                     new_timeline.push(TimelineItem::RestoredAssistant(assistant.clone()));
                 }
             }
@@ -1134,6 +1391,15 @@ impl ChatSessionView {
                     .insert_child_after(&child, anchor.as_ref());
                 anchor = Some(child);
             }
+            let mut bubbles = self.user_bubbles.borrow_mut();
+            new_bubbles.append(&mut *bubbles);
+            *bubbles = new_bubbles;
+            let mut govs = self.gov_cards.borrow_mut();
+            new_gov_cards.append(&mut *govs);
+            *govs = new_gov_cards;
+            let mut restored = self.restored_cards.borrow_mut();
+            new_restored_cards.append(&mut *restored);
+            *restored = new_restored_cards;
             let mut timeline = self.timeline.borrow_mut();
             new_timeline.append(&mut *timeline);
             *timeline = new_timeline;
@@ -1141,6 +1407,9 @@ impl ChatSessionView {
             for child in widgets {
                 self.messages_box.append(&child);
             }
+            self.user_bubbles.borrow_mut().extend(new_bubbles);
+            self.gov_cards.borrow_mut().extend(new_gov_cards);
+            self.restored_cards.borrow_mut().extend(new_restored_cards);
             self.timeline.borrow_mut().extend(new_timeline);
         }
     }
@@ -2882,9 +3151,11 @@ impl ChatSessionView {
     }
 
     fn snapshot_transcript_entries(&self) -> Vec<TranscriptEntry> {
+        let older = self.pending_older_entries.borrow();
         let turns = self.turns.borrow();
         let timeline = self.timeline.borrow();
-        let mut entries = Vec::with_capacity(timeline.len());
+        let mut entries = Vec::with_capacity(older.len() + timeline.len());
+        entries.extend(older.iter().cloned());
         for item in timeline.iter() {
             match item {
                 TimelineItem::User(text) => {
@@ -2959,11 +3230,17 @@ impl ChatSessionView {
         if self.torn_down.get() {
             return;
         }
-        let Some((id, save_version, json)) = self.transcript_save_payload() else {
+        let entries = self.snapshot_transcript_entries();
+        if entries.is_empty() {
             return;
-        };
+        }
+        let id = self.session_id.clone();
+        let save_version = self.transcript_version.get();
         self.worker.call::<Outcome<Option<bool>>>(
-            move |state| state.save_session_transcript_bounded(&id, &json),
+            move |state| {
+                let json = transcript::serialize_transcript(&entries);
+                state.save_session_transcript_bounded(&id, &json)
+            },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -3151,9 +3428,7 @@ impl ChatSessionView {
     }
 
     pub fn mark_missing_from_overview(self: &Rc<Self>) {
-        if let Some(source) = self.poll_source.borrow_mut().take() {
-            source.remove();
-        }
+        self.stop_event_pump();
         if let Some(source) = self.resize_source.borrow_mut().take() {
             source.remove();
         }
@@ -3182,15 +3457,14 @@ impl ChatSessionView {
     pub fn teardown_resources(&self) {
         self.torn_down.set(true);
         self.composer.popdown_all();
-        if let Some(source) = self.poll_source.borrow_mut().take() {
-            source.remove();
-        }
+        self.stop_event_pump();
         if let Some(source) = self.resize_source.borrow_mut().take() {
             source.remove();
         }
         if let Some(source) = self.scroll_confirm_source.borrow_mut().take() {
             source.remove();
         }
+        self.pending_older_entries.borrow_mut().clear();
         let restored = std::mem::take(&mut *self.restored_cards.borrow_mut());
         let turns: Vec<Rc<AssistantTurnCard>> = std::mem::take(&mut *self.turns.borrow_mut())
             .into_values()
@@ -3371,7 +3645,27 @@ impl ChatSessionView {
 
     #[cfg(test)]
     pub fn test_has_poll_source(&self) -> bool {
-        self.poll_source.borrow().is_some()
+        self.event_sub_active.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_wake_count(&self) -> usize {
+        self.wake_count.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_mounted_entry_count(&self) -> usize {
+        self.timeline.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub fn test_pending_older_count(&self) -> usize {
+        self.pending_older_entries.borrow().len()
+    }
+
+    #[cfg(test)]
+    pub fn test_load_older_history_batch(self: &Rc<Self>) -> usize {
+        self.load_older_history_batch()
     }
 
     #[cfg(test)]
@@ -3496,6 +3790,12 @@ fn is_transient_restore_error(error: &str) -> bool {
         || lower.contains("turnbusy")
         || lower.contains("turn_busy")
         || lower.contains("turn is active")
+}
+
+impl Drop for ChatSessionView {
+    fn drop(&mut self) {
+        self.stop_event_pump();
+    }
 }
 
 fn has_visible_popover_descendant(widget: &gtk4::Widget) -> bool {
