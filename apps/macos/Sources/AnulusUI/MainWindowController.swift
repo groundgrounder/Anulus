@@ -24,8 +24,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             guard let self else { return }
             _ = store.activeSheet?.id
             _ = store.colorSchemePreference
+            #if DEBUG
             _ = store.inspectIncreasedContrastOverride
             _ = store.inspectReduceTransparencyOverride
+            #endif
             _ = store.activeSessionId
             _ = store.activeSessionOverview
             _ = store.leftSidebarVisible
@@ -48,9 +50,13 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         self.onShouldClose = onShouldClose
         self.splitController = MainSplitViewController(store: store)
 
+        #if DEBUG
         let requestedSize = initialSize
             ?? store.launchOptions.windowSize
             ?? NSSize(width: 1360, height: 840)
+        #else
+        let requestedSize = initialSize ?? NSSize(width: 1360, height: 840)
+        #endif
         let window = customWindow ?? NSWindow(
             contentRect: NSRect(origin: .zero, size: requestedSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -173,6 +179,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
         if let sheetWindow = presentedSheetWindow {
             applyAppearance(to: sheetWindow)
         }
+        #if DEBUG
         store.settingsWindowController.applyAppearance(
             store.colorSchemePreference,
             increasedContrastOverride: store.inspectIncreasedContrastOverride,
@@ -183,6 +190,10 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             increasedContrastOverride: store.inspectIncreasedContrastOverride,
             reduceTransparencyOverride: store.inspectReduceTransparencyOverride
         )
+        #else
+        store.settingsWindowController.applyAppearance(store.colorSchemePreference)
+        store.statsWindowController.applyAppearance(store.colorSchemePreference)
+        #endif
 
         let sweepKey = "\(store.activeSessionId ?? "")|\(store.leftSidebarVisible)|\(store.rightInspectorVisible)"
         if sweepKey != lastFocusSweepKey {
@@ -325,15 +336,23 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
                 )
             )
         }
+        #if DEBUG
         return AnyView(
             content
                 .preferredColorScheme(store.preferredSwiftUIColorScheme)
                 .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
                 .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
         )
+        #else
+        return AnyView(
+            content
+                .preferredColorScheme(store.preferredSwiftUIColorScheme)
+        )
+        #endif
     }
 
     private func applyAppearance(to targetWindow: NSWindow) {
+        #if DEBUG
         if store.inspectIncreasedContrastOverride {
             targetWindow.appearance = NSAppearance(
                 named: store.colorSchemePreference == .dark
@@ -342,6 +361,7 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             )
             return
         }
+        #endif
         switch store.colorSchemePreference {
         case .system:
             targetWindow.appearance = nil

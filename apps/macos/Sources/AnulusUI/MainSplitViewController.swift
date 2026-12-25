@@ -6,10 +6,15 @@ private struct SidebarPaneHost: View {
     @Bindable var store: AppStore
 
     var body: some View {
+        #if DEBUG
         SidebarView(store: store)
             .preferredColorScheme(store.preferredSwiftUIColorScheme)
             .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
             .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
+        #else
+        SidebarView(store: store)
+            .preferredColorScheme(store.preferredSwiftUIColorScheme)
+        #endif
     }
 }
 
@@ -17,10 +22,15 @@ private struct CenterPaneHost: View {
     @Bindable var store: AppStore
 
     var body: some View {
+        #if DEBUG
         CenterPaneView(store: store)
             .preferredColorScheme(store.preferredSwiftUIColorScheme)
             .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
             .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
+        #else
+        CenterPaneView(store: store)
+            .preferredColorScheme(store.preferredSwiftUIColorScheme)
+        #endif
     }
 }
 
@@ -28,7 +38,7 @@ private struct RightPaneHost: View {
     @Bindable var store: AppStore
 
     var body: some View {
-        RightPaneView(
+        let base = RightPaneView(
             inspector: store.inspector,
             canInsertPathIntoComposer: store.canInsertPathIntoActiveComposer,
             onExternalOpen: { store.openCurrentFileExternally() },
@@ -43,8 +53,13 @@ private struct RightPaneHost: View {
             }
         )
         .preferredColorScheme(store.preferredSwiftUIColorScheme)
-        .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
-        .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
+        #if DEBUG
+        base
+            .environment(\.anulusIncreasedContrastOverride, store.inspectIncreasedContrastOverride)
+            .environment(\.anulusReduceTransparencyOverride, store.inspectReduceTransparencyOverride)
+        #else
+        base
+        #endif
     }
 }
 
@@ -68,7 +83,9 @@ public final class MainSplitViewController: NSSplitViewController {
     public let centerItem: NSSplitViewItem
     public let inspectorItem: NSSplitViewItem
 
+    #if DEBUG
     public private(set) var isProgrammaticDragSimulationActive = false
+    #endif
 
     private struct Placement: Equatable {
         let width: CGFloat
@@ -83,9 +100,14 @@ public final class MainSplitViewController: NSSplitViewController {
     private var activeDragDividerIndex: Int?
 
     public var isInteractiveDragInFlight: Bool {
+        #if DEBUG
         activeDragDividerIndex != nil
             || trackingSplitView.isInteractiveDragInFlight
             || isProgrammaticDragSimulationActive
+        #else
+        activeDragDividerIndex != nil
+            || trackingSplitView.isInteractiveDragInFlight
+        #endif
     }
 
     public var requiredMinWidth: CGFloat {
@@ -213,6 +235,7 @@ public final class MainSplitViewController: NSSplitViewController {
 
     // MARK: - Divider Drag Lifecycle
 
+    #if DEBUG
     public func beginSimulatedInteractiveDrag() {
         isProgrammaticDragSimulationActive = true
     }
@@ -222,6 +245,7 @@ public final class MainSplitViewController: NSSplitViewController {
         isProgrammaticDragSimulationActive = false
         commitLiveDraggedPaneWidths(dividerIndex: nil)
     }
+    #endif
 
     private func handleDividerDragStateChanged(dragging: Bool, index: Int?) {
         if dragging {

@@ -358,10 +358,12 @@ public final class FileInspectorStore {
         }
     }
 
+    #if DEBUG
     public func expandDirectoryForShowcase(_ url: URL) {
         setDirectoryExpanded(url.path, expanded: true)
         treeReloadToken += 1
     }
+    #endif
 
     public func relativePath(for url: URL) -> String {
         let target = url.standardizedFileURL.path

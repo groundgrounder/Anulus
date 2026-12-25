@@ -774,7 +774,9 @@ public final class SettingsStore {
     var selectedProfileId: UUID?
 
     private var loadFailed = false
+    #if DEBUG
     private var isOfflineShowcase = false
+    #endif
 
     private let host: (any AnulusHostHandleProtocol)?
     private let pathEnv: String?
@@ -875,7 +877,11 @@ public final class SettingsStore {
     }
 
     var unavailableMessage: String? {
+        #if DEBUG
         host == nil && !isOfflineShowcase ? L10n.string("settings.error.no_host") : nil
+        #else
+        host == nil ? L10n.string("settings.error.no_host") : nil
+        #endif
     }
 
     public var canSave: Bool {
@@ -994,6 +1000,7 @@ public final class SettingsStore {
         scheduleCommandProbe(immediate: true)
     }
 
+    #if DEBUG
     /// Populates deterministic offline showcase data for Retina visual inspection snapshots.
     public func seedOfflineShowcase(
         tab: SettingsTab = .tools,
@@ -1030,6 +1037,7 @@ public final class SettingsStore {
         invalidateCommandProbe()
         commandProbeState = probeState
     }
+    #endif
 
     // MARK: - On-Demand Protocol Connection Test
 

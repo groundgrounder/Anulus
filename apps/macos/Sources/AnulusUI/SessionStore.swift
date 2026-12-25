@@ -695,6 +695,8 @@ public final class SessionStore {
     private var controlSelectionTask: Task<Void, Never>?
     private var permissionTask: Task<Void, Never>?
     private var pendingSubmitTask: Task<Void, Never>?
+    private var inFlightTasks: [UUID: Task<Void, Never>] = [:]
+    private var teardownTask: Task<Void, Never>?
     private var permissionSequence: UInt64 = 0
     private var confirmedPermissionMode: PermissionModeInfo
     private var isTornDown = false
@@ -806,10 +808,22 @@ public final class SessionStore {
         return L10n.string("chat.session.exited")
     }
 
+    @discardableResult
+    private func trackTask(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.inFlightTasks.removeValue(forKey: id) }
+            await operation()
+        }
+        inFlightTasks[id] = task
+        return task
+    }
+
     /// Loads saved local transcript, subscribes to live event stream, and starts background polling.
     public func attachIfNeeded() {
         guard pollTask == nil, !completedExitedAttach, let host else { return }
         isTornDown = false
+        teardownTask = nil
         pollGeneration += 1
         let generation = pollGeneration
         let sid = sessionId
@@ -837,22 +851,24 @@ public final class SessionStore {
                     self.stream = nil
                 }
             }
-            guard !Task.isCancelled, let (restored, stream, pendingInputs) = bootstrap else { return }
-            self?.stream = stream
-            if let restored, self?.restoredHistory == false {
-                _ = self?.applyRestoredTranscript(restored)
+            guard !Task.isCancelled, let self, !self.isTornDown,
+                  let (restored, stream, pendingInputs) = bootstrap else { return }
+            self.stream = stream
+            if let restored, !self.restoredHistory {
+                _ = self.applyRestoredTranscript(restored)
             }
-            self?.applyInitialEvents(stream.initialEvents(), pendingUserInputs: pendingInputs)
-            if self?.isReady == true {
-                await self?.checkReplayedEntriesIfNeeded()
-                self?.maybeRestorePreferredControls()
+            self.applyInitialEvents(stream.initialEvents(), pendingUserInputs: pendingInputs)
+            if self.isReady {
+                await self.checkReplayedEntriesIfNeeded()
+                guard !Task.isCancelled, !self.isTornDown else { return }
+                self.maybeRestorePreferredControls()
             }
 
-            while !Task.isCancelled {
+            while !Task.isCancelled && !self.isTornDown {
                 let batch = await Task.detached(priority: .userInitiated) {
                     stream.pollEvents(timeoutMs: 60)
                 }.value
-                guard !Task.isCancelled, let self else { break }
+                guard !Task.isCancelled, !self.isTornDown else { break }
                 for event in batch.events {
                     self.applyEvent(event)
                 }
@@ -863,30 +879,56 @@ public final class SessionStore {
 
     @discardableResult
     public func teardown() -> Task<Void, Never>? {
+        if let existing = teardownTask {
+            return existing
+        }
         isTornDown = true
         modelPopoverPresented = false
         pollGeneration += 1
-        pollTask?.cancel()
+
+        let activePoll = pollTask
         pollTask = nil
-        pendingSubmitTask?.cancel()
+        activePoll?.cancel()
+
+        let activeSubmit = pendingSubmitTask
         pendingSubmitTask = nil
+        activeSubmit?.cancel()
+
         let controlTasks = [controlRestoreTask, controlSelectionTask, permissionTask].compactMap { $0 }
         for task in controlTasks { task.cancel() }
         controlRestoreTask = nil
         controlSelectionTask = nil
         permissionTask = nil
+
+        let trackedTasks = Array(inFlightTasks.values)
+        inFlightTasks.removeAll()
+        for task in trackedTasks { task.cancel() }
+
         permissionMode = confirmedPermissionMode
         restoringControlsInFlight = false
         turnFinishedDuringControlRestore = false
         userInputDrafts.removeAll()
-        stream?.closeStream()
+
+        let activeStream = stream
         stream = nil
         let write = enqueueTranscriptWrite()
-        guard !controlTasks.isEmpty else { return write }
-        return Task {
-            for task in controlTasks { await task.value }
+
+        let tasksToDrain: [Task<Void, Never>] =
+            [activePoll, activeSubmit].compactMap { $0 } + controlTasks + trackedTasks
+
+        guard !tasksToDrain.isEmpty || activeStream != nil else {
+            teardownTask = write
+            return write
+        }
+        let drainTask = Task {
+            for task in tasksToDrain {
+                await task.value
+            }
+            activeStream?.closeStream()
             await write?.value
         }
+        teardownTask = drainTask
+        return drainTask
     }
 
     public func syncOverview(_ next: SessionOverviewInfo) {
@@ -1024,13 +1066,13 @@ public final class SessionStore {
     }
 
     private func checkReplayedEntriesIfNeeded() async {
-        guard !restoredHistory, !replayChecked, let host else { return }
+        guard !restoredHistory, !replayChecked, !isTornDown, let host else { return }
         replayChecked = true
         let sid = sessionId
         let replayed: [ReplayedEntryInfo] = await Task.detached(priority: .utility) {
             (try? host.sessionReplayedEntries(sessionId: sid)) ?? []
         }.value
-        if !Task.isCancelled, !replayed.isEmpty {
+        if !Task.isCancelled, !isTornDown, !replayed.isEmpty {
             _ = applyReplayedEntries(replayed)
         }
     }
@@ -1217,9 +1259,11 @@ public final class SessionStore {
                 sessionState = .ready
                 onActivityStateChanged?()
             }
-            Task { [weak self] in
-                await self?.refreshControlsFromHost()
-                await self?.checkReplayedEntriesIfNeeded()
+            trackTask { [weak self] in
+                guard let self, !Task.isCancelled, !self.isTornDown else { return }
+                await self.refreshControlsFromHost()
+                guard !Task.isCancelled, !self.isTornDown else { return }
+                await self.checkReplayedEntriesIfNeeded()
             }
 
         case let .controlsUpdated(nextControls):
@@ -1573,7 +1617,7 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !self.isTornDown else { return }
             if case let .failure(error) = result {
                 if shouldUpdateTitle && self.timeline.isEmpty {
                     self.titleUpdatedFromUser = false
@@ -1589,11 +1633,11 @@ public final class SessionStore {
     }
 
     public func cancelActiveTurn() {
-        guard canCancelWithEscape else { return }
+        guard canCancelWithEscape, !isTornDown else { return }
         sessionState = .cancelling
         guard let host else { return }
         let sid = sessionId
-        Task { [weak self] in
+        trackTask { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.cancelTurn(sessionId: sid)
@@ -1603,7 +1647,7 @@ public final class SessionStore {
                 }
             }.value
             if case let .failure(error) = result {
-                guard let self else { return }
+                guard let self, !Task.isCancelled, !self.isTornDown else { return }
                 if self.sessionState == .cancelling {
                     self.sessionState = self.overview.protocol.state
                 }
@@ -1613,9 +1657,9 @@ public final class SessionStore {
     }
 
     public func withdrawQueuedTurn(queuedId: UInt64) {
-        guard let host else { return }
+        guard !isTornDown, let host else { return }
         let sid = sessionId
-        Task { [weak self] in
+        trackTask { [weak self] in
             let result: Result<String?, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     let withdrawn = try host.cancelQueuedTurn(sessionId: sid, queuedId: queuedId)
@@ -1624,7 +1668,7 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, !Task.isCancelled, !self.isTornDown else { return }
             switch result {
             case let .success(withdrawnText):
                 self.queuedUserTurns.removeAll { $0.id == queuedId }
@@ -1641,6 +1685,7 @@ public final class SessionStore {
     }
 
     public func decideApproval(approvalId: UInt64, decision: ApprovalDecisionInput) {
+        guard !isTornDown else { return }
         for idx in timeline.indices {
             guard case var .assistant(model) = timeline[idx],
                   let index = model.approvalIndex(approvalId),
@@ -1652,7 +1697,7 @@ public final class SessionStore {
         }
         guard let host else { return }
         let sid = sessionId
-        Task { [weak self] in
+        trackTask { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.decideApproval(sessionId: sid, approvalId: approvalId, decision: decision)
@@ -1662,7 +1707,7 @@ public final class SessionStore {
                 }
             }.value
             if case let .failure(error) = result {
-                guard let self else { return }
+                guard let self, !Task.isCancelled, !self.isTornDown else { return }
                 let localized = ErrorLocalizer.localizeHostError(error)
                 if localized.message != L10n.string("error.approval_expired") {
                     for index in self.timeline.indices {
@@ -1711,6 +1756,7 @@ public final class SessionStore {
 
     public func submitUserInput(requestId: UInt64) {
         guard !exited,
+              !isTornDown,
               let located = locateUserInput(requestId: requestId),
               !located.row.isResolved,
               !located.row.isSubmitting else {
@@ -1734,7 +1780,7 @@ public final class SessionStore {
             }
             guard let host else { return }
             let sid = sessionId
-            Task { [weak self] in
+            trackTask { [weak self] in
                 let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                     do {
                         try host.respondUserInput(sessionId: sid, id: requestId, answers: answers)
@@ -1743,7 +1789,7 @@ public final class SessionStore {
                         return .failure(error)
                     }
                 }.value
-                guard let self else { return }
+                guard let self, !Task.isCancelled, !self.isTornDown else { return }
                 if case let .failure(error) = result {
                     let localized = ErrorLocalizer.localizeHostError(error)
                     self.mutateUserInput(requestId: requestId) { row in
@@ -1759,6 +1805,7 @@ public final class SessionStore {
 
     public func declineUserInput(requestId: UInt64) {
         guard !exited,
+              !isTornDown,
               let located = locateUserInput(requestId: requestId),
               !located.row.isResolved,
               !located.row.isSubmitting else {
@@ -1772,7 +1819,7 @@ public final class SessionStore {
         }
         guard let host else { return }
         let sid = sessionId
-        Task { [weak self] in
+        trackTask { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.respondUserInput(sessionId: sid, id: requestId, answers: nil)
@@ -1781,7 +1828,7 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self else { return }
+            guard let self, !Task.isCancelled, !self.isTornDown else { return }
             if case let .failure(error) = result {
                 let localized = ErrorLocalizer.localizeHostError(error)
                 self.mutateUserInput(requestId: requestId) { row in
@@ -1856,12 +1903,12 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, !self.isTornDown else { return }
             defer { self.controlSelectionTask = nil }
             switch result {
             case .success:
                 let fetched = await self.refreshControlsFromHost(triggerRestore: false)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isTornDown else { return }
                 if fetched == nil { self.controls.currentModelId = modelId }
                 let savedModel = fetched?.currentModelId ?? modelId
                 let thought = self.controls.currentThoughtLevelId
@@ -1905,12 +1952,12 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, !self.isTornDown else { return }
             defer { self.controlSelectionTask = nil }
             switch result {
             case .success:
                 let fetched = await self.refreshControlsFromHost(triggerRestore: false)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isTornDown else { return }
                 if fetched == nil { self.controls.currentThoughtLevelId = levelId }
                 let savedLevel = fetched?.currentThoughtLevelId ?? levelId
                 self.controlPreferences.saveThoughtLevel(
@@ -1949,7 +1996,7 @@ public final class SessionStore {
         permissionMode = mode
         permissionTask = Task { [weak self] in
             await previous?.value
-            guard let self, !Task.isCancelled, !self.exited else { return }
+            guard let self, !Task.isCancelled, !self.exited, !self.isTornDown else { return }
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.setSessionPermissionMode(sessionId: sid, mode: mode)
@@ -1958,7 +2005,7 @@ public final class SessionStore {
                     return .failure(error)
                 }
             }.value
-            guard !Task.isCancelled, !self.exited else { return }
+            guard !Task.isCancelled, !self.exited, !self.isTornDown else { return }
             if case .success = result {
                 self.confirmedPermissionMode = mode
             }
@@ -2169,10 +2216,12 @@ public final class SessionStore {
                 }
             case .failure:
                 self.transcriptDirty = true
-                self.showLocalizedError(LocalizedSessionError(
-                    message: L10n.string("chat.transcript_save_error"),
-                    retryable: false
-                ))
+                if !self.isTornDown {
+                    self.showLocalizedError(LocalizedSessionError(
+                        message: L10n.string("chat.transcript_save_error"),
+                        retryable: false
+                    ))
+                }
             }
         }
         transcriptWrite = write
@@ -2412,10 +2461,10 @@ public final class SessionStore {
                 return (appliedModel, false, nil)
             }.value
 
-            guard let self, !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled, !self.isTornDown else { return }
             if outcome.appliedModel || outcome.appliedThought {
                 let fetched = await self.refreshControlsFromHost(triggerRestore: false)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, !self.isTornDown else { return }
                 if fetched == nil {
                     if outcome.appliedModel { self.controls.currentModelId = targetModelID }
                     if outcome.appliedThought { self.controls.currentThoughtLevelId = targetThoughtID }
@@ -2466,12 +2515,12 @@ public final class SessionStore {
 
     @discardableResult
     private func refreshControlsFromHost(triggerRestore: Bool = true) async -> SessionControlsInfo? {
-        guard let host else { return nil }
+        guard !isTornDown, let host else { return nil }
         let sid = sessionId
         let fetched: SessionControlsInfo? = await Task.detached(priority: .utility) {
             try? host.sessionControls(sessionId: sid)
         }.value
-        guard !Task.isCancelled, !exited else { return nil }
+        guard !Task.isCancelled, !exited, !isTornDown else { return nil }
         if let fetched, self.controls != fetched {
             self.controls = fetched
         }

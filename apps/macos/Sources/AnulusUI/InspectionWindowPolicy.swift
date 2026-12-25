@@ -1,17 +1,18 @@
 import AppKit
 import Foundation
 
-/// Window presentation and app activation modes for normal interactive sessions,
-/// background non-intrusive automated testing/snapshots, and explicit foreground inspection.
+/// Window presentation and app activation modes for normal interactive sessions
+/// and non-intrusive background automated testing/smoke runs.
 public enum InspectionWindowMode: Equatable, Sendable {
     case interactive
     case background
+    #if DEBUG
     case foreground
+    #endif
 }
 
-/// Single source of truth governing macOS window layering, activation policy, and
-/// sidebar vibrancy persistence so automated runs and Retina snapshots never steal focus
-/// or switch Spaces.
+/// Single source of truth governing macOS window layering and activation policy
+/// so automated test hosts and background smoke runs never steal focus or switch Spaces.
 public enum InspectionWindowPolicy {
     /// One level below `.normal` (0) and above desktop wallpaper, preventing automated
     /// windows from ever rising above the user's active foreground application.
@@ -19,15 +20,19 @@ public enum InspectionWindowPolicy {
         rawValue: NSWindow.Level.normal.rawValue - 1
     )
 
-    /// Test-only mode override; always `nil` during normal production runs.
+    #if DEBUG
+    /// Test-only mode override; always `nil` during normal runs.
     @MainActor public static var modeOverrideForTesting: InspectionWindowMode?
     /// Test-only guard preventing real `NSApp.activate(...)` calls while testing `.interactive` routing.
     @MainActor public static var suppressAppActivationForTesting = false
+    #endif
 
     @MainActor public static var current: InspectionWindowMode {
+        #if DEBUG
         if let override = modeOverrideForTesting {
             return override
         }
+        #endif
         return resolve()
     }
 
@@ -72,6 +77,7 @@ public enum InspectionWindowPolicy {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isTestHost: Bool? = nil
     ) -> InspectionWindowMode {
+        #if DEBUG
         let lastForegroundArg = arguments.lastIndex(of: "--inspect-foreground")
         let lastBackgroundArg = arguments.lastIndex(of: "--inspect-background")
         if let fg = lastForegroundArg, let bg = lastBackgroundArg {
@@ -82,6 +88,7 @@ public enum InspectionWindowPolicy {
 
         if isTruthy(environment["ANULUS_INSPECT_FOREGROUND"]) { return .foreground }
         if isTruthy(environment["ANULUS_INSPECT_BACKGROUND"]) { return .background }
+        #endif
 
         let resolvedTestHost = isTestHost ?? isCurrentProcessTestHost(
             arguments: arguments,
@@ -91,13 +98,16 @@ public enum InspectionWindowPolicy {
             return .background
         }
 
+        #if DEBUG
         if hasBackgroundInspectionArgument(arguments) {
             return .background
         }
+        #endif
 
         return .interactive
     }
 
+    #if DEBUG
     private nonisolated static func hasBackgroundInspectionArgument(_ arguments: [String]) -> Bool {
         arguments.contains { arg in
             arg.hasPrefix("--snapshot=")
@@ -110,35 +120,21 @@ public enum InspectionWindowPolicy {
                 || arg.hasPrefix("--inspect-window-size=")
         }
     }
+    #endif
 
     public nonisolated static func activationPolicy(
         for mode: InspectionWindowMode
     ) -> NSApplication.ActivationPolicy {
         switch mode {
-        case .interactive, .foreground:
+        case .interactive:
             return .regular
         case .background:
             return .accessory
+        #if DEBUG
+        case .foreground:
+            return .regular
+        #endif
         }
-    }
-
-    public nonisolated static func sidebarEffectState(
-        for mode: InspectionWindowMode
-    ) -> NSVisualEffectView.State {
-        switch mode {
-        case .interactive, .foreground:
-            return .followsWindowActiveState
-        case .background:
-            return .active
-        }
-    }
-
-    @MainActor public static var defaultSidebarEffectState: NSVisualEffectView.State {
-        if let override = modeOverrideForTesting {
-            return sidebarEffectState(for: override)
-        }
-        let nonTestMode = resolve(isTestHost: false)
-        return sidebarEffectState(for: nonTestMode)
     }
 
     @MainActor public static func configureApplication(_ app: NSApplication = .shared) {
@@ -155,36 +151,30 @@ public enum InspectionWindowPolicy {
 
     @MainActor public static func present(_ window: NSWindow?, ignoringOtherApps: Bool = false) {
         switch current {
-        case .interactive, .foreground:
+        case .interactive:
             window?.makeKeyAndOrderFront(nil)
             activateAppIfNeeded(ignoringOtherApps: ignoringOtherApps)
         case .background:
             guard let window else { return }
             configureBackgroundWindow(window)
             window.orderBack(nil)
+        #if DEBUG
+        case .foreground:
+            window?.makeKeyAndOrderFront(nil)
+            activateAppIfNeeded(ignoringOtherApps: ignoringOtherApps)
+        #endif
         }
     }
 
     @MainActor public static func activateAppIfNeeded(ignoringOtherApps: Bool = false) {
-        guard current != .background, !suppressAppActivationForTesting else { return }
+        guard current != .background else { return }
+        #if DEBUG
+        guard !suppressAppActivationForTesting else { return }
+        #endif
         if ignoringOtherApps {
             NSApp?.activate(ignoringOtherApps: true)
         } else {
             NSApp?.activate()
-        }
-    }
-
-    @MainActor public static func orderPopup(_ popup: NSWindow, relativeTo parent: NSWindow) {
-        if popup.parent == nil {
-            parent.addChildWindow(popup, ordered: .above)
-        }
-        if isBackground {
-            if popup.level != parent.level {
-                popup.level = parent.level
-            }
-            popup.order(.above, relativeTo: parent.windowNumber)
-        } else {
-            popup.orderFront(nil)
         }
     }
 

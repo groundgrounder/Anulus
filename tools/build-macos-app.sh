@@ -144,6 +144,11 @@ xcrun xcstringstool compile apps/macos/Localizable.xcstrings \
 test -s "$res_dir/en.lproj/Localizable.strings"
 test -s "$res_dir/zh-Hans.lproj/Localizable.strings"
 
+if [[ "$config" == debug ]]; then
+  cp "$repo_root/apps/macos/DebugShowcase.json" "$res_dir/DebugShowcase.json"
+  test -s "$res_dir/DebugShowcase.json"
+fi
+
 ./tools/build-app-icon.sh "$res_dir"
 
 cp "$repo_root/apps/macos/Info.plist" "$contents_dir/Info.plist"
@@ -154,6 +159,38 @@ printf 'APPL????' > "$contents_dir/PkgInfo"
 codesign --force --sign - "$helpers_dir/anulus"
 codesign --force --deep --sign - "$staged_app"
 codesign --verify --deep --strict "$staged_app"
+
+if [[ "$config" == release ]]; then
+  python3 -B - "$macos_dir/Anulus" "$res_dir" <<'PYTHON'
+from pathlib import Path
+import subprocess
+import sys
+
+binary = Path(sys.argv[1])
+res_dir = Path(sys.argv[2])
+
+otool_out = subprocess.check_output(["otool", "-L", str(binary)], text=True)
+if "ScreenCaptureKit" in otool_out:
+    raise SystemExit("Release binary must not link ScreenCaptureKit")
+
+strings_out = subprocess.check_output(["strings", str(binary)], text=True, errors="ignore")
+for forbidden in ("--snapshot", "--inspect-scene", "SnapshotRunner"):
+    if forbidden in strings_out:
+        raise SystemExit(f"Release binary must not contain debug marker: {forbidden}")
+
+if (res_dir / "DebugShowcase.json").exists():
+    raise SystemExit("Release bundle must not include DebugShowcase.json")
+
+for lang in ("en.lproj", "zh-Hans.lproj"):
+    loc_file = res_dir / lang / "Localizable.strings"
+    converted = subprocess.check_output(
+        ["plutil", "-convert", "json", "-o", "-", str(loc_file)],
+        text=True,
+    )
+    if "showcase." in converted:
+        raise SystemExit(f"Release localization must not contain showcase.* keys: {loc_file}")
+PYTHON
+fi
 
 # 5. Swap with an existing bundle in one filesystem operation. A failed swap
 # leaves the old bundle in place. Exclusive rename protects a new destination.

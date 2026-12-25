@@ -132,7 +132,7 @@ struct OfflineProtocolEndToEndTests {
                 }
             }
             await pumpTestWindow(window)
-            try await SnapshotRunner.captureWindowComposite(window: window, to: path)
+            try await ShowcaseTestSupport.captureWindowComposite(window: window, to: path)
         }
     }
 

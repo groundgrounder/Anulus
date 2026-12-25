@@ -1,0 +1,198 @@
+{
+  "showcase.agent.output": {
+    "en": "The previous messages load under the original session.",
+    "zh-Hans": "原会话可以加载此前的消息"
+  },
+  "showcase.agent.prompt": {
+    "en": "Check how a conversation is loaded after a reconnect.",
+    "zh-Hans": "检查重新连接后如何加载会话记录"
+  },
+  "showcase.agent.role": {
+    "en": "Session reviewer",
+    "zh-Hans": "会话核对"
+  },
+  "showcase.doc.markdown": {
+    "en": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: Three-Pane Native\n---\n\n## Native Rendering Engine\n\n> [!TIP]\n> Both center timeline and inspector preview share one Core Text and Core Graphics pipeline.\n\n| Pane | Responsibility | Status |\n| :--- | :---: | ---: |\n| Left | Workspace tiers & batches | Ready |\n| Center | Frameless conversation | Active |\n| Right | Preview & source editor | Ready |\n\n```mermaid\nmindmap\n  root((Anulus UI))\n    Timeline\n      Rich Text\n      Callout\n    Inspector\n      Mermaid 22\n      Source Editor\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```",
+    "zh-Hans": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: 原生三栏\n---\n\n## 原生渲染引擎\n\n> [!TIP]\n> 中栏对话流与右栏预览共享同一套 Core Text 排版与 Core Graphics 绘图管线。\n\n| 分栏 | 职责 | 状态 |\n| :--- | :---: | ---: |\n| 左栏 | 工作区层级与批次 | 就绪 |\n| 中栏 | 无边框对话流 | 运行中 |\n| 右栏 | 预览与源码编辑 | 就绪 |\n\n```mermaid\nmindmap\n  root((Anulus 界面))\n    对话流\n      富文本\n      提示卡\n    检视区\n      Mermaid 22 类\n      源码编辑\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```"
+  },
+  "showcase.effort.high": {
+    "en": "High",
+    "zh-Hans": "高"
+  },
+  "showcase.effort.low": {
+    "en": "Low",
+    "zh-Hans": "低"
+  },
+  "showcase.effort.medium": {
+    "en": "Medium",
+    "zh-Hans": "中"
+  },
+  "showcase.gov.summary": {
+    "en": "All checks passed",
+    "zh-Hans": "全部检查通过"
+  },
+  "showcase.history.second": {
+    "en": "FFI Contract Review",
+    "zh-Hans": "接口契约核对"
+  },
+  "showcase.input.opt_audit": {
+    "en": "License audit",
+    "zh-Hans": "许可证检查"
+  },
+  "showcase.input.opt_prod": {
+    "en": "Production",
+    "zh-Hans": "生产环境"
+  },
+  "showcase.input.opt_prod_desc": {
+    "en": "Live traffic region",
+    "zh-Hans": "线上流量区域"
+  },
+  "showcase.input.opt_smoke": {
+    "en": "Smoke check",
+    "zh-Hans": "烟雾检查"
+  },
+  "showcase.input.opt_staging": {
+    "en": "Staging",
+    "zh-Hans": "预发布"
+  },
+  "showcase.input.opt_staging_desc": {
+    "en": "Internal verification cluster",
+    "zh-Hans": "内部验证集群"
+  },
+  "showcase.input.opt_unit": {
+    "en": "Unit tests",
+    "zh-Hans": "单元测试"
+  },
+  "showcase.input.pending_title": {
+    "en": "Confirm deployment options",
+    "zh-Hans": "确认部署选项"
+  },
+  "showcase.input.q_checks_header": {
+    "en": "Checks",
+    "zh-Hans": "检查"
+  },
+  "showcase.input.q_checks_label": {
+    "en": "Steps to run",
+    "zh-Hans": "执行步骤"
+  },
+  "showcase.input.q_confirm_header": {
+    "en": "Rollout",
+    "zh-Hans": "发布"
+  },
+  "showcase.input.q_confirm_label": {
+    "en": "Enable gradual rollout?",
+    "zh-Hans": "是否启用灰度发布？"
+  },
+  "showcase.input.q_env_desc": {
+    "en": "Choose where this build runs",
+    "zh-Hans": "选择本次构建运行的目标环境"
+  },
+  "showcase.input.q_env_header": {
+    "en": "Environment",
+    "zh-Hans": "环境"
+  },
+  "showcase.input.q_env_label": {
+    "en": "Target environment",
+    "zh-Hans": "目标环境"
+  },
+  "showcase.input.q_token_desc": {
+    "en": "Stored masked in this session only",
+    "zh-Hans": "仅在本会话内掩码显示"
+  },
+  "showcase.input.q_token_header": {
+    "en": "Credential",
+    "zh-Hans": "凭据"
+  },
+  "showcase.input.q_token_label": {
+    "en": "Enter deploy passphrase",
+    "zh-Hans": "输入部署口令"
+  },
+  "showcase.input.resolved_summary": {
+    "en": "Release · ••••••",
+    "zh-Hans": "Release · ••••••"
+  },
+  "showcase.input.resolved_title": {
+    "en": "Build target",
+    "zh-Hans": "构建目标"
+  },
+  "showcase.l2.assistant_reply": {
+    "en": "## Integration Summary\n\nLocal socket transport is ready at bus_transport.rs:12 and notes are in architecture-notes.md.\n\n> [!NOTE]\n> Center timeline and inspector preview both render natively via `MarkdownEngineHandle`.\n\n| Check | Target | Result |\n| :--- | :---: | ---: |\n| Transport | `bus_transport.rs` | Pass |\n| Diagram | 22 Mermaid kinds | Pass |\n\n```mermaid\nflowchart LR\n    A[Host Event] --> B{Renderer}\n    B --> C[Core Text]\n    B --> D[Core Graphics]\n```\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```",
+    "zh-Hans": "## 接入结果\n\n本地总线已在 bus_transport.rs:12 完成并发回收，说明见 architecture-notes.md。\n\n> [!NOTE]\n> 中栏与右栏均直接由 `MarkdownEngineHandle` 原生排版渲染。\n\n| 检查项 | 目标 | 结果 |\n| :--- | :---: | ---: |\n| 本地总线 | `bus_transport.rs` | 通过 |\n| 图表渲染 | 22 类 Mermaid | 通过 |\n\n```mermaid\nflowchart LR\n    A[事件流] --> B{原生引擎}\n    B --> C[Core Text]\n    B --> D[Core Graphics]\n```\n\n```rust\npub fn connect(path: &Path) -> Result<UnixStream> {\n    UnixStream::connect(path)\n}\n```"
+  },
+  "showcase.l2.result": {
+    "en": "The recovered session keeps its original messages. See [the session notes](architecture-notes.md).",
+    "zh-Hans": "恢复后仍可查看该会话此前的消息，详见[会话说明](architecture-notes.md)。"
+  },
+  "showcase.l2.thought": {
+    "en": "Verify local socket cleanup and window close gating before wiring the three-pane shell.",
+    "zh-Hans": "先核对本地总线并发回收与窗口关闭判断，再接入三栏界面。"
+  },
+  "showcase.l2.update": {
+    "en": "The socket closes cleanly. I’ll check that a restarted session keeps its conversation.",
+    "zh-Hans": "套接字已正常关闭。接下来确认重启会话后仍能读取原对话。"
+  },
+  "showcase.l2.user_prompt": {
+    "en": "Review local socket recovery and summarize integration points for the native three-pane shell.",
+    "zh-Hans": "核对本地总线并发回收边界，并列出原生三栏外壳的接入要点。"
+  },
+  "showcase.plan.fifth": {
+    "en": "Check error handling",
+    "zh-Hans": "检查错误处理"
+  },
+  "showcase.plan.first": {
+    "en": "Read the transport code",
+    "zh-Hans": "阅读传输代码"
+  },
+  "showcase.plan.fourth": {
+    "en": "Run live tests",
+    "zh-Hans": "运行在线测试"
+  },
+  "showcase.plan.second": {
+    "en": "Check session recovery",
+    "zh-Hans": "检查会话恢复"
+  },
+  "showcase.plan.third": {
+    "en": "Run offline tests",
+    "zh-Hans": "运行离线测试"
+  },
+  "showcase.queued.text": {
+    "en": "Capture a dark-mode verification screenshot once complete.",
+    "zh-Hans": "完成后补充深色模式下的界面截图用于核对。"
+  },
+  "showcase.route.verify_light_desc": {
+    "en": "Fast heterogeneous checks for small scoped changes",
+    "zh-Hans": "小范围改动的轻量快速异构验收"
+  },
+  "showcase.session.l1": {
+    "en": "Overview Session",
+    "zh-Hans": "总览会话"
+  },
+  "showcase.session.l2": {
+    "en": "v0.3.0 Mainline Plan",
+    "zh-Hans": "v0.3.0 主线规划"
+  },
+  "showcase.session.l3_manual": {
+    "en": "Manual · Profiling",
+    "zh-Hans": "手动执行 · 性能剖析"
+  },
+  "showcase.session.verify_a": {
+    "en": "Verify · Protocol",
+    "zh-Hans": "验收 · 协议边界"
+  },
+  "showcase.session.verify_b": {
+    "en": "Verify · Bindings",
+    "zh-Hans": "验收 · 绑定烟测"
+  },
+  "showcase.task.done": {
+    "en": "CORE-01 Binding Baseline",
+    "zh-Hans": "CORE-01 绑定基座"
+  },
+  "showcase.task.signoff": {
+    "en": "UI-02 Native Shell",
+    "zh-Hans": "UI-02 原生三栏"
+  },
+  "showcase.verify.reply": {
+    "en": "Independent checks passed for bus_transport.rs:12 with no leftover processes. Outcome receipt has been sent to the parent workspace.",
+    "zh-Hans": "已核对 bus_transport.rs:12，全部门禁通过且无残留进程，回执已回传上级工作区。"
+  }
+}

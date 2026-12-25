@@ -7,6 +7,7 @@ public enum AppColorSchemePreference: String, Equatable, Sendable, CaseIterable 
     case dark
 }
 
+#if DEBUG
 public enum SnapshotScenePreset: String, Equatable, Sendable {
     case l2
     case verify
@@ -33,6 +34,7 @@ public enum SnapshotScenePreset: String, Equatable, Sendable {
     case newSessionSheet = "new-session-sheet"
     case userInput = "user-input"
 }
+#endif
 
 /// Parsed command-line and environment startup options.
 public struct LaunchOptions: Equatable, Sendable {
@@ -41,6 +43,7 @@ public struct LaunchOptions: Equatable, Sendable {
     public var homeDir: String
     public var colorScheme: AppColorSchemePreference
     public var language: String?
+    #if DEBUG
     public var snapshotOutputPath: String?
     public var inspectScene: SnapshotScenePreset?
     public var windowSize: CGSize?
@@ -64,6 +67,21 @@ public struct LaunchOptions: Equatable, Sendable {
         self.inspectScene = inspectScene
         self.windowSize = windowSize
     }
+    #else
+    public init(
+        configPath: String,
+        dataDir: String,
+        homeDir: String,
+        colorScheme: AppColorSchemePreference = .system,
+        language: String? = nil
+    ) {
+        self.configPath = configPath
+        self.dataDir = dataDir
+        self.homeDir = homeDir
+        self.colorScheme = colorScheme
+        self.language = language
+    }
+    #endif
 
     public static func parse(
         arguments: [String] = ProcessInfo.processInfo.arguments,
@@ -73,9 +91,11 @@ public struct LaunchOptions: Equatable, Sendable {
         var cliConfig: String?
         var colorScheme: AppColorSchemePreference = .system
         var language: String?
+        #if DEBUG
         var snapshotPath: String?
         var inspectScene: SnapshotScenePreset?
         var windowSize: CGSize?
+        #endif
 
         var index = 1
         while index < arguments.count {
@@ -98,26 +118,30 @@ public struct LaunchOptions: Equatable, Sendable {
                 continue
             } else if arg.hasPrefix("--language=") {
                 language = String(arg.dropFirst("--language=".count))
-            } else if arg == "--snapshot", index + 1 < arguments.count {
-                snapshotPath = arguments[index + 1]
-                index += 2
-                continue
-            } else if arg.hasPrefix("--snapshot=") {
-                snapshotPath = String(arg.dropFirst("--snapshot=".count))
-            } else if arg == "--inspect-scene", index + 1 < arguments.count {
-                inspectScene = SnapshotScenePreset(rawValue: arguments[index + 1].lowercased())
-                index += 2
-                continue
-            } else if arg.hasPrefix("--inspect-scene=") {
-                inspectScene = SnapshotScenePreset(
-                    rawValue: String(arg.dropFirst("--inspect-scene=".count)).lowercased()
-                )
-            } else if arg == "--inspect-window-size", index + 1 < arguments.count {
-                windowSize = parseWindowSize(arguments[index + 1])
-                index += 2
-                continue
-            } else if arg.hasPrefix("--inspect-window-size=") {
-                windowSize = parseWindowSize(String(arg.dropFirst("--inspect-window-size=".count)))
+            } else {
+                #if DEBUG
+                if arg == "--snapshot", index + 1 < arguments.count {
+                    snapshotPath = arguments[index + 1]
+                    index += 2
+                    continue
+                } else if arg.hasPrefix("--snapshot=") {
+                    snapshotPath = String(arg.dropFirst("--snapshot=".count))
+                } else if arg == "--inspect-scene", index + 1 < arguments.count {
+                    inspectScene = SnapshotScenePreset(rawValue: arguments[index + 1].lowercased())
+                    index += 2
+                    continue
+                } else if arg.hasPrefix("--inspect-scene=") {
+                    inspectScene = SnapshotScenePreset(
+                        rawValue: String(arg.dropFirst("--inspect-scene=".count)).lowercased()
+                    )
+                } else if arg == "--inspect-window-size", index + 1 < arguments.count {
+                    windowSize = parseWindowSize(arguments[index + 1])
+                    index += 2
+                    continue
+                } else if arg.hasPrefix("--inspect-window-size=") {
+                    windowSize = parseWindowSize(String(arg.dropFirst("--inspect-window-size=".count)))
+                }
+                #endif
             }
             index += 1
         }
@@ -131,6 +155,7 @@ public struct LaunchOptions: Equatable, Sendable {
             environment: environment,
             homeDir: homeDir
         )
+        #if DEBUG
         return LaunchOptions(
             configPath: resolvedConfig,
             dataDir: resolvedDataDir,
@@ -141,14 +166,25 @@ public struct LaunchOptions: Equatable, Sendable {
             inspectScene: inspectScene,
             windowSize: windowSize
         )
+        #else
+        return LaunchOptions(
+            configPath: resolvedConfig,
+            dataDir: resolvedDataDir,
+            homeDir: homeDir,
+            colorScheme: colorScheme,
+            language: language
+        )
+        #endif
     }
 
+    #if DEBUG
     private static func parseWindowSize(_ raw: String) -> CGSize? {
         let parts = raw.split(separator: "x")
         guard parts.count == 2, let width = Double(parts[0]), let height = Double(parts[1]),
               width.isFinite, height.isFinite, width >= 600, height >= 400 else { return nil }
         return CGSize(width: width, height: height)
     }
+    #endif
 
     private static func parseColorScheme(_ raw: String) -> AppColorSchemePreference {
         switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {

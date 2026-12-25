@@ -8,6 +8,7 @@ import SwiftUI
 public final class ToolbarWindowActivityState {
     public var isWindowActive: Bool = true
     public var appIsActive: Bool = true
+    #if DEBUG
     public var forceInactiveOverride: Bool = false
 
     public init(
@@ -23,6 +24,19 @@ public final class ToolbarWindowActivityState {
     public var effectiveWindowActive: Bool {
         !forceInactiveOverride && isWindowActive
     }
+    #else
+    public init(
+        isWindowActive: Bool = true,
+        appIsActive: Bool = true
+    ) {
+        self.isWindowActive = isWindowActive
+        self.appIsActive = appIsActive
+    }
+
+    public var effectiveWindowActive: Bool {
+        isWindowActive
+    }
+    #endif
 }
 
 /// Native bordered toolbar action button refusing first responder so cold launches never show
@@ -168,7 +182,13 @@ struct InspectorToolbarFileTitleView: View {
     @Bindable var store: AppStore
     @Bindable var activity: ToolbarWindowActivityState
 
-    private var increasedContrast: Bool { systemContrast == .increased || store.inspectIncreasedContrastOverride }
+    private var increasedContrast: Bool {
+        #if DEBUG
+        systemContrast == .increased || store.inspectIncreasedContrastOverride
+        #else
+        systemContrast == .increased
+        #endif
+    }
 
     private var visuallyActive: Bool {
         ToolbarDimmingPolicy.isVisuallyActive(
@@ -223,10 +243,18 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         public static let inspectorFileTitle = NSToolbarItem.Identifier("anulus.toolbar.inspectorFileTitle")
         public static let inspectorRevealFinder = NSToolbarItem.Identifier("anulus.toolbar.inspectorRevealFinder")
         public static let inspectorExternalOpen = NSToolbarItem.Identifier("anulus.toolbar.inspectorExternalOpen")
+        public static let inspectorMoreActions = NSToolbarItem.Identifier("anulus.toolbar.inspectorMoreActions")
     }
+
+    public nonisolated static let inspectorCompactEnterWidth: CGFloat = 288
+    public nonisolated static let inspectorCompactExitWidth: CGFloat = 304
+    public nonisolated static let inspectorTitleShowMinBudget: CGFloat = 56
+    public nonisolated static let inspectorTitleHideMinBudget: CGFloat = 48
 
     public let toolbar: NSToolbar
     public let activityState = ToolbarWindowActivityState()
+    public private(set) var isInspectorActionsCompact: Bool = false
+    public private(set) var isInspectorFileTitleVisible: Bool = false
 
     private let store: AppStore
     private weak var splitController: MainSplitViewController?
@@ -248,6 +276,9 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
     private(set) var inspectorRevealFinderButton: ToolbarActionButton?
     private(set) var inspectorExternalOpenItem: NSToolbarItem?
     private(set) var inspectorExternalOpenButton: ToolbarActionButton?
+    private(set) var inspectorMoreActionsItem: NSMenuToolbarItem?
+    private var inspectorMoreRevealMenuItem: NSMenuItem?
+    private var inspectorMoreExternalMenuItem: NSMenuItem?
 
     public private(set) var sidebarTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
     public private(set) var inspectorTrackingSeparatorItem: NSTrackingSeparatorToolbarItem?
@@ -281,9 +312,11 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         _ = store.inspector.isDirty
         _ = store.inspector.showsBackButton
         _ = store.inspector.canTogglePreviewAndSource
+        #if DEBUG
         _ = store.inspectIncreasedContrastOverride
         _ = store.inspectReduceTransparencyOverride
         _ = store.inspectForceInactiveToolbar
+        #endif
         _ = store.colorSchemePreference
     }
 
@@ -339,7 +372,9 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
     }
 
     public func refreshWindowActivity() {
+        #if DEBUG
         activityState.forceInactiveOverride = store.inspectForceInactiveToolbar
+        #endif
         activityState.appIsActive = NSApp?.isActive ?? false
         if let attachedWindow {
             activityState.isWindowActive = attachedWindow.isKeyWindow
@@ -368,6 +403,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             ItemID.inspectorRevealFinder,
             .space,
             ItemID.inspectorExternalOpen,
+            ItemID.inspectorMoreActions,
         ]
     }
 
@@ -505,6 +541,53 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             inspectorExternalOpenItem = item
             return item
 
+        case ItemID.inspectorMoreActions:
+            let label = L10n.string("inspector.more_actions")
+            let item = NSMenuToolbarItem(itemIdentifier: itemIdentifier)
+            item.isBordered = true
+            item.isNavigational = false
+            item.autovalidates = false
+            item.showsIndicator = false
+            let symbol = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: label)
+            symbol?.isTemplate = true
+            item.image = symbol
+            item.label = label
+            item.paletteLabel = label
+            item.toolTip = label
+            let menu = NSMenu(title: label)
+            menu.autoenablesItems = false
+
+            let revealItem = NSMenuItem(
+                title: L10n.string("inspector.menu.reveal_in_finder"),
+                action: #selector(handleInspectorRevealFinder(_:)),
+                keyEquivalent: ""
+            )
+            revealItem.target = self
+            revealItem.image = NSImage(
+                systemSymbolName: "folder",
+                accessibilityDescription: L10n.string("inspector.menu.reveal_in_finder")
+            )
+            menu.addItem(revealItem)
+
+            let externalItem = NSMenuItem(
+                title: L10n.string("inspector.menu.open_external"),
+                action: #selector(handleInspectorExternalOpen(_:)),
+                keyEquivalent: ""
+            )
+            externalItem.target = self
+            externalItem.image = NSImage(
+                systemSymbolName: "arrow.up.forward.square",
+                accessibilityDescription: L10n.string("inspector.menu.open_external")
+            )
+            menu.addItem(externalItem)
+
+            item.menu = menu
+            item.isHidden = true
+            inspectorMoreRevealMenuItem = revealItem
+            inspectorMoreExternalMenuItem = externalItem
+            inspectorMoreActionsItem = item
+            return item
+
         case ItemID.inspectorToggle:
             let label = store.rightInspectorVisible
                 ? L10n.string("inspector.collapse")
@@ -589,6 +672,20 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         inspectorModeToggleItem?.toolTip = modeLabel
         inspectorModeToggleItem?.isHidden = !showsModeToggle
 
+        let canCompactTrailingActions = rightVisible && hasOpenDocument && hasRevealTarget
+        if !canCompactTrailingActions {
+            isInspectorActionsCompact = false
+        } else if isInspectorActionsCompact {
+            if inspectorWidth >= Self.inspectorCompactExitWidth {
+                isInspectorActionsCompact = false
+            }
+        } else if inspectorWidth < Self.inspectorCompactEnterWidth {
+            isInspectorActionsCompact = true
+        }
+        let showMoreActions = isInspectorActionsCompact && canCompactTrailingActions
+        let showSeparateReveal = hasRevealTarget && !showMoreActions
+        let showSeparateExternal = hasOpenDocument && !showMoreActions
+
         let revealLabel = L10n.string("inspector.menu.reveal_in_finder")
         inspectorRevealFinderButton?.update(
             symbolName: "folder",
@@ -597,7 +694,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         )
         inspectorRevealFinderItem?.label = revealLabel
         inspectorRevealFinderItem?.toolTip = revealLabel
-        inspectorRevealFinderItem?.isHidden = !hasRevealTarget
+        inspectorRevealFinderItem?.isHidden = !showSeparateReveal
 
         let externalLabel = L10n.string("inspector.external_open")
         inspectorExternalOpenButton?.update(
@@ -607,7 +704,20 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         )
         inspectorExternalOpenItem?.label = externalLabel
         inspectorExternalOpenItem?.toolTip = externalLabel
-        inspectorExternalOpenItem?.isHidden = !hasOpenDocument
+        inspectorExternalOpenItem?.isHidden = !showSeparateExternal
+
+        let moreLabel = L10n.string("inspector.more_actions")
+        let moreSymbol = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: moreLabel)
+        moreSymbol?.isTemplate = true
+        inspectorMoreActionsItem?.image = moreSymbol
+        inspectorMoreActionsItem?.label = moreLabel
+        inspectorMoreActionsItem?.paletteLabel = moreLabel
+        inspectorMoreActionsItem?.toolTip = moreLabel
+        inspectorMoreActionsItem?.isHidden = !showMoreActions
+        inspectorMoreRevealMenuItem?.title = revealLabel
+        inspectorMoreRevealMenuItem?.isEnabled = hasRevealTarget
+        inspectorMoreExternalMenuItem?.title = L10n.string("inspector.menu.open_external")
+        inspectorMoreExternalMenuItem?.isEnabled = hasOpenDocument
 
         // Hide spacer items alongside hidden inspector controls so buttons never merge into shared
         // pills and collapsed panes leave zero ghost gaps.
@@ -615,7 +725,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         if spaceItems.count >= 3 {
             spaceItems[0].isHidden = !(rightVisible && (showsBack || hasOpenDocument))
             spaceItems[1].isHidden = !(showsBack && showsModeToggle)
-            spaceItems[2].isHidden = !(hasRevealTarget && hasOpenDocument)
+            spaceItems[2].isHidden = !(showSeparateReveal && showSeparateExternal)
         }
 
         let flexItems = toolbar.items.filter { $0.itemIdentifier == .flexibleSpace }
@@ -629,39 +739,64 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             inspectorWidth: inspectorWidth,
             showsBack: showsBack,
             hasOpenDocument: hasOpenDocument,
-            hasRevealTarget: hasRevealTarget
+            hasRevealTarget: hasRevealTarget,
+            compactActions: showMoreActions
         )
+    }
+
+    public nonisolated static func inspectorToolbarReservedWidth(
+        showsBack: Bool,
+        showsModeToggle: Bool,
+        hasOpenDocument: Bool,
+        hasRevealTarget: Bool,
+        compactActions: Bool
+    ) -> CGFloat {
+        let trailingButtons = compactActions
+            ? 1
+            : ((hasRevealTarget ? 1 : 0) + (hasOpenDocument ? 1 : 0))
+        let buttonCount = 1 + (showsBack ? 1 : 0) + (showsModeToggle ? 1 : 0) + trailingButtons
+        let spaceCount = ((showsBack || hasOpenDocument) ? 1 : 0)
+            + ((showsBack && showsModeToggle) ? 1 : 0)
+            + ((!compactActions && hasRevealTarget && hasOpenDocument) ? 1 : 0)
+        let buttonsWidth = CGFloat(buttonCount) * ChromeMetrics.toolbarButtonSize
+        let spacesWidth = CGFloat(spaceCount) * 16
+        let seamAndMargins = ChromeMetrics.toolbarMinSeamClearance * 2 + 28
+        return buttonsWidth + spacesWidth + seamAndMargins
     }
 
     public func updateTitleWidthBudgets(
         inspectorWidth: CGFloat,
         showsBack: Bool,
         hasOpenDocument: Bool,
-        hasRevealTarget: Bool = false
+        hasRevealTarget: Bool = false,
+        compactActions: Bool = false
     ) {
         if hasOpenDocument, let docTitle = store.inspector.toolbarDocumentTitle {
-            // Reserve space for the file controls, margins, and seam clearance.
+            // Reserve space for the active inspector controls, toolbar margins, and seam clearance.
             let showsModeToggle = store.inspector.canTogglePreviewAndSource
-            var reserved: CGFloat = ChromeMetrics.toolbarButtonSize * 2 + 64
-            if showsModeToggle {
-                reserved += ChromeMetrics.toolbarButtonSize
-            }
-            if showsBack {
-                reserved += ChromeMetrics.toolbarButtonSize
-                if showsModeToggle { reserved += 18 }
-            }
-            if hasRevealTarget {
-                reserved += ChromeMetrics.toolbarButtonSize + 18
-            }
+            let reserved = Self.inspectorToolbarReservedWidth(
+                showsBack: showsBack,
+                showsModeToggle: showsModeToggle,
+                hasOpenDocument: hasOpenDocument,
+                hasRevealTarget: hasRevealTarget,
+                compactActions: compactActions
+            )
             let titleBudget = inspectorWidth - reserved
-            if titleBudget >= 48 {
+            if isInspectorFileTitleVisible {
+                if titleBudget < Self.inspectorTitleHideMinBudget {
+                    isInspectorFileTitleVisible = false
+                }
+            } else if titleBudget >= Self.inspectorTitleShowMinBudget {
+                isInspectorFileTitleVisible = true
+            }
+            if isInspectorFileTitleVisible {
                 let docTextWidth = (docTitle as NSString).size(
                     withAttributes: [.font: NSFont.systemFont(ofSize: 12.5, weight: .semibold)]
                 ).width
                 let dirtyExtra: CGFloat = store.inspector.isDirty ? 12 : 0
                 inspectorFileTitleContainer?.updateWidth(
                     preferred: docTextWidth + dirtyExtra + 10,
-                    maxAllowed: titleBudget
+                    maxAllowed: max(44, titleBudget)
                 )
                 inspectorFileTitleItem?.isHidden = false
             } else {
@@ -669,6 +804,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
                 inspectorFileTitleItem?.isHidden = true
             }
         } else {
+            isInspectorFileTitleVisible = false
             inspectorFileTitleContainer?.updateWidth(preferred: 44, maxAllowed: 44)
             inspectorFileTitleItem?.isHidden = true
         }

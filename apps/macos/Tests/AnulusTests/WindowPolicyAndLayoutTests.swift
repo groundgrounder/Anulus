@@ -25,10 +25,6 @@ struct WindowPolicyAndLayoutTests {
         #expect(InspectionWindowPolicy.activationPolicy(for: .background) == .accessory)
         #expect(InspectionWindowPolicy.activationPolicy(for: .interactive) == .regular)
         #expect(InspectionWindowPolicy.activationPolicy(for: .foreground) == .regular)
-
-        #expect(InspectionWindowPolicy.sidebarEffectState(for: .background) == .active)
-        #expect(InspectionWindowPolicy.sidebarEffectState(for: .interactive) == .followsWindowActiveState)
-        #expect(InspectionWindowPolicy.sidebarEffectState(for: .foreground) == .followsWindowActiveState)
     }
 
     @Test("NonIntrusiveTestWindow stays below normal level and never takes focus")
@@ -429,8 +425,12 @@ struct WindowPolicyAndLayoutTests {
                     let zoomRect = zoomButton.convert(zoomButton.bounds, to: nil)
                     #expect(toggleRect.minX - zoomRect.maxX >= ChromeMetrics.toolbarMinSeamClearance - 1)
                 }
-                if revealRect.width > 0 {
+                if splitController.toolbarController.inspectorRevealFinderItem?.isHidden == false,
+                   revealFinderButton.window != nil,
+                   revealRect.width > 0 {
                     #expect(revealRect.minX > inspectorToggleRect.maxX)
+                } else if splitController.toolbarController.isInspectorActionsCompact {
+                    #expect(splitController.toolbarController.inspectorMoreActionsItem?.isHidden == false)
                 }
             }
             if let titleField = findNativeTitlebarTextField(in: window, matching: window.title) {
@@ -1714,7 +1714,7 @@ struct WindowPolicyAndLayoutTests {
         defer { L10n.resetConfigurationForTesting() }
 
         // 1. Run Statistics window native shell + active key window NSScrollPocket soft blur.
-        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let showcase = ShowcaseTestSupport.makeShowcaseStatsReport()
         let statsStore = StatsStore(host: nil)
         statsStore.seedOfflineShowcase(
             report: showcase.report,

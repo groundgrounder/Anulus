@@ -1,9 +1,79 @@
+#if DEBUG
 import AnulusCore
 import AppKit
 import CoreGraphics
 import Foundation
 import ScreenCaptureKit
 import SwiftUI
+
+/// Loads development-only showcase copy from `apps/macos/DebugShowcase.json` so
+/// production `Localizable.xcstrings` and Release bundles contain zero `showcase.*` keys.
+private enum DebugShowcaseStrings {
+    private final class Cache: @unchecked Sendable {
+        let lock = NSLock()
+        var loaded = false
+        var table: [String: [String: String]] = [:]
+    }
+
+    private static let cache = Cache()
+
+    static func string(_ key: String) -> String {
+        let language = L10n.activeLanguage
+        let entries = loadTable()
+        if let entry = entries[key] {
+            return entry[language] ?? entry["en"] ?? key
+        }
+        return key
+    }
+
+    private static func loadTable() -> [String: [String: String]] {
+        cache.lock.lock()
+        if cache.loaded {
+            let existing = cache.table
+            cache.lock.unlock()
+            return existing
+        }
+        cache.lock.unlock()
+
+        let decoded: [String: [String: String]] = discoverURL()
+            .flatMap { try? Data(contentsOf: $0) }
+            .flatMap { try? JSONDecoder().decode([String: [String: String]].self, from: $0) }
+            ?? [:]
+
+        cache.lock.lock()
+        cache.table = decoded
+        cache.loaded = true
+        cache.lock.unlock()
+        return decoded
+    }
+
+    private static func discoverURL() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let bundled = Bundle.main.url(forResource: "DebugShowcase", withExtension: "json") {
+            candidates.append(bundled)
+        }
+        let sourceDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AnulusUI
+            .deletingLastPathComponent() // Sources
+            .deletingLastPathComponent() // macos
+        candidates.append(sourceDir.appending(path: "DebugShowcase.json"))
+
+        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath)
+        candidates.append(cwd.appending(path: "apps/macos/DebugShowcase.json"))
+        candidates.append(cwd.appending(path: "DebugShowcase.json"))
+
+        if let execURL = Bundle.main.executableURL {
+            var dir = execURL.deletingLastPathComponent()
+            for _ in 0..<6 {
+                candidates.append(dir.appending(path: "DebugShowcase.json"))
+                candidates.append(dir.appending(path: "apps/macos/DebugShowcase.json"))
+                dir.deleteLastPathComponent()
+            }
+        }
+        return candidates.first { fm.fileExists(atPath: $0.path) }
+    }
+}
 
 /// Background non-intrusive Retina 2x screenshot runner using `SCShareableContent.currentProcess`
 /// so automated captures never steal focus, switch Spaces, or trigger Screen Recording prompts.
@@ -235,7 +305,7 @@ public enum SnapshotRunner {
     /// Captures the main window (including attached Liquid Glass popovers and sheets natively
     /// composited by ScreenCaptureKit) at Retina 2x backing scale without activating or
     /// disturbing foreground applications.
-    public static func captureWindowComposite(window: NSWindow, to outputPath: String) async throws {
+    private static func captureWindowComposite(window: NSWindow, to outputPath: String) async throws {
         let content = try await SCShareableContent.currentProcess
         let baseID = CGWindowID(window.windowNumber)
         guard let baseWindow = content.windows.first(where: { $0.windowID == baseID }) else {
@@ -281,7 +351,7 @@ public enum SnapshotRunner {
         try? FileManager.default.createDirectory(at: wsVerifyWorktree, withIntermediateDirectories: true)
 
         let specFile = wsApp.appending(path: "architecture-notes.md")
-        let baseMarkdown = L10n.string("showcase.doc.markdown")
+        let baseMarkdown = DebugShowcaseStrings.string("showcase.doc.markdown")
         let specContent = scene == .shellScrolled
             ? ([baseMarkdown, baseMarkdown, baseMarkdown].joined(separator: "\n\n---\n\n"))
             : baseMarkdown
@@ -383,9 +453,9 @@ public enum SnapshotRunner {
             ModelOptionInfo(id: "google/gemini-2.5-pro", name: "Gemini 2.5 Pro", description: nil, thoughtLevels: [], defaultThoughtLevelId: nil),
         ]
         let thoughts: [ThoughtLevelOptionInfo] = [
-            ThoughtLevelOptionInfo(id: "low", name: L10n.string("showcase.effort.low"), description: nil),
-            ThoughtLevelOptionInfo(id: "medium", name: L10n.string("showcase.effort.medium"), description: nil),
-            ThoughtLevelOptionInfo(id: "high", name: L10n.string("showcase.effort.high"), description: nil),
+            ThoughtLevelOptionInfo(id: "low", name: DebugShowcaseStrings.string("showcase.effort.low"), description: nil),
+            ThoughtLevelOptionInfo(id: "medium", name: DebugShowcaseStrings.string("showcase.effort.medium"), description: nil),
+            ThoughtLevelOptionInfo(id: "high", name: DebugShowcaseStrings.string("showcase.effort.high"), description: nil),
         ]
         let richControls = SessionControlsInfo(
             models: models,
@@ -406,7 +476,7 @@ public enum SnapshotRunner {
 
         let l1Overview = SessionOverviewInfo(
             sessionId: "sess-l1",
-            label: L10n.string("showcase.session.l1"),
+            label: DebugShowcaseStrings.string("showcase.session.l1"),
             title: nil,
             briefVersion: nil,
             role: .l1,
@@ -444,7 +514,7 @@ public enum SnapshotRunner {
         let l2Overview = SessionOverviewInfo(
             sessionId: "sess-l2",
             label: nil,
-            title: L10n.string("showcase.session.l2"),
+            title: DebugShowcaseStrings.string("showcase.session.l2"),
             briefVersion: nil,
             role: .l2Interactive,
             workspace: "workspace-app",
@@ -470,7 +540,7 @@ public enum SnapshotRunner {
                 pendingApprovals: [],
                 pendingInboxCount: (scene == .fileTreeMarkdown || scene == .shellNarrow || scene == .userInput) ? 0 : 1,
                 queuedUserTurns: (scene == .fileTreeMarkdown || scene == .shellNarrow || scene == .userInput) ? [] : [
-                    QueuedUserTurnInfo(id: 101, text: L10n.string("showcase.queued.text"))
+                    QueuedUserTurnInfo(id: 101, text: DebugShowcaseStrings.string("showcase.queued.text"))
                 ],
                 permissionMode: .interactive,
                 accessMode: .write,
@@ -533,7 +603,7 @@ public enum SnapshotRunner {
         let verifyOne = SessionOverviewInfo(
             sessionId: "sess-verify-1",
             label: nil,
-            title: L10n.string("showcase.session.verify_a"),
+            title: DebugShowcaseStrings.string("showcase.session.verify_a"),
             briefVersion: "v3",
             role: .verify,
             workspace: "workspace-app/checkout",
@@ -570,7 +640,7 @@ public enum SnapshotRunner {
         let verifyTwo = SessionOverviewInfo(
             sessionId: "sess-verify-2",
             label: nil,
-            title: L10n.string("showcase.session.verify_b"),
+            title: DebugShowcaseStrings.string("showcase.session.verify_b"),
             briefVersion: "v3",
             role: .verify,
             workspace: "workspace-app/checkout",
@@ -606,7 +676,7 @@ public enum SnapshotRunner {
 
         let l3Manual = SessionOverviewInfo(
             sessionId: "sess-l3-manual",
-            label: L10n.string("showcase.session.l3_manual"),
+            label: DebugShowcaseStrings.string("showcase.session.l3_manual"),
             title: nil,
             briefVersion: nil,
             role: .l3,
@@ -702,7 +772,7 @@ public enum SnapshotRunner {
                 TaskOverviewInfo(
                     workspace: "workspace-app",
                     taskId: "CORE-01",
-                    title: L10n.string("showcase.task.done"),
+                    title: DebugShowcaseStrings.string("showcase.task.done"),
                     derived: DerivedTaskStateInfo(status: .completed, awaitingApproval: false, currentBriefVersion: 3, nextBriefVersion: 4, pendingVerifyVersion: nil),
                     project: "alpha",
                     planPath: "alpha/plan.yaml",
@@ -711,7 +781,7 @@ public enum SnapshotRunner {
                 TaskOverviewInfo(
                     workspace: "workspace-app",
                     taskId: "UI-02",
-                    title: L10n.string("showcase.task.signoff"),
+                    title: DebugShowcaseStrings.string("showcase.task.signoff"),
                     derived: DerivedTaskStateInfo(status: .needsHuman, awaitingApproval: false, currentBriefVersion: 1, nextBriefVersion: 2, pendingVerifyVersion: nil),
                     project: "beta",
                     planPath: "beta/plan.yaml",
@@ -761,20 +831,20 @@ public enum SnapshotRunner {
                     id: 901,
                     turnId: 1,
                     itemId: nil,
-                    title: L10n.string("showcase.input.resolved_title"),
+                    title: DebugShowcaseStrings.string("showcase.input.resolved_title"),
                     fields: []
                 )
                 let pendingRequest = UserInputRequestInfo(
                     id: 902,
                     turnId: 1,
                     itemId: nil,
-                    title: L10n.string("showcase.input.pending_title"),
+                    title: DebugShowcaseStrings.string("showcase.input.pending_title"),
                     fields: [
                         UserInputFieldInfo(
                             id: "env",
-                            header: L10n.string("showcase.input.q_env_header"),
-                            label: L10n.string("showcase.input.q_env_label"),
-                            description: L10n.string("showcase.input.q_env_desc"),
+                            header: DebugShowcaseStrings.string("showcase.input.q_env_header"),
+                            label: DebugShowcaseStrings.string("showcase.input.q_env_label"),
+                            description: DebugShowcaseStrings.string("showcase.input.q_env_desc"),
                             kind: .singleSelect,
                             required: true,
                             allowOther: true,
@@ -782,13 +852,13 @@ public enum SnapshotRunner {
                             options: [
                                 UserInputOptionInfo(
                                     value: "staging",
-                                    label: L10n.string("showcase.input.opt_staging"),
-                                    description: L10n.string("showcase.input.opt_staging_desc")
+                                    label: DebugShowcaseStrings.string("showcase.input.opt_staging"),
+                                    description: DebugShowcaseStrings.string("showcase.input.opt_staging_desc")
                                 ),
                                 UserInputOptionInfo(
                                     value: "prod",
-                                    label: L10n.string("showcase.input.opt_prod"),
-                                    description: L10n.string("showcase.input.opt_prod_desc")
+                                    label: DebugShowcaseStrings.string("showcase.input.opt_prod"),
+                                    description: DebugShowcaseStrings.string("showcase.input.opt_prod_desc")
                                 ),
                             ],
                             defaultValues: ["staging"],
@@ -798,17 +868,17 @@ public enum SnapshotRunner {
                         ),
                         UserInputFieldInfo(
                             id: "checks",
-                            header: L10n.string("showcase.input.q_checks_header"),
-                            label: L10n.string("showcase.input.q_checks_label"),
+                            header: DebugShowcaseStrings.string("showcase.input.q_checks_header"),
+                            label: DebugShowcaseStrings.string("showcase.input.q_checks_label"),
                             description: nil,
                             kind: .multiSelect,
                             required: true,
                             allowOther: false,
                             isSecret: false,
                             options: [
-                                UserInputOptionInfo(value: "unit", label: L10n.string("showcase.input.opt_unit"), description: nil),
-                                UserInputOptionInfo(value: "smoke", label: L10n.string("showcase.input.opt_smoke"), description: nil),
-                                UserInputOptionInfo(value: "audit", label: L10n.string("showcase.input.opt_audit"), description: nil),
+                                UserInputOptionInfo(value: "unit", label: DebugShowcaseStrings.string("showcase.input.opt_unit"), description: nil),
+                                UserInputOptionInfo(value: "smoke", label: DebugShowcaseStrings.string("showcase.input.opt_smoke"), description: nil),
+                                UserInputOptionInfo(value: "audit", label: DebugShowcaseStrings.string("showcase.input.opt_audit"), description: nil),
                             ],
                             defaultValues: ["unit"],
                             defaultBool: nil,
@@ -817,8 +887,8 @@ public enum SnapshotRunner {
                         ),
                         UserInputFieldInfo(
                             id: "gradual",
-                            header: L10n.string("showcase.input.q_confirm_header"),
-                            label: L10n.string("showcase.input.q_confirm_label"),
+                            header: DebugShowcaseStrings.string("showcase.input.q_confirm_header"),
+                            label: DebugShowcaseStrings.string("showcase.input.q_confirm_label"),
                             description: nil,
                             kind: .boolean,
                             required: true,
@@ -832,9 +902,9 @@ public enum SnapshotRunner {
                         ),
                         UserInputFieldInfo(
                             id: "passphrase",
-                            header: L10n.string("showcase.input.q_token_header"),
-                            label: L10n.string("showcase.input.q_token_label"),
-                            description: L10n.string("showcase.input.q_token_desc"),
+                            header: DebugShowcaseStrings.string("showcase.input.q_token_header"),
+                            label: DebugShowcaseStrings.string("showcase.input.q_token_label"),
+                            description: DebugShowcaseStrings.string("showcase.input.q_token_desc"),
                             kind: .text,
                             required: true,
                             allowOther: false,
@@ -849,14 +919,14 @@ public enum SnapshotRunner {
                 )
                 l2Store.userInputDrafts[pendingRequest.id] = UserInputFormDraft(request: pendingRequest)
                 timeline = [
-                    .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
+                    .user(id: UUID(), text: DebugShowcaseStrings.string("showcase.l2.user_prompt")),
                     .assistant(AssistantTurnModel(
                         turnId: 1,
                         blocks: [
                             .userInput(UserInputRowModel(
                                 request: resolvedRequest,
                                 disposition: .submitted,
-                                resolvedSummary: L10n.string("showcase.input.resolved_summary")
+                                resolvedSummary: DebugShowcaseStrings.string("showcase.input.resolved_summary")
                             )),
                             .userInput(UserInputRowModel(request: pendingRequest)),
                         ],
@@ -868,11 +938,11 @@ public enum SnapshotRunner {
                 ]
             } else if scene == .fileTreeMarkdown {
                 timeline = [
-                    .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
+                    .user(id: UUID(), text: DebugShowcaseStrings.string("showcase.l2.user_prompt")),
                     .assistant(AssistantTurnModel(
                         turnId: 1,
                         blocks: [
-                            .text(.init(itemId: 1, text: L10n.string("showcase.l2.assistant_reply"))),
+                            .text(.init(itemId: 1, text: DebugShowcaseStrings.string("showcase.l2.assistant_reply"))),
                         ],
                         isStreaming: false,
                         status: .completed,
@@ -894,24 +964,24 @@ public enum SnapshotRunner {
                     .governance(
                         id: UUID(),
                         origin: .receipt,
-                        text: "[ANULUS OUTCOME] job=job-01 role=VERIFY task=CORE-01 brief=v3 status=passed | \(L10n.string("showcase.gov.summary"))",
+                        text: "[ANULUS OUTCOME] job=job-01 role=VERIFY task=CORE-01 brief=v3 status=passed | \(DebugShowcaseStrings.string("showcase.gov.summary"))",
                         expanded: false
                     ),
-                    .user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")),
+                    .user(id: UUID(), text: DebugShowcaseStrings.string("showcase.l2.user_prompt")),
                     .assistant(AssistantTurnModel(
                         turnId: 1,
                         blocks: [
                             .traceGroup(.init(steps: [
-                                .thought(.init(itemId: 1, text: L10n.string("showcase.l2.thought"))),
+                                .thought(.init(itemId: 1, text: DebugShowcaseStrings.string("showcase.l2.thought"))),
                                 .tool(.init(itemId: 2, title: "read_file bus_transport.rs", kind: "read", status: "completed"))
                             ], isActive: false)),
-                            .text(.init(itemId: 3, text: L10n.string("showcase.l2.update"))),
+                            .text(.init(itemId: 3, text: DebugShowcaseStrings.string("showcase.l2.update"))),
                             .subagent(.init(tool: .init(
                                 itemId: 4, title: "spawn_agent", status: "completed",
-                                output: L10n.string("showcase.agent.output"), expanded: true
+                                output: DebugShowcaseStrings.string("showcase.agent.output"), expanded: true
                             ), subagent: .init(
-                                action: "spawn", role: L10n.string("showcase.agent.role"), agentType: "research",
-                                agentId: nil, prompt: L10n.string("showcase.agent.prompt"), agentStatus: nil
+                                action: "spawn", role: DebugShowcaseStrings.string("showcase.agent.role"), agentType: "research",
+                                agentId: nil, prompt: DebugShowcaseStrings.string("showcase.agent.prompt"), agentStatus: nil
                             ))),
                             .traceGroup(.init(steps: [
                                 .tool(.init(itemId: 5, title: "./tools/test-macos.sh", kind: "command", status: "inProgress"))
@@ -922,8 +992,8 @@ public enum SnapshotRunner {
                                 offersAllowAlways: true
                             )),
                             .text(.init(itemId: 6, text: scene == .l2
-                                ? L10n.string("showcase.l2.result")
-                                : L10n.string("showcase.l2.assistant_reply"))),
+                                ? DebugShowcaseStrings.string("showcase.l2.result")
+                                : DebugShowcaseStrings.string("showcase.l2.assistant_reply"))),
                         ],
                         isStreaming: false,
                         status: .completed,
@@ -943,12 +1013,12 @@ public enum SnapshotRunner {
             }
             if scene == .shellScrolled {
                 for extraTurn in 2...4 {
-                    timeline.append(.user(id: UUID(), text: L10n.string("showcase.l2.user_prompt")))
+                    timeline.append(.user(id: UUID(), text: DebugShowcaseStrings.string("showcase.l2.user_prompt")))
                     timeline.append(.assistant(AssistantTurnModel(
                         turnId: UInt64(extraTurn),
                         blocks: [
-                            .text(.init(itemId: UInt64(extraTurn * 10), text: L10n.string("showcase.l2.result"))),
-                            .text(.init(itemId: UInt64(extraTurn * 10 + 1), text: L10n.string("showcase.l2.assistant_reply"))),
+                            .text(.init(itemId: UInt64(extraTurn * 10), text: DebugShowcaseStrings.string("showcase.l2.result"))),
+                            .text(.init(itemId: UInt64(extraTurn * 10 + 1), text: DebugShowcaseStrings.string("showcase.l2.assistant_reply"))),
                         ],
                         isStreaming: false,
                         status: .completed,
@@ -975,7 +1045,7 @@ public enum SnapshotRunner {
                             .tool(.init(itemId: 11, title: "cargo test --locked -p anulus-ffi", kind: "command", status: "completed", output: "ok. 11 passed; 0 failed")),
                             .tool(.init(itemId: 12, title: "anulus_report_outcome(status=\"passed\")", kind: "mcp", status: "completed", output: "ok: true")),
                         ], isActive: false)),
-                        .text(.init(itemId: 13, text: L10n.string("showcase.verify.reply"))),
+                        .text(.init(itemId: 13, text: DebugShowcaseStrings.string("showcase.verify.reply"))),
                     ],
                     isStreaming: false,
                     status: .completed,
@@ -996,7 +1066,7 @@ public enum SnapshotRunner {
                 adapter: .codex,
                 externalSessionId: "ext-h1",
                 label: nil,
-                title: L10n.string("showcase.session.l2"),
+                title: DebugShowcaseStrings.string("showcase.session.l2"),
                 model: "gpt-5.4",
                 createdAtMs: nowMs - 840_000,
                 updatedAtMs: nowMs - 840_000,
@@ -1012,7 +1082,7 @@ public enum SnapshotRunner {
                 adapter: .acp,
                 externalSessionId: "ext-h2",
                 label: nil,
-                title: L10n.string("showcase.history.second"),
+                title: DebugShowcaseStrings.string("showcase.history.second"),
                 model: "claude-sonnet-4",
                 createdAtMs: nowMs - 7_200_000,
                 updatedAtMs: nowMs - 7_200_000,
@@ -1045,11 +1115,11 @@ public enum SnapshotRunner {
             store.selectSession("sess-l2")
             if let session = store.activeSession {
                 session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [
-                    .init(content: L10n.string("showcase.plan.first"), status: .completed),
-                    .init(content: L10n.string("showcase.plan.second"), status: .completed),
-                    .init(content: L10n.string("showcase.plan.third"), status: .inProgress),
-                    .init(content: L10n.string("showcase.plan.fourth"), status: .skipped),
-                    .init(content: L10n.string("showcase.plan.fifth"), status: .pending),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.first"), status: .completed),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.second"), status: .completed),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.third"), status: .inProgress),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.fourth"), status: .skipped),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.fifth"), status: .pending),
                 ]))
                 session.planChecklistExpanded = true
             }
@@ -1082,11 +1152,11 @@ public enum SnapshotRunner {
             store.selectSession("sess-l2")
             if scene == .l2, let session = store.activeSession {
                 session.applyEvent(.planUpdated(turnId: 1, explanation: nil, entries: [
-                    .init(content: L10n.string("showcase.plan.first"), status: .completed),
-                    .init(content: L10n.string("showcase.plan.second"), status: .completed),
-                    .init(content: L10n.string("showcase.plan.third"), status: .inProgress),
-                    .init(content: L10n.string("showcase.plan.fourth"), status: .skipped),
-                    .init(content: L10n.string("showcase.plan.fifth"), status: .pending)
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.first"), status: .completed),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.second"), status: .completed),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.third"), status: .inProgress),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.fourth"), status: .skipped),
+                    .init(content: DebugShowcaseStrings.string("showcase.plan.fifth"), status: .pending)
                 ]))
                 session.planChecklistExpanded = store.colorSchemePreference == .dark
             }
@@ -1207,14 +1277,14 @@ public enum SnapshotRunner {
             .init(
                 id: "verify_light",
                 candidates: [writingCandidate, defaultCandidate],
-                description: L10n.string("showcase.route.verify_light_desc")
+                description: DebugShowcaseStrings.string("showcase.route.verify_light_desc")
             ),
         ]
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let codexThoughts: [ThoughtLevelOptionInfo] = [
-            ThoughtLevelOptionInfo(id: "low", name: L10n.string("showcase.effort.low"), description: nil),
-            ThoughtLevelOptionInfo(id: "medium", name: L10n.string("showcase.effort.medium"), description: nil),
-            ThoughtLevelOptionInfo(id: "high", name: L10n.string("showcase.effort.high"), description: nil),
+            ThoughtLevelOptionInfo(id: "low", name: DebugShowcaseStrings.string("showcase.effort.low"), description: nil),
+            ThoughtLevelOptionInfo(id: "medium", name: DebugShowcaseStrings.string("showcase.effort.medium"), description: nil),
+            ThoughtLevelOptionInfo(id: "high", name: DebugShowcaseStrings.string("showcase.effort.high"), description: nil),
         ]
         let codexProThoughts: [ThoughtLevelOptionInfo] = codexThoughts + [
             ThoughtLevelOptionInfo(id: "xhigh", name: "XHigh", description: nil),
@@ -1309,7 +1379,7 @@ public enum SnapshotRunner {
         return store
     }
 
-    internal static func makeShowcaseStatsReport() -> (report: StatsReportInfo, workspaces: [String], hosts: [String]) {
+    private static func makeShowcaseStatsReport() -> (report: StatsReportInfo, workspaces: [String], hosts: [String]) {
         let workspaces = ["example-app", "example-docs", "example-sdk"]
         let hosts = ["workstation-a", "workstation-b", "build-node"]
 
@@ -1790,3 +1860,4 @@ private extension String {
         isEmpty ? nil : self
     }
 }
+#endif

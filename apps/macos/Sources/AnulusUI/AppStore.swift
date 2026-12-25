@@ -45,9 +45,11 @@ public final class AppStore {
     public var rightInspectorVisible: Bool = true
     public var leftSidebarWidth: CGFloat = ChromeMetrics.defaultLeftWidth
     public var rightInspectorWidth: CGFloat = ChromeMetrics.defaultRightWidth
+    #if DEBUG
     var inspectIncreasedContrastOverride: Bool = false
     var inspectReduceTransparencyOverride: Bool = false
     var inspectForceInactiveToolbar: Bool = false
+    #endif
 
     public nonisolated static let defaultFirstLaunchWorkspacePath = "~/anulus-workspace"
     public var isLoading: Bool = true
@@ -100,6 +102,7 @@ public final class AppStore {
     private var startGeneration: UInt64 = 0
     private var startupTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
+    private var inFlightHostTasks: [UUID: Task<Void, Never>] = [:]
     private var isReloading = false
     public let controlPreferences: EngineControlPreferences
     private let userDefaults: UserDefaults
@@ -130,7 +133,12 @@ public final class AppStore {
         self.colorSchemePreference = launchOptions.colorScheme
         self.userDefaults = userDefaults
         self.controlPreferences = EngineControlPreferences(userDefaults: userDefaults)
-        if launchOptions.inspectScene == nil {
+        #if DEBUG
+        let shouldLoadSavedWidths = launchOptions.inspectScene == nil
+        #else
+        let shouldLoadSavedWidths = true
+        #endif
+        if shouldLoadSavedWidths {
             if let savedLeft = userDefaults.object(forKey: Self.leftSidebarWidthKey) as? Double,
                savedLeft.isFinite {
                 self.leftSidebarWidth = SplitShellWidthPolicy.clampLeft(CGFloat(savedLeft))
@@ -146,17 +154,22 @@ public final class AppStore {
     }
 
     public func persistSidebarWidths(left: CGFloat? = nil, right: CGFloat? = nil) {
+        #if DEBUG
+        let shouldPersist = launchOptions.inspectScene == nil
+        #else
+        let shouldPersist = true
+        #endif
         if let left, left.isFinite {
             let clamped = SplitShellWidthPolicy.clampLeft(left)
             leftSidebarWidth = clamped
-            if launchOptions.inspectScene == nil {
+            if shouldPersist {
                 userDefaults.set(Double(clamped), forKey: Self.leftSidebarWidthKey)
             }
         }
         if let right, right.isFinite {
             let clamped = SplitShellWidthPolicy.clampRight(right)
             rightInspectorWidth = clamped
-            if launchOptions.inspectScene == nil {
+            if shouldPersist {
                 userDefaults.set(Double(clamped), forKey: Self.rightInspectorWidthKey)
             }
         }
@@ -221,6 +234,7 @@ public final class AppStore {
     public func setColorScheme(_ preference: AppColorSchemePreference) {
         colorSchemePreference = preference
         applyAppearanceToApplication()
+        #if DEBUG
         settingsWindowController.applyAppearance(
             preference,
             increasedContrastOverride: inspectIncreasedContrastOverride,
@@ -231,6 +245,10 @@ public final class AppStore {
             increasedContrastOverride: inspectIncreasedContrastOverride,
             reduceTransparencyOverride: inspectReduceTransparencyOverride
         )
+        #else
+        settingsWindowController.applyAppearance(preference)
+        statsWindowController.applyAppearance(preference)
+        #endif
     }
 
     public nonisolated static func readConfigDiskFingerprint(at path: String) -> FileDiskFingerprint? {
@@ -470,7 +488,7 @@ public final class AppStore {
             homeDir: homeDir
         )
         let proxies = resolveInheritedProxy(login.proxyEnvironment)
-        let result = await Task.detached(priority: .userInitiated) {
+        let detachedReload = Task.detached(priority: .userInitiated) {
             Result {
                 try host.setInheritedProxyEnv(env: proxies)
                 let nextChoices = try host.reloadConfig()
@@ -479,7 +497,11 @@ public final class AppStore {
                 let fingerprint = AppStore.readConfigDiskFingerprint(at: configPath)
                 return (nextChoices, nextOverview, externalEditor, fingerprint)
             }
-        }.value
+        }
+        let reloadTrackingID = UUID()
+        inFlightHostTasks[reloadTrackingID] = Task { _ = await detachedReload.value }
+        defer { inFlightHostTasks.removeValue(forKey: reloadTrackingID) }
+        let result = await detachedReload.value
         guard !isShutDown, self.host === host, generation == startGeneration else { return .skipped }
 
         switch result {
@@ -506,6 +528,7 @@ public final class AppStore {
         let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
         refreshed.activeTab = previous.activeTab
         refreshed.externalConfigChanged = externalConfigChanged
+        #if DEBUG
         settingsWindowController.replaceStore(
             refreshed,
             autoLoad: false,
@@ -513,6 +536,13 @@ public final class AppStore {
             increasedContrastOverride: inspectIncreasedContrastOverride,
             reduceTransparencyOverride: inspectReduceTransparencyOverride
         )
+        #else
+        settingsWindowController.replaceStore(
+            refreshed,
+            autoLoad: false,
+            colorScheme: colorSchemePreference
+        )
+        #endif
         await refreshed.load()
     }
 
@@ -577,6 +607,26 @@ public final class AppStore {
     }
 
     @discardableResult
+    private func trackHostTask(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.inFlightHostTasks.removeValue(forKey: id) }
+            await operation()
+        }
+        inFlightHostTasks[id] = task
+        return task
+    }
+
+    private func trackBackgroundDrain(_ drain: Task<Void, Never>?) {
+        guard let drain else { return }
+        let id = UUID()
+        inFlightHostTasks[id] = Task { @MainActor [weak self] in
+            defer { self?.inFlightHostTasks.removeValue(forKey: id) }
+            await drain.value
+        }
+    }
+
+    @discardableResult
     public func shutdown() -> Task<Void, Never> {
         isShutDown = true
         return shutdownHostOnly(preserveSettingsWindow: false)
@@ -587,19 +637,30 @@ public final class AppStore {
         startGeneration += 1
         let starting = startupTask
         startupTask = nil
-        refreshTask?.cancel()
+        let activeRefresh = refreshTask
         refreshTask = nil
-        overviewRefresh?.cancel()
+        activeRefresh?.cancel()
+        let activeOverviewRefresh = overviewRefresh
         overviewRefresh = nil
+        activeOverviewRefresh?.cancel()
         refreshPending = false
+        let activeSettingsPrepare: Task<Void, Never>?
         if !preserveSettingsWindow {
-            settingsPrepareTask?.cancel()
+            activeSettingsPrepare = settingsPrepareTask
             settingsPrepareTask = nil
+            activeSettingsPrepare?.cancel()
             settingsWindowController.teardown()
+        } else {
+            activeSettingsPrepare = nil
         }
         statsWindowController.teardown()
-        let writes = sessionStores.values.compactMap { $0.teardown() }
+        let sessionDrains = sessionStores.values.compactMap { $0.teardown() }
         sessionStores.removeAll()
+        let trackedHostTasks = Array(inFlightHostTasks.values)
+        inFlightHostTasks.removeAll()
+        for task in trackedHostTasks {
+            task.cancel()
+        }
         activeSessionId = nil
         overview = Self.emptyOverview
         choices = HostChoicesInfo(profiles: [], engines: [])
@@ -628,7 +689,11 @@ public final class AppStore {
         loadedConfigFingerprint = nil
         let task = Task.detached(priority: .utility) {
             await starting?.value
-            for write in writes { await write.value }
+            await activeRefresh?.value
+            await activeOverviewRefresh?.value
+            await activeSettingsPrepare?.value
+            for drain in sessionDrains { await drain.value }
+            for tracked in trackedHostTasks { await tracked.value }
             closingHost?.closeHost()
         }
         shutdownTask = task
@@ -681,7 +746,7 @@ public final class AppStore {
             if !store.exited {
                 store.applyEvent(.exited(code: nil, signal: nil, requested: true, groupReaped: false))
             }
-            store.teardown()
+            trackBackgroundDrain(store.teardown())
             sessionStores.removeValue(forKey: id)
         }
         launchMetaBySession = launchMetaBySession.filter { survivingIDs.contains($0.key) }
@@ -708,7 +773,7 @@ public final class AppStore {
                 }
             } else {
                 let previous = sessionStores[session.sessionId]
-                previous?.teardown()
+                trackBackgroundDrain(previous?.teardown())
                 let store = makeSessionStore(for: session)
                 sessionStores[session.sessionId] = store
                 if activeSessionId == session.sessionId { store.attachIfNeeded() }
@@ -779,8 +844,8 @@ public final class AppStore {
     }
 
     public func killSession(_ sessionId: String) {
-        guard let host else { return }
-        Task { [weak self] in
+        guard !isShutDown, let host else { return }
+        trackHostTask { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.killSession(sessionId: sessionId)
@@ -789,7 +854,7 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self, self.host === host else { return }
+            guard let self, !Task.isCancelled, !self.isShutDown, self.host === host else { return }
             switch result {
             case .success:
                 await self.refreshOverview()
@@ -804,7 +869,8 @@ public final class AppStore {
             overview.pendingDispatches.removeAll { $0.jobId == jobId }
             return
         }
-        Task { [weak self] in
+        guard !isShutDown else { return }
+        trackHostTask { [weak self] in
             let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     return .success(try host.confirmDispatch(jobId: jobId, allow: allow))
@@ -812,7 +878,7 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self, self.host === host else { return }
+            guard let self, !Task.isCancelled, !self.isShutDown, self.host === host else { return }
             switch result {
             case .success:
                 await self.refreshOverview()
@@ -831,8 +897,9 @@ public final class AppStore {
             }
             return
         }
+        guard !isShutDown else { return }
         let summary = L10n.string("task.sign_off_summary")
-        Task { [weak self] in
+        trackHostTask { [weak self] in
             let result: Result<String, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     return .success(try host.recordHumanEvent(
@@ -847,7 +914,7 @@ public final class AppStore {
                     return .failure(error)
                 }
             }.value
-            guard let self, self.host === host else { return }
+            guard let self, !Task.isCancelled, !self.isShutDown, self.host === host else { return }
             switch result {
             case .success:
                 await self.refreshOverview()
@@ -862,11 +929,12 @@ public final class AppStore {
             overview.undeliveredReceipts.removeAll { $0.receiptId == receiptId }
             return
         }
-        Task { [weak self] in
+        guard !isShutDown else { return }
+        trackHostTask { [weak self] in
             let result = await Task.detached(priority: .userInitiated) {
                 Result { try host.dismissUndeliveredReceipt(receiptId: receiptId) }
             }.value
-            guard let self, self.host === host else { return }
+            guard let self, !Task.isCancelled, !self.isShutDown, self.host === host else { return }
             switch result {
             case .success:
                 await self.refreshOverview()
@@ -988,15 +1056,16 @@ public final class AppStore {
         historyWorkspaceId = workspaceId
         loadingHistory = true
         historyEntries = []
-        guard let host else {
+        guard !isShutDown, let host else {
             loadingHistory = false
             return
         }
-        Task { [weak self] in
+        trackHostTask { [weak self] in
             let entries: [SessionHistoryEntryInfo] = await Task.detached(priority: .userInitiated) {
                 (try? host.listSessionHistory(workspace: workspaceId)) ?? []
             }.value
-            guard let self, self.host === host, self.historyWorkspaceId == workspaceId else { return }
+            guard let self, !Task.isCancelled, !self.isShutDown,
+                  self.host === host, self.historyWorkspaceId == workspaceId else { return }
             self.historyEntries = entries.sorted { $0.updatedAtMs > $1.updatedAtMs }
             self.loadingHistory = false
         }
@@ -1089,17 +1158,17 @@ public final class AppStore {
             label: trimmedLabel.isEmpty ? nil : trimmedLabel,
             permissionMode: nil
         )
-        Task { [weak self] in
+        trackHostTask { [weak self] in
             guard let self else { return }
             do {
                 let sessionId = try await self.openSession(host: host, request: request)
-                guard self.host === host else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host else { return }
                 await self.refreshOverview()
-                guard self.host === host else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host else { return }
                 self.launchMetaBySession[sessionId] = request
                 self.selectSession(sessionId)
             } catch {
-                guard self.host === host else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host else { return }
                 self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
@@ -1149,12 +1218,12 @@ public final class AppStore {
         mayResume: Bool,
         sourceEngine: String? = nil
     ) {
-        guard let host, restartingSessionIds.insert(sessionId).inserted else { return }
+        guard !isShutDown, let host, restartingSessionIds.insert(sessionId).inserted else { return }
         let generation = startGeneration
         let inheritedSessionPref = controlPreferences.sessionPreference(for: sessionId)
         let engineId = sourceEngine ?? history?.engine ?? request.stackOverride.first?.engine
         let inheritedEnginePref = engineId.flatMap { controlPreferences.preference(for: $0) }
-        Task { [weak self] in
+        trackHostTask { [weak self] in
             guard let self else { return }
             defer {
                 if self.startGeneration == generation { self.restartingSessionIds.remove(sessionId) }
@@ -1170,23 +1239,23 @@ public final class AppStore {
                 } else {
                     saved = nil
                 }
-                guard self.host === host, self.startGeneration == generation else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                 let recoverable = saved?.externalSessionId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
                 let nextId: String
                 let nextRequest: SessionRequestInput
                 if let saved, recoverable {
                     let resumeRequest = historyResumeRequest(saved, previous: request)
                     try await Self.closeForResume(host: host, sessionId: sessionId)
-                    guard self.host === host, self.startGeneration == generation else { return }
+                    guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                     await self.sessionStores[sessionId]?.teardown()?.value
-                    guard self.host === host, self.startGeneration == generation else { return }
+                    guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                     let login = await self.loginEnvironment()
-                    guard self.host === host, self.startGeneration == generation else { return }
+                    guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                     let proxies = self.resolveInheritedProxy(login.proxyEnvironment)
                     nextId = try await Self.resumeAfterExit(
                         host: host, sessionId: sessionId, request: resumeRequest, proxies: proxies
                     )
-                    guard self.host === host, self.startGeneration == generation else { return }
+                    guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                     self.sessionStores.removeValue(forKey: sessionId)
                     self.resumedSessionIds.insert(nextId)
                     nextRequest = resumeRequest
@@ -1194,7 +1263,7 @@ public final class AppStore {
                     nextRequest = request
                     nextId = try await self.openSession(host: host, request: request)
                 }
-                guard self.host === host, self.startGeneration == generation else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                 // Carry persisted model & thought-level preferences onto the restarted session ID
                 // before overview/selection so restore runs and serializes ahead of any user submitTurn.
                 if let inheritedSessionPref {
@@ -1213,14 +1282,14 @@ public final class AppStore {
                     )
                 }
                 await self.refreshOverview()
-                guard self.host === host, self.startGeneration == generation else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                 self.launchMetaBySession[nextId] = nextRequest
                 self.selectSession(nextId)
             } catch {
-                guard self.host === host, self.startGeneration == generation else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                 self.restartingSessionIds.remove(sessionId)
                 await self.refreshOverview()
-                guard self.host === host, self.startGeneration == generation else { return }
+                guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                 self.reportError(ErrorLocalizer.localizeHostError(error))
             }
         }
@@ -1230,10 +1299,12 @@ public final class AppStore {
         host: any AnulusHostHandleProtocol, sessionId: String, request: SessionRequestInput,
         proxies: [String: String]
     ) async throws -> String {
-        try await Task.detached(priority: .userInitiated) {
+        let inner = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             try host.setInheritedProxyEnv(env: proxies)
             let deadline = ContinuousClock.now + .seconds(8)
             while true {
+                try Task.checkCancellation()
                 do {
                     return try host.resumeHistorySession(historySessionId: sessionId, request: request)
                 } catch AnulusFfiError.Invalid(let message)
@@ -1242,11 +1313,17 @@ public final class AppStore {
                     try await Task.sleep(for: .milliseconds(40))
                 }
             }
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await inner.value
+        } onCancel: {
+            inner.cancel()
+        }
     }
 
     private nonisolated static func closeForResume(host: any AnulusHostHandleProtocol, sessionId: String) async throws {
-        try await Task.detached(priority: .userInitiated) {
+        let inner = Task.detached(priority: .userInitiated) {
+            try Task.checkCancellation()
             guard let session = try host.sessionProtocol(sessionId: sessionId), session.state != .exited,
                   session.exit == nil else { return }
             do {
@@ -1256,12 +1333,18 @@ public final class AppStore {
             }
             let deadline = ContinuousClock.now + .seconds(8)
             while ContinuousClock.now < deadline {
+                try Task.checkCancellation()
                 let current = try host.sessionProtocol(sessionId: sessionId)
                 if current == nil || current?.state == .exited || current?.exit != nil { return }
                 try await Task.sleep(for: .milliseconds(40))
             }
             throw AnulusFfiError.Operation(message: "Timeout")
-        }.value
+        }
+        try await withTaskCancellationHandler {
+            try await inner.value
+        } onCancel: {
+            inner.cancel()
+        }
     }
 
     private func resumeExternalSession(sessionId: String, externalId: String) {
@@ -1289,12 +1372,19 @@ public final class AppStore {
             return
         }
         if settingsWindowController.isVisible, let existing = settingsWindowController.activeStore {
+            #if DEBUG
             settingsWindowController.focusExistingWindow(
                 initialTab: initialTab,
                 colorScheme: colorSchemePreference,
                 increasedContrastOverride: inspectIncreasedContrastOverride,
                 reduceTransparencyOverride: inspectReduceTransparencyOverride
             )
+            #else
+            settingsWindowController.focusExistingWindow(
+                initialTab: initialTab,
+                colorScheme: colorSchemePreference
+            )
+            #endif
             settingsPrepareTask?.cancel()
             settingsPrepareTask = Task { [weak self] in
                 await self?.checkExternalConfigForOpenSettings(existingStore: existing)
@@ -1328,6 +1418,7 @@ public final class AppStore {
     }
 
     private func presentSettingsWindow(with settingsStore: SettingsStore, autoLoad: Bool) {
+        #if DEBUG
         settingsWindowController.present(
             store: settingsStore,
             autoLoad: autoLoad,
@@ -1341,6 +1432,19 @@ public final class AppStore {
                 self?.applySavedSettings(choices: choices, externalEditor: externalEditor, from: source)
             }
         )
+        #else
+        settingsWindowController.present(
+            store: settingsStore,
+            autoLoad: autoLoad,
+            colorScheme: colorSchemePreference,
+            onReloadConfig: { [weak self] in
+                Task { await self?.reloadConfiguration() }
+            },
+            onSaved: { [weak self] choices, externalEditor, source in
+                self?.applySavedSettings(choices: choices, externalEditor: externalEditor, from: source)
+            }
+        )
+        #endif
     }
 
     private func prepareSettingsStoreOnOpen(_ settingsStore: SettingsStore) async {
@@ -1396,6 +1500,7 @@ public final class AppStore {
             if let section {
                 seeded.selectedSection = section
             }
+            #if DEBUG
             statsWindowController.present(
                 store: seeded,
                 autoLoad: false,
@@ -1403,9 +1508,17 @@ public final class AppStore {
                 increasedContrastOverride: inspectIncreasedContrastOverride,
                 reduceTransparencyOverride: inspectReduceTransparencyOverride
             )
+            #else
+            statsWindowController.present(
+                store: seeded,
+                autoLoad: false,
+                colorScheme: colorSchemePreference
+            )
+            #endif
             return
         }
         if statsWindowController.isVisible {
+            #if DEBUG
             statsWindowController.focusExistingWindow(
                 section: section,
                 colorScheme: colorSchemePreference,
@@ -1413,12 +1526,20 @@ public final class AppStore {
                 reduceTransparencyOverride: inspectReduceTransparencyOverride,
                 triggerReload: true
             )
+            #else
+            statsWindowController.focusExistingWindow(
+                section: section,
+                colorScheme: colorSchemePreference,
+                triggerReload: true
+            )
+            #endif
             return
         }
         let statsStore = StatsStore(host: host, knownWorkspaces: overview.workspaces.map(\.id))
         if let section {
             statsStore.selectedSection = section
         }
+        #if DEBUG
         statsWindowController.present(
             store: statsStore,
             autoLoad: true,
@@ -1426,6 +1547,13 @@ public final class AppStore {
             increasedContrastOverride: inspectIncreasedContrastOverride,
             reduceTransparencyOverride: inspectReduceTransparencyOverride
         )
+        #else
+        statsWindowController.present(
+            store: statsStore,
+            autoLoad: true,
+            colorScheme: colorSchemePreference
+        )
+        #endif
     }
 
     public func closeStatsWindow() {
@@ -1501,7 +1629,7 @@ public final class AppStore {
         if let source {
             settingsWindowController.close(matching: source)
         }
-        Task { [weak self] in
+        trackHostTask { [weak self] in
             await self?.refreshOverview()
         }
     }

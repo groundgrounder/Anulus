@@ -2234,7 +2234,7 @@ struct MarkdownEditorSettingsStatsTests {
         L10n.configure(language: "zh-Hans")
         defer { L10n.resetConfigurationForTesting() }
 
-        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let showcase = ShowcaseTestSupport.makeShowcaseStatsReport()
         let recordedFilters = Mutex<[StatsFilterInput]>([])
         let stubHost = StatsReloadStubHost { filter in
             recordedFilters.withLock { $0.append(filter) }
@@ -2758,7 +2758,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(!roleShareBody.contains("stats.column.token_share"))
 
         // Mount Overview with zero handoff runs at narrow 840x560 width to verify Role Share renders cleanly.
-        let zeroHandoffRuns = SnapshotRunner.makeShowcaseStatsReport().report.runs.filter {
+        let zeroHandoffRuns = ShowcaseTestSupport.makeShowcaseStatsReport().report.runs.filter {
             $0.latestEvent != .handoffDelivered && $0.latestEvent != .handoffEscalated && $0.latestEvent != .handoffStarted
         }
         let zeroHandoffReport = StatsReportInfo(
@@ -2794,7 +2794,7 @@ struct MarkdownEditorSettingsStatsTests {
     @Test("statsOverview: executions KPI counts only L3 runs excluding verify, handoff, and interactive turns")
     func statsOverviewFirstPassDetailUsesIntegerTechBugCount() throws {
         defer { L10n.resetConfigurationForTesting() }
-        let showcase = SnapshotRunner.makeShowcaseStatsReport().report
+        let showcase = ShowcaseTestSupport.makeShowcaseStatsReport().report
         let expectedExec = StatsAnalytics.l3ExecutionSummary(from: showcase.runs, fallback: showcase.overall)
         let l3Runs = showcase.runs.filter { $0.role == .l3 }
         #expect(expectedExec.totalCount == UInt64(l3Runs.count))
@@ -3039,7 +3039,7 @@ struct MarkdownEditorSettingsStatsTests {
     func statsUsageDualDonutMountsAtBothWindowSizes() async throws {
         TestWindowSupport.ensureBackgroundHost()
         defer { L10n.resetConfigurationForTesting() }
-        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let showcase = ShowcaseTestSupport.makeShowcaseStatsReport()
         let defaultSize = StatsWindowController.defaultSize
         let minimumSize = StatsWindowController.minimumSize
 
@@ -3188,7 +3188,7 @@ struct MarkdownEditorSettingsStatsTests {
     @Test("The four role rows and interactive filter fit both stats window sizes in English and Chinese")
     func interactiveStatsFitBothWindowSizes() async throws {
         defer { L10n.resetConfigurationForTesting() }
-        let showcase = SnapshotRunner.makeShowcaseStatsReport()
+        let showcase = ShowcaseTestSupport.makeShowcaseStatsReport()
         let evidenceDir = ProcessInfo.processInfo.environment["ANULUS_STATS_EVIDENCE_DIR"]
         for (language, recognitionLanguage) in [("en", "en-US"), ("zh-Hans", "zh-Hans")] {
             L10n.configure(language: language)
@@ -4001,7 +4001,7 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(abs(clampedSlices.reduce(0.0) { $0 + $1.share } - 1.0) < 0.0001)
 
         // 6. Showcase stats report derives every dimension from a single runs source of truth and matches ring denominator.
-        let showcase = SnapshotRunner.makeShowcaseStatsReport().report
+        let showcase = ShowcaseTestSupport.makeShowcaseStatsReport().report
         let dispatched = showcase.runs.filter { $0.latestEvent != .interactiveTurn }
         let runTotal = UInt64(dispatched.count)
         #expect(runTotal == 49)

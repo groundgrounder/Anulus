@@ -302,11 +302,85 @@ def strip_swift_comments(text: str) -> str:
     return "".join(out)
 
 
+def strip_swift_debug_blocks(text: str) -> str:
+    """Strip `#if DEBUG ... #endif` branches while keeping `#else` / `#if !DEBUG`
+    production branches and preserving exact line numbers."""
+    # Stack entries track [kind, active_for_release]:
+    # - kind: "debug" (#if DEBUG), "not_debug" (#if !DEBUG), or "other"
+    # - active_for_release: whether lines in the current branch compile in Release
+    stack: list[list[Any]] = []
+    out_lines: list[str] = []
+    in_multiline_string = False
+
+    def release_active() -> bool:
+        return all(entry[1] for entry in stack)
+
+    for raw_line in text.splitlines(keepends=True):
+        nl = "\n" if raw_line.endswith("\n") else ""
+        stripped = raw_line.strip()
+
+        if not in_multiline_string and stripped.startswith("#"):
+            m_if = re.match(r"^#if\s+(.+)$", stripped)
+            m_elseif = re.match(r"^#elseif\s+(.+)$", stripped)
+            m_else = re.match(r"^#else\b", stripped)
+            m_endif = re.match(r"^#endif\b", stripped)
+
+            if m_if:
+                cond = re.sub(r"\s+", "", m_if.group(1))
+                if cond == "DEBUG":
+                    stack.append(["debug", False])
+                elif cond == "!DEBUG":
+                    stack.append(["not_debug", True])
+                else:
+                    stack.append(["other", True])
+                out_lines.append(nl)
+                continue
+            if m_elseif and stack:
+                cond = re.sub(r"\s+", "", m_elseif.group(1))
+                top = stack[-1]
+                if cond == "DEBUG":
+                    top[0] = "debug"
+                    top[1] = False
+                elif cond == "!DEBUG":
+                    top[0] = "not_debug"
+                    top[1] = True
+                else:
+                    top[1] = top[0] != "not_debug"
+                out_lines.append(nl)
+                continue
+            if m_else and stack:
+                top = stack[-1]
+                if top[0] == "debug":
+                    top[1] = True
+                elif top[0] == "not_debug":
+                    top[1] = False
+                else:
+                    top[1] = True
+                out_lines.append(nl)
+                continue
+            if m_endif and stack:
+                stack.pop()
+                out_lines.append(nl)
+                continue
+
+        # Update multiline string state when line is active (or conservatively toggle on """ count)
+        triple_quotes = raw_line.count('"""')
+        if triple_quotes % 2 == 1:
+            in_multiline_string = not in_multiline_string
+
+        if release_active():
+            out_lines.append(raw_line)
+        else:
+            out_lines.append(nl)
+
+    return "".join(out_lines)
+
+
 def scan_swift_source_text(rel: str, text: str) -> tuple[set[str], list[str]]:
     used_keys: set[str] = set()
     hardcoded_violations: list[str] = []
 
-    stripped = strip_swift_comments(text)
+    stripped = strip_swift_debug_blocks(strip_swift_comments(text))
     for match in L10N_CALL_RE.finditer(stripped):
         used_keys.add(match.group(1))
 
@@ -421,6 +495,36 @@ def run_negative_regression_tests(glossary: dict[str, Any]) -> tuple[list[str], 
         _, violations = scan_swift_source_text("SelfTest.swift", snippet)
         if violations:
             failures.append(f"positive Swift case unexpectedly failed ({desc}): {violations}")
+
+    # #if DEBUG stripping cases: debug-only L10n references must NOT count as production usage,
+    # #else / #if !DEBUG production branches MUST count, and line numbers must stay aligned.
+    debug_block_snippet = (
+        '#if DEBUG\n'
+        'let a = L10n.string("debug.only.key")\n'
+        '#if os(macOS)\n'
+        'let b = L10n.string("debug.nested.key")\n'
+        '#endif\n'
+        '#else\n'
+        'let c = L10n.string("release.else.key")\n'
+        '#endif\n'
+        '#if !DEBUG\n'
+        'let d = L10n.string("release.notdebug.key")\n'
+        '#else\n'
+        'let e = L10n.string("debug.else.key")\n'
+        '#endif\n'
+        'let f = Text("Hardcoded release leak")\n'
+    )
+    total_cases += 1
+    dbg_keys, dbg_violations = scan_swift_source_text("DebugStripSelfTest.swift", debug_block_snippet)
+    expected_keys = {"release.else.key", "release.notdebug.key"}
+    if dbg_keys != expected_keys:
+        failures.append(
+            f"#if DEBUG stripping key mismatch: got {sorted(dbg_keys)}, expected {sorted(expected_keys)}"
+        )
+    if not any("DebugStripSelfTest.swift:14:" in v for v in dbg_violations):
+        failures.append(
+            f"#if DEBUG stripping failed to preserve line 14 alignment: {dbg_violations}"
+        )
 
     return failures, total_cases
 

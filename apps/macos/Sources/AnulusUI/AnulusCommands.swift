@@ -172,7 +172,9 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
     private var didBootstrapMainWindow = false
     private var confirmedTermination = false
     private var terminationPending = false
+    #if DEBUG
     private var snapshotStarted = false
+    #endif
 
     public override init() {
         self.statusBarController = StatusBarController()
@@ -255,12 +257,18 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
         statusBarController.updateRunningCount(store.activeRunningSessionCount)
         let controller = ensureMainWindowController()
         controller?.present()
+        #if DEBUG
         if store.launchOptions.inspectScene == nil {
             Task { @MainActor in
                 await store.start()
             }
         }
         triggerSnapshotIfRequested()
+        #else
+        Task { @MainActor in
+            await store.start()
+        }
+        #endif
     }
 
     private func handleMainWindowShouldClose(_ sender: NSWindow) -> Bool {
@@ -336,6 +344,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    #if DEBUG
     public func triggerSnapshotIfRequested() {
         guard !snapshotStarted,
               let store,
@@ -363,4 +372,5 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
+    #endif
 }

@@ -343,6 +343,7 @@ public final class StatsStore {
         isLoading = false
     }
 
+    #if DEBUG
     public func seedOfflineShowcase(
         report: StatsReportInfo,
         workspaces: [String],
@@ -359,6 +360,7 @@ public final class StatsStore {
             self.didChooseInitialFamily = true
         }
     }
+    #endif
 
     public func toggleFamilyExpanded(_ name: String) {
         if expandedFamilies.contains(name) {
