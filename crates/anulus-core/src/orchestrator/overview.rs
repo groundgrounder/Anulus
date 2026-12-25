@@ -903,3 +903,116 @@ impl State {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn probe_invalidate_while_state_lock_held_cancels_before_spawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for name in ["root", "area", "skills"] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+
+        let spawn_marker = root.join("spawned.log");
+        let mock_peer = root.join("mock_lock_probe.sh");
+        fs::write(
+            &mock_peer,
+            r#"#!/bin/sh
+marker="$1"
+printf '%s\n' "$$" >> "$marker"
+while IFS= read -r line; do
+    id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+    case "$line" in
+        *'"method":"initialize"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"agentInfo":{"name":"mock","version":"1.0"}}}\n' "$id"
+            ;;
+        *'"method":"session/new"'*)
+            printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"lock-sess","models":{"availableModels":[{"modelId":"escaped-model","name":"Escaped"}],"currentModelId":"escaped-model"},"configOptions":[]}}\n' "$id"
+            ;;
+    esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&mock_peer, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config_path = root.join("config.toml");
+        let data_dir = root.join("data");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.lock_eng]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{mock_peer:?}, {spawn_marker:?}]
+enforce_landlock = false
+
+[profiles]
+general = [{{engine = "lock_eng"}}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let host = Arc::new(
+            AnulusHost::new(
+                Config::load(&config_path, &root).unwrap(),
+                HostOptions::new(
+                    "state-lock-race-test",
+                    PathBuf::from("/bin/sh"),
+                    root.join("skills"),
+                )
+                .with_data_dir(data_dir.clone()),
+            )
+            .unwrap(),
+        );
+
+        let state_guard = host.state.lock().unwrap();
+        let probe_host = host.clone();
+        let probe_thread = std::thread::spawn(move || probe_host.probe_engine_catalog("lock_eng"));
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while host.active_engine_catalog_probe_epoch("lock_eng").is_none() {
+            assert!(
+                Instant::now() < deadline,
+                "probe did not register its epoch while state.lock() was held"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        host.invalidate_engine_catalog_probes();
+        assert_eq!(host.active_engine_catalog_probe_epoch("lock_eng"), None);
+        drop(state_guard);
+
+        let probe_result = probe_thread.join().unwrap();
+        assert!(
+            matches!(&probe_result, Err(HostError::Operation(msg)) if msg.contains("engine catalog probe cancelled")),
+            "expected invalidated probe to cancel cleanly, got {probe_result:?}"
+        );
+        assert!(
+            !spawn_marker.exists(),
+            "invalidated probe must not spawn engine subprocess"
+        );
+        assert!(
+            host.cached_engine_catalog().is_empty(),
+            "invalidated probe must not populate in-memory catalog"
+        );
+        assert!(
+            !data_dir.join("engine_catalog.json").exists(),
+            "invalidated probe must not create engine_catalog.json"
+        );
+    }
+}

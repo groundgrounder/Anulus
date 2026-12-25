@@ -192,7 +192,7 @@ struct AnulusCoreSmokeTests {
         let liveDirectory = URL(fileURLWithPath: liveSession.cwd).resolvingSymlinksInPath()
         let expectedDirectory = fixture.root.appending(path: HostFixture.workspace).resolvingSymlinksInPath()
         #expect(liveDirectory.path == expectedDirectory.path)
-        #expect(liveSession.protocol.controls.currentModelId == "sample-v2")
+        #expect(liveSession.protocol.controls.currentModelId == "[redacted]")
         #expect(isRedacted(String(describing: overview)))
         let snapshot = try host.subscribeSessionEvents(sessionId: session).initialEvents()
         #expect(isRedacted(String(describing: snapshot)))
@@ -209,7 +209,7 @@ struct AnulusCoreSmokeTests {
             if case let .textDelta(_, _, text) = $0 { text.contains("RESULT") && text.contains(#""ok": true"#) } else { false }
         })
 
-        #expect(try host.sessionControls(sessionId: session)?.currentModelId == "sample-v2")
+        #expect(try host.sessionControls(sessionId: session)?.currentModelId == "[redacted]")
         try host.setSessionModel(sessionId: session, modelId: "sample-pro")
         try host.setSessionThoughtLevel(sessionId: session, levelId: "high")
         try host.setSessionPermissionMode(sessionId: session, mode: .autoApprove)

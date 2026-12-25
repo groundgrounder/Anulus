@@ -1139,15 +1139,6 @@ done
 
     let config_path = root.join("config.toml");
     let data_dir = root.join("data");
-    let fifo_path = root.join("state_lock.fifo");
-    assert!(
-        Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .unwrap()
-            .success(),
-        "mkfifo failed"
-    );
 
     fs::write(
         &config_path,
@@ -1187,51 +1178,11 @@ general = [{{engine = "fifo_eng"}}]
         .unwrap(),
     );
 
-    // 1. Pause update_engines on the FIFO while it holds host.state.lock().
-    let engines = host.configured_engines();
-    let locker_host = host.clone();
-    let locker_fifo = fifo_path.clone();
-    let locker = thread::spawn(move || locker_host.update_engines(engines, Some(&locker_fifo)));
+    // State-lock wait invalidation is covered deterministically in
+    // orchestrator::overview::tests::probe_invalidate_while_state_lock_held_cancels_before_spawn
+    // (holding host.state.lock() directly, since macOS flock(2) returns EOPNOTSUPP on FIFOs).
 
-    // Opening the FIFO for write blocks until update_engines has acquired state.lock()
-    // and opened the FIFO for reading in Config::save_engines.
-    let fifo_writer = fs::OpenOptions::new().write(true).open(&fifo_path).unwrap();
-
-    // 2. Start probe_engine_catalog concurrently; it must register its epoch BEFORE
-    //    blocking on host.state.lock(), without spawning any subprocess.
-    let probe_host = host.clone();
-    let probe_thread = thread::spawn(move || probe_host.probe_engine_catalog("fifo_eng"));
-    eventually(Duration::from_secs(3), || {
-        host.active_engine_catalog_probe_epoch("fifo_eng").is_some()
-    });
-
-    // 3. Invalidate probes while probe_engine_catalog is blocked waiting for state.lock().
-    host.invalidate_engine_catalog_probes();
-    assert_eq!(host.active_engine_catalog_probe_epoch("fifo_eng"), None);
-
-    // 4. Release the FIFO so update_engines exits and drops host.state.lock().
-    drop(fifo_writer);
-    let _ = locker.join().unwrap();
-
-    let probe_result = probe_thread.join().unwrap();
-    assert!(
-        matches!(&probe_result, Err(HostError::Operation(msg)) if msg.contains("engine catalog probe cancelled")),
-        "expected invalidated probe to cancel cleanly, got {probe_result:?}"
-    );
-    assert!(
-        !spawn_marker.exists(),
-        "invalidated probe must not spawn engine subprocess"
-    );
-    assert!(
-        host.cached_engine_catalog().is_empty(),
-        "invalidated probe must not populate in-memory catalog"
-    );
-    assert!(
-        !data_dir.join("engine_catalog.json").exists(),
-        "invalidated probe must not create engine_catalog.json"
-    );
-
-    // 5. Pre-registered epoch invalidated before probe_engine_catalog_with_epoch cancels directly.
+    // Pre-registered epoch invalidated before probe_engine_catalog_with_epoch cancels directly.
     let pre_epoch = host.begin_engine_catalog_probe("fifo_eng");
     assert_eq!(
         host.active_engine_catalog_probe_epoch("fifo_eng"),
