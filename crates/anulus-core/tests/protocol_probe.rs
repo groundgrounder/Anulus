@@ -28,7 +28,7 @@ fn draft_probe_validates_proxy_redacts_output_and_cleans_its_working_directory()
 test -z "${ANULUS_JOB_ID+x}" || exit 2
 test "$HOME" = "$1" || exit 3
 printf '%s' "$PWD" > "$1/probe-cwd"
-/usr/bin/touch scratch
+: > scratch
 IFS= read -r request || exit 4
 case "$request" in *'"method":"initialize"'*) ;; *) exit 5 ;; esac
 case "$2" in
@@ -42,8 +42,7 @@ case "$2" in
     printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"detailed rejection %s %s"}}\n' "$DRAFT_VALUE" "$http_proxy"
     ;;
 esac
-if IFS= read -r unexpected; then /usr/bin/touch "$1/unexpected"; fi
-if [ "$2" = cancel ]; then exec sleep 120; fi
+if IFS= read -r unexpected; then : > "$1/unexpected"; fi
 "#,
     )
     .unwrap();
@@ -260,7 +259,7 @@ case "$2" in
     printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Isolated","version":"1.0"}}}\n'
     ;;
   hold)
-    exec sleep 120
+    IFS= read -r _ || true
     ;;
 esac
 "#,
