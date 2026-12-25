@@ -2,7 +2,6 @@ use std::path::Path;
 
 /// Skip lexical tokenization on single lines longer than 16 KiB (e.g. minified bundles).
 pub const MAX_SYNTAX_LINE_BYTES: usize = 16 * 1024;
-/// Bound `\u{...}` character-literal scanning to avoid `O(N^2)` work on unclosed escapes.
 const MAX_RUST_UNICODE_ESCAPE_CHARS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -140,61 +139,24 @@ fn language_spec(language: Option<&str>) -> Option<LanguageSpec> {
     })
 }
 
-/// Highlight a source string using the file extension of `path`, returning Unicode scalar offsets.
 pub fn spans_for_path(path: &Path, source: &str) -> Vec<(SyntaxTokenKind, usize, usize)> {
-    let extension = path
-        .extension()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
-    spans_for_language(Some(extension), source)
+    spans_for_language(path.extension().and_then(|name| name.to_str()), source)
 }
 
-/// Highlight `source` for `language`, returning Unicode scalar offsets `(kind, start_char, end_char)`.
 pub fn spans_for_language(
     language: Option<&str>,
     source: &str,
 ) -> Vec<(SyntaxTokenKind, usize, usize)> {
-    let Some(spec) = language_spec(language) else {
-        return Vec::new();
-    };
-    let mut spans = Vec::new();
-    let mut line_spans = Vec::new();
-    let mut state = SyntaxLineState::default();
-    let mut char_offset = 0usize;
-    for line in source.split_inclusive('\n') {
-        line_spans.clear();
-        scan_line_bytes(spec, line, &mut state, &mut line_spans);
-        char_offset = append_line_char_spans(line, char_offset, &line_spans, &mut spans);
-    }
-    spans
+    scan_window(language, source, false, |_, _, _| WindowAction::Emit)
 }
 
-/// Highlight `source` for `language`, returning UTF-8 byte offsets `(kind, start_byte, end_byte)`.
 pub fn byte_spans_for_language(
     language: Option<&str>,
     source: &str,
 ) -> Vec<(SyntaxTokenKind, usize, usize)> {
-    let Some(spec) = language_spec(language) else {
-        return Vec::new();
-    };
-    let mut spans = Vec::new();
-    let mut line_spans = Vec::new();
-    let mut state = SyntaxLineState::default();
-    let mut byte_offset = 0usize;
-    for line in source.split_inclusive('\n') {
-        line_spans.clear();
-        scan_line_bytes(spec, line, &mut state, &mut line_spans);
-        spans.extend(
-            line_spans
-                .iter()
-                .map(|&(kind, start, end)| (kind, byte_offset + start, byte_offset + end)),
-        );
-        byte_offset += line.len();
-    }
-    spans
+    scan_window(language, source, true, |_, _, _| WindowAction::Emit)
 }
 
-/// Highlight a single line using persistent cross-line `state`, returning line-local char offsets.
 pub fn spans_for_line(
     language: Option<&str>,
     line: &str,
@@ -203,107 +165,110 @@ pub fn spans_for_line(
     let Some(spec) = language_spec(language) else {
         return Vec::new();
     };
-    let mut line_spans = Vec::new();
-    scan_line_bytes(spec, line, state, &mut line_spans);
-    let mut out = Vec::with_capacity(line_spans.len());
-    append_line_char_spans(line, 0, &line_spans, &mut out);
+    let mut raw = Vec::new();
+    scan_line_bytes(spec, line, state, &mut raw);
+    let mut out = Vec::with_capacity(raw.len());
+    append_char_spans(line, 0, &raw, &mut out);
     out
 }
 
-/// Highlight a single line using persistent cross-line `state`, returning line-local byte offsets.
-pub fn byte_spans_for_line(
-    language: Option<&str>,
-    line: &str,
-    state: &mut SyntaxLineState,
-) -> Vec<(SyntaxTokenKind, usize, usize)> {
-    let Some(spec) = language_spec(language) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    scan_line_bytes(spec, line, state, &mut out);
-    out
-}
-
-/// Highlight only lines overlapping `[byte_start, byte_end)` in `source`, returning document-wide
-/// Unicode scalar offsets while still maintaining fence/block-comment state from preceding lines.
 pub fn spans_for_byte_window(
     language: Option<&str>,
     source: &str,
     byte_start: usize,
     byte_end: usize,
 ) -> Vec<(SyntaxTokenKind, usize, usize)> {
-    let Some(spec) = language_spec(language) else {
-        return Vec::new();
-    };
     if byte_start >= byte_end || byte_start >= source.len() {
         return Vec::new();
     }
-    let mut spans = Vec::new();
-    let mut line_spans = Vec::new();
-    let mut state = SyntaxLineState::default();
-    let mut byte_offset = 0usize;
-    let mut char_offset = 0usize;
-    for line in source.split_inclusive('\n') {
-        let line_end = byte_offset + line.len();
-        if byte_offset >= byte_end {
-            break;
-        }
-        if line_end <= byte_start {
-            advance_state_only(spec, line, &mut state);
-            char_offset += line_char_len(line);
+    scan_window(language, source, false, |_, b_start, b_end| {
+        if b_start >= byte_end {
+            WindowAction::Stop
+        } else if b_end <= byte_start {
+            WindowAction::Skip
         } else {
-            line_spans.clear();
-            scan_line_bytes(spec, line, &mut state, &mut line_spans);
-            char_offset = append_line_char_spans(line, char_offset, &line_spans, &mut spans);
+            WindowAction::Emit
         }
-        byte_offset = line_end;
-    }
-    spans
+    })
 }
 
-/// Highlight only lines in `[start_line, end_line)` (0-based), returning document-wide Unicode
-/// scalar offsets while maintaining fence/block-comment state across earlier lines.
 pub fn spans_for_line_window(
     language: Option<&str>,
     source: &str,
     start_line: usize,
     end_line: usize,
 ) -> Vec<(SyntaxTokenKind, usize, usize)> {
-    let Some(spec) = language_spec(language) else {
-        return Vec::new();
-    };
     if start_line >= end_line {
         return Vec::new();
     }
+    scan_window(language, source, false, |line_idx, _, _| {
+        if line_idx >= end_line {
+            WindowAction::Stop
+        } else if line_idx < start_line {
+            WindowAction::Skip
+        } else {
+            WindowAction::Emit
+        }
+    })
+}
+
+enum WindowAction {
+    Skip,
+    Emit,
+    Stop,
+}
+
+fn scan_window(
+    language: Option<&str>,
+    source: &str,
+    byte_offsets: bool,
+    mut classify: impl FnMut(usize, usize, usize) -> WindowAction,
+) -> Vec<(SyntaxTokenKind, usize, usize)> {
+    let Some(spec) = language_spec(language) else {
+        return Vec::new();
+    };
     let mut spans = Vec::new();
     let mut line_spans = Vec::new();
     let mut state = SyntaxLineState::default();
+    let mut byte_offset = 0usize;
     let mut char_offset = 0usize;
     for (line_idx, line) in source.split_inclusive('\n').enumerate() {
-        if line_idx >= end_line {
-            break;
+        let line_end = byte_offset + line.len();
+        match classify(line_idx, byte_offset, line_end) {
+            WindowAction::Stop => break,
+            WindowAction::Skip => {
+                if spec.markdown || spec.block_comments {
+                    line_spans.clear();
+                    scan_line_bytes(spec, line, &mut state, &mut line_spans);
+                }
+                if !byte_offsets {
+                    char_offset += if line.is_ascii() {
+                        line.len()
+                    } else {
+                        line.chars().count()
+                    };
+                }
+            }
+            WindowAction::Emit => {
+                line_spans.clear();
+                scan_line_bytes(spec, line, &mut state, &mut line_spans);
+                if byte_offsets {
+                    spans.extend(
+                        line_spans
+                            .iter()
+                            .map(|&(k, s, e)| (k, byte_offset + s, byte_offset + e)),
+                    );
+                } else {
+                    char_offset = append_char_spans(line, char_offset, &line_spans, &mut spans);
+                }
+            }
         }
-        if line_idx < start_line {
-            advance_state_only(spec, line, &mut state);
-            char_offset += line_char_len(line);
-        } else {
-            line_spans.clear();
-            scan_line_bytes(spec, line, &mut state, &mut line_spans);
-            char_offset = append_line_char_spans(line, char_offset, &line_spans, &mut spans);
-        }
+        byte_offset = line_end;
     }
     spans
 }
 
-fn line_char_len(line: &str) -> usize {
-    if line.is_ascii() {
-        line.len()
-    } else {
-        line.chars().count()
-    }
-}
-
-fn append_line_char_spans(
+fn append_char_spans(
     line: &str,
     char_offset: usize,
     byte_spans: &[(SyntaxTokenKind, usize, usize)],
@@ -313,49 +278,24 @@ fn append_line_char_spans(
         out.extend(
             byte_spans
                 .iter()
-                .map(|&(kind, start, end)| (kind, char_offset + start, char_offset + end)),
+                .map(|&(k, s, e)| (k, char_offset + s, char_offset + e)),
         );
         return char_offset + line.len();
     }
-    let mut byte_cursor = 0usize;
-    let mut char_cursor = char_offset;
-    for &(kind, start_byte, end_byte) in byte_spans {
-        if start_byte > byte_cursor {
-            char_cursor += line[byte_cursor..start_byte].chars().count();
-            byte_cursor = start_byte;
+    let (mut b_cur, mut c_cur) = (0usize, char_offset);
+    for &(kind, s_byte, e_byte) in byte_spans {
+        if s_byte > b_cur {
+            c_cur += line[b_cur..s_byte].chars().count();
+            b_cur = s_byte;
         }
-        let start_char = char_cursor;
-        if end_byte > byte_cursor {
-            char_cursor += line[byte_cursor..end_byte].chars().count();
-            byte_cursor = end_byte;
+        let s_char = c_cur;
+        if e_byte > b_cur {
+            c_cur += line[b_cur..e_byte].chars().count();
+            b_cur = e_byte;
         }
-        out.push((kind, start_char, char_cursor));
+        out.push((kind, s_char, c_cur));
     }
-    if byte_cursor < line.len() {
-        char_cursor += line[byte_cursor..].chars().count();
-    }
-    char_cursor
-}
-
-fn advance_state_only(spec: LanguageSpec, line: &str, state: &mut SyntaxLineState) {
-    if line.len() > MAX_SYNTAX_LINE_BYTES {
-        if state.in_block_comment && line.contains("*/") {
-            state.in_block_comment = false;
-        }
-        return;
-    }
-    if spec.markdown {
-        let trim = line.trim_start();
-        if trim.starts_with("```") || trim.starts_with("~~~") {
-            state.fenced = !state.fenced;
-        }
-        return;
-    }
-    if !spec.block_comments {
-        return;
-    }
-    let mut ignored = Vec::new();
-    scan_line_bytes(spec, line, state, &mut ignored);
+    c_cur + line[b_cur..].chars().count()
 }
 
 fn scan_line_bytes(
@@ -388,87 +328,76 @@ fn scan_line_bytes(
         highlight_markup_line(line, spans);
         return;
     }
-
     let mut at = 0usize;
     while at < line.len() {
         let begin = at;
-        let remaining = &line[at..];
-        let ch = remaining.chars().next().unwrap();
-        let token =
-            if state.in_block_comment || (spec.block_comments && remaining.starts_with("/*")) {
-                if !state.in_block_comment {
-                    at += 2;
-                }
-                if let Some(end) = line[at..].find("*/") {
-                    state.in_block_comment = false;
-                    at += end + 2;
-                } else {
-                    state.in_block_comment = true;
-                    at = line.len();
-                }
-                Some(SyntaxTokenKind::Comment)
-            } else if !spec.comment.is_empty() && remaining.starts_with(spec.comment) {
-                at = line.len();
-                Some(SyntaxTokenKind::Comment)
-            } else if spec.rust_like && ch == '\'' {
-                if let Some(end) = rust_char_literal_end(line, at) {
-                    at = end;
-                    Some(SyntaxTokenKind::String)
-                } else {
-                    at += 1;
-                    while let Some(next) = line[at..].chars().next() {
-                        if next.is_alphanumeric() || next == '_' {
-                            at += next.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                    None
-                }
-            } else if matches!(ch, '"' | '\'' | '`') && (!spec.markdown || ch == '`') {
-                at += 1;
-                while at < line.len() {
-                    let current = line[at..].chars().next().unwrap();
-                    at += current.len_utf8();
-                    if current == ch {
-                        break;
-                    }
-                    if current == '\\'
-                        && let Some(escaped) = line[at..].chars().next()
-                    {
-                        at += escaped.len_utf8();
-                    }
-                }
-                Some(SyntaxTokenKind::String)
-            } else if !spec.markdown && (ch.is_alphanumeric() || ch == '_') {
-                at += ch.len_utf8();
-                while let Some(next) = line[at..].chars().next() {
-                    if next.is_alphanumeric() || next == '_' {
-                        at += next.len_utf8();
-                    } else {
-                        break;
-                    }
-                }
-                let word = &line[begin..at];
-                if ch.is_ascii_digit() {
-                    Some(SyntaxTokenKind::Number)
-                } else if spec.keywords.split_ascii_whitespace().any(|keyword| {
-                    if spec.case_insensitive {
-                        word.eq_ignore_ascii_case(keyword)
-                    } else {
-                        word == keyword
-                    }
-                }) {
-                    Some(SyntaxTokenKind::Keyword)
-                } else if spec.structured && line[at..].trim_start().starts_with([':', '=']) {
-                    Some(SyntaxTokenKind::Heading)
-                } else {
-                    None
-                }
+        let rem = &line[at..];
+        let ch = rem.chars().next().unwrap();
+        let token = if state.in_block_comment || (spec.block_comments && rem.starts_with("/*")) {
+            if !state.in_block_comment {
+                at += 2;
+            }
+            if let Some(end) = line[at..].find("*/") {
+                state.in_block_comment = false;
+                at += end + 2;
             } else {
-                at += ch.len_utf8();
+                state.in_block_comment = true;
+                at = line.len();
+            }
+            Some(SyntaxTokenKind::Comment)
+        } else if !spec.comment.is_empty() && rem.starts_with(spec.comment) {
+            at = line.len();
+            Some(SyntaxTokenKind::Comment)
+        } else if spec.rust_like && ch == '\'' {
+            if let Some(end) = rust_char_literal_end(line, at) {
+                at = end;
+                Some(SyntaxTokenKind::String)
+            } else {
+                at += 1;
+                at += line[at..]
+                    .find(|c: char| !c.is_alphanumeric() && c != '_')
+                    .unwrap_or(line.len() - at);
                 None
-            };
+            }
+        } else if matches!(ch, '"' | '\'' | '`') && (!spec.markdown || ch == '`') {
+            at += 1;
+            while let Some(current) = line[at..].chars().next() {
+                at += current.len_utf8();
+                if current == ch {
+                    break;
+                }
+                if current == '\\'
+                    && let Some(esc) = line[at..].chars().next()
+                {
+                    at += esc.len_utf8();
+                }
+            }
+            Some(SyntaxTokenKind::String)
+        } else if !spec.markdown && (ch.is_alphanumeric() || ch == '_') {
+            at += ch.len_utf8();
+            at += line[at..]
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(line.len() - at);
+            let word = &line[begin..at];
+            if ch.is_ascii_digit() {
+                Some(SyntaxTokenKind::Number)
+            } else if spec.keywords.split_ascii_whitespace().any(|kw| {
+                if spec.case_insensitive {
+                    word.eq_ignore_ascii_case(kw)
+                } else {
+                    word == kw
+                }
+            }) {
+                Some(SyntaxTokenKind::Keyword)
+            } else if spec.structured && line[at..].trim_start().starts_with([':', '=']) {
+                Some(SyntaxTokenKind::Heading)
+            } else {
+                None
+            }
+        } else {
+            at += ch.len_utf8();
+            None
+        };
         if let Some(token) = token {
             spans.push((token, begin, at));
         }
@@ -478,81 +407,63 @@ fn scan_line_bytes(
 fn highlight_markup_line(line: &str, spans: &mut Vec<(SyntaxTokenKind, usize, usize)>) {
     let mut at = 0usize;
     while at < line.len() {
-        let remaining = &line[at..];
-        if remaining.starts_with("<!--") {
-            let begin = at;
+        let rem = &line[at..];
+        let begin = at;
+        if rem.starts_with("<!--") {
             at += 4;
-            if let Some(end) = line[at..].find("-->") {
-                at += end + 3;
-            } else {
-                at = line.len();
-            }
+            at = line[at..]
+                .find("-->")
+                .map_or(line.len(), |end| at + end + 3);
             spans.push((SyntaxTokenKind::Comment, begin, at));
-        } else if remaining.starts_with('<') {
-            let begin = at;
-            at += 1;
-            if line.as_bytes().get(at) == Some(&b'/') {
-                at += 1;
-            }
-            while let Some(ch) = line[at..].chars().next() {
-                if ch.is_alphanumeric() || matches!(ch, '-' | '_' | ':') {
-                    at += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
+        } else if rem.starts_with('<') {
+            at += 1 + usize::from(line.as_bytes().get(at + 1) == Some(&b'/'));
+            at += line[at..]
+                .find(|c: char| !c.is_alphanumeric() && !matches!(c, '-' | '_' | ':'))
+                .unwrap_or(line.len() - at);
             spans.push((SyntaxTokenKind::Keyword, begin, at));
-        } else if remaining.starts_with(['"', '\'']) {
-            let quote = remaining.as_bytes()[0] as char;
-            let begin = at;
+        } else if rem.starts_with(['"', '\'']) {
+            let quote = rem.as_bytes()[0] as char;
             at += 1;
-            while at < line.len() {
-                let current = line[at..].chars().next().unwrap();
-                at += current.len_utf8();
-                if current == quote {
-                    break;
-                }
-            }
+            at = line[at..]
+                .find(quote)
+                .map_or(line.len(), |end| at + end + 1);
             spans.push((SyntaxTokenKind::String, begin, at));
         } else {
-            let ch = remaining.chars().next().unwrap();
-            at += ch.len_utf8();
+            at += rem.chars().next().unwrap().len_utf8();
         }
     }
 }
 
 fn rust_char_literal_end(line: &str, start: usize) -> Option<usize> {
-    let after_quote = start + 1;
-    let next = line[after_quote..].chars().next()?;
+    let next = line[start + 1..].chars().next()?;
     if next == '\'' || next == '\n' {
         return None;
     }
     if next != '\\' {
-        let close = after_quote + next.len_utf8();
+        let close = start + 1 + next.len_utf8();
         return (line.as_bytes().get(close) == Some(&b'\'')).then_some(close + 1);
     }
-    let after_slash = after_quote + 1;
+    let after_slash = start + 2;
     let escaped = line[after_slash..].chars().next()?;
     match escaped {
         'x' => {
             let mut iter = line[after_slash + 1..].char_indices();
-            let _ = iter.next()?;
-            let _ = iter.next()?;
+            iter.next()?;
+            iter.next()?;
             let (rel, closing) = iter.next()?;
             (closing == '\'').then_some(after_slash + 1 + rel + 1)
         }
         'u' if line.as_bytes().get(after_slash + 1) == Some(&b'{') => {
             let body_start = after_slash + 2;
-            let mut scanned = 0usize;
             let mut iter = line[body_start..].char_indices();
-            while let Some((rel, ch)) = iter.next() {
+            for _ in 0..=MAX_RUST_UNICODE_ESCAPE_CHARS {
+                let (rel, ch) = iter.next()?;
                 if ch == '}' {
                     return matches!(iter.next(), Some((_, '\''))).then_some(body_start + rel + 2);
                 }
-                if ch == '\n' || scanned >= MAX_RUST_UNICODE_ESCAPE_CHARS {
+                if ch == '\n' {
                     return None;
                 }
-                scanned += 1;
             }
             None
         }

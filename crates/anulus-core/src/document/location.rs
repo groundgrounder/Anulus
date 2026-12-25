@@ -28,9 +28,7 @@ pub struct PathCandidate {
     pub start_char: usize,
     pub end_char: usize,
     pub raw: String,
-    /// Relative path requiring a bounded filesystem probe when not syntactically self-evident.
     pub probe_path: Option<String>,
-    /// True when the probe requires a regular file (`is_file`); false when any existing path matches.
     pub require_file: bool,
 }
 
@@ -40,98 +38,19 @@ pub enum ResolvedLinkTarget {
     LocalPath(Location),
 }
 
-const KNOWN_EXTENSIONS: &[&str] = &[
-    "rs",
-    "md",
-    "mmd",
-    "mermaid",
-    "toml",
-    "yaml",
-    "yml",
-    "json",
-    "jsonl",
-    "py",
-    "ts",
-    "tsx",
-    "js",
-    "jsx",
-    "mjs",
-    "cjs",
-    "sh",
-    "bash",
-    "zsh",
-    "nix",
-    "css",
-    "scss",
-    "html",
-    "htm",
-    "xml",
-    "svg",
-    "txt",
-    "log",
-    "c",
-    "h",
-    "cc",
-    "cpp",
-    "hpp",
-    "go",
-    "java",
-    "kt",
-    "swift",
-    "rb",
-    "php",
-    "sql",
-    "csv",
-    "ini",
-    "cfg",
-    "conf",
-    "lock",
-    "diff",
-    "patch",
-    "makefile",
-    "dockerfile",
-];
-
-const BLOCKED_SCHEMES: &[&str] = &[
-    "javascript",
-    "data",
-    "vbscript",
-    "about",
-    "blob",
-    "mailto",
-    "http",
-    "https",
-    "ftp",
-    "ftps",
-    "ws",
-    "wss",
-    "tel",
-    "sms",
-    "file",
-    "chrome",
-    "edge",
-    "safari",
-    "view-source",
-    "jar",
-    "smb",
-    "ssh",
-    "git",
-];
+const KNOWN_EXTENSIONS: &str = "rs md mmd mermaid toml yaml yml json jsonl py ts tsx js jsx mjs cjs sh bash zsh nix css scss html htm xml svg txt log c h cc cpp hpp go java kt swift rb php sql csv ini cfg conf lock diff patch makefile dockerfile";
+const BLOCKED_SCHEMES: &str = "javascript data vbscript about blob mailto http https ftp ftps ws wss tel sms file chrome edge safari view-source jar smb ssh git";
 
 fn split_line_anchor(value: &str) -> (&str, Option<usize>) {
     let Some((file, fragment)) = value.rsplit_once('#') else {
         return (value, None);
     };
-    let Some(digits) = fragment
+    let line = fragment
         .strip_prefix('L')
         .or_else(|| fragment.strip_prefix('l'))
-    else {
-        return (value, None);
-    };
-    let Some(line) = digits.parse::<usize>().ok().filter(|line| *line > 0) else {
-        return (value, None);
-    };
-    (file, Some(line))
+        .and_then(|digits| digits.parse::<usize>().ok())
+        .filter(|line| *line > 0);
+    line.map_or((value, None), |line| (file, Some(line)))
 }
 
 fn unescape_uri_path(value: &str) -> Option<String> {
@@ -141,107 +60,64 @@ fn unescape_uri_path(value: &str) -> Option<String> {
         if byte == b'%' {
             let high = char::from(source.next()?).to_digit(16)?;
             let low = char::from(source.next()?).to_digit(16)?;
-            let decoded_byte = (high * 16 + low) as u8;
-            if decoded_byte == 0 {
+            let out = (high * 16 + low) as u8;
+            if out == 0 {
                 return None;
             }
-            decoded.push(decoded_byte);
+            decoded.push(out);
         } else {
             decoded.push(byte);
         }
     }
-    let text = String::from_utf8(decoded).ok()?;
-    (!text.chars().any(char::is_control)).then_some(text)
+    String::from_utf8(decoded)
+        .ok()
+        .filter(|text| !text.chars().any(char::is_control))
 }
 
 fn unescape_file_uri(uri: &str) -> Option<String> {
-    let uri = if uri.starts_with('/') {
+    let path = if uri.starts_with('/') {
         uri
     } else {
-        uri.strip_prefix("localhost")?
-            .strip_prefix('/')
-            .map(|_| &uri["localhost".len()..])?
+        uri.strip_prefix("localhost")
+            .filter(|rest| rest.starts_with('/'))?
     };
-    unescape_uri_path(uri)
-}
-
-fn is_valid_line_col_suffix(rest: &str) -> bool {
-    if rest.is_empty() {
-        return false;
-    }
-    if let Some((line, col)) = rest.split_once(':') {
-        line.parse::<usize>().ok().is_some_and(|n| n > 0)
-            && col.parse::<usize>().ok().is_some_and(|n| n > 0)
-    } else {
-        rest.parse::<usize>().ok().is_some_and(|n| n > 0)
-    }
+    unescape_uri_path(path)
 }
 
 fn has_blocked_opaque_scheme(value: &str) -> bool {
     let Some((prefix, rest)) = value.split_once(':') else {
         return false;
     };
-    if prefix.is_empty() {
-        return false;
-    }
     let mut bytes = prefix.bytes();
-    let first = bytes.next().unwrap();
-    if !first.is_ascii_alphabetic() {
+    if !bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        || !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-'))
+    {
         return false;
     }
-    if !bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-')) {
-        return false;
-    }
-    let lower = prefix.to_ascii_lowercase();
-    if BLOCKED_SCHEMES.contains(&lower.as_str()) {
+    if BLOCKED_SCHEMES
+        .split_ascii_whitespace()
+        .any(|scheme| prefix.eq_ignore_ascii_case(scheme))
+    {
         return true;
     }
-    !is_valid_line_col_suffix(rest)
+    let positive = |s: &str| s.parse::<usize>().ok().is_some_and(|n| n > 0);
+    !rest
+        .split_once(':')
+        .map_or_else(|| positive(rest), |(l, c)| positive(l) && positive(c))
 }
 
 fn has_parent_traversal(path: &str) -> bool {
-    if path.contains('\0') {
-        return true;
-    }
-    let check_segments = |candidate: &str| {
-        Path::new(candidate)
-            .components()
-            .any(|component| matches!(component, Component::ParentDir))
-            || candidate.split(['/', '\\']).any(|segment| segment == "..")
+    let has_dots = |candidate: &str| {
+        candidate.contains('\0')
+            || Path::new(candidate)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            || candidate.split(['/', '\\']).any(|seg| seg == "..")
     };
-    if check_segments(path) {
+    if has_dots(path) {
         return true;
     }
-    if path.contains('%') {
-        // Reject malformed escapes or percent-encoded traversal like `%2e%2e` / `%2f` / `%5c`.
-        let Some(decoded) = unescape_uri_path(path) else {
-            return true;
-        };
-        if check_segments(&decoded) {
-            return true;
-        }
-    }
-    false
-}
-
-fn decode_markdown_hash(value: &str) -> String {
-    if !value.contains('%') {
-        return value.to_owned();
-    }
-    let mut out = String::with_capacity(value.len());
-    let bytes = value.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 2 < bytes.len() && bytes[i] == b'%' && bytes[i + 1] == b'2' && bytes[i + 2] == b'3' {
-            out.push('#');
-            i += 3;
-        } else {
-            let ch = value[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    path.contains('%') && unescape_uri_path(path).is_none_or(|decoded| has_dots(&decoded))
 }
 
 fn resolve_path_location(
@@ -253,23 +129,23 @@ fn resolve_path_location(
     if has_blocked_opaque_scheme(&path) {
         return None;
     }
-    let split_number = |value: &str| {
+    let split_num = |value: &str| {
         value.rsplit_once(':').and_then(|(body, digits)| {
             digits
                 .parse::<usize>()
                 .ok()
-                .filter(|number| *number > 0)
-                .map(|number| (body.len(), number))
+                .filter(|n| *n > 0)
+                .map(|n| (body.len(), n))
         })
     };
-    let (path, line, col) = match (anchor, split_number(&path)) {
+    let (path, line, col) = match (anchor, split_num(&path)) {
         (Some(line), _) => (path.as_str(), Some(line), None),
-        (None, Some((end, number))) => {
+        (None, Some((end, n))) => {
             let body = &path[..end];
-            if let Some((end, line)) = split_number(body) {
-                (&body[..end], Some(line), Some(number))
+            if let Some((end, line)) = split_num(body) {
+                (&body[..end], Some(line), Some(n))
             } else {
-                (body, Some(number), None)
+                (body, Some(n), None)
             }
         }
         (None, None) => (path.as_str(), None, None),
@@ -289,9 +165,8 @@ fn resolve_path_location(
     Some(Location { path, line, col })
 }
 
-/// Plain-text workspace path resolution (chat plain text, tool outputs, governance cards).
-/// Preserves literal `#` in real filenames such as `notes#draft.md`, only parsing trailing
-/// `#L<line>` / `#l<line>` line anchors.
+/// Plain-text workspace path resolution: preserves literal `#` (e.g. `notes#draft.md`) and parses
+/// trailing `#L<line>` / `#l<line>` anchors.
 pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
     if value.chars().any(char::is_control) {
         return None;
@@ -299,18 +174,15 @@ pub fn location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
     let (value, anchor) = split_line_anchor(value);
     let path = if let Some(uri) = value.strip_prefix("file://") {
         unescape_file_uri(uri)?
+    } else if value.contains("://") {
+        return None;
     } else {
-        if value.contains("://") {
-            return None;
-        }
         value.to_owned()
     };
     resolve_path_location(path, anchor, cwd, home)
 }
 
-/// Markdown local-link URI resolution: parses `#L<line>` line numbers, strips ordinary `#heading`
-/// fragments (e.g. `guide.md#intro` -> `guide.md`), and decodes `%23` into `#` (e.g.
-/// `notes%231.md#intro` -> `notes#1.md`).
+/// Markdown local-link URI resolution: parses `#L<line>`, strips `#heading`, and decodes `%23`.
 pub fn markdown_location(value: &str, cwd: &Path, home: &Path) -> Option<Location> {
     if value.chars().any(char::is_control) {
         return None;
@@ -326,16 +198,16 @@ pub fn markdown_location(value: &str, cwd: &Path, home: &Path) -> Option<Locatio
         });
     let path = if let Some(uri) = value.strip_prefix("file://") {
         unescape_file_uri(uri)?
+    } else if value.contains("://") {
+        return None;
+    } else if value.contains("%23") {
+        value.replace("%23", "#")
     } else {
-        if value.contains("://") {
-            return None;
-        }
-        decode_markdown_hash(value)
+        value.to_owned()
     };
     resolve_path_location(path, anchor, cwd, home)
 }
 
-/// Resolve a Markdown link destination against an optional `base_dir` and explicit `home_dir`.
 pub fn resolve_markdown_link_target(
     destination: &str,
     base_dir: Option<&Path>,
@@ -346,110 +218,76 @@ pub fn resolve_markdown_link_target(
         return None;
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
+    if ["http://", "https://", "mailto:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
     {
         return Some(ResolvedLinkTarget::ExternalUri(trimmed.to_owned()));
     }
-    let base = base_dir.unwrap_or_else(|| Path::new("."));
-    let loc = markdown_location(trimmed, base, home_dir)?;
+    let loc = markdown_location(
+        trimmed,
+        base_dir.unwrap_or_else(|| Path::new(".")),
+        home_dir,
+    )?;
     Some(ResolvedLinkTarget::LocalPath(loc))
 }
 
-/// Resolve a plain-text path or URI target against an optional `base_dir` and explicit `home_dir`.
-pub fn resolve_plain_link_target(
-    destination: &str,
-    base_dir: Option<&Path>,
-    home_dir: &Path,
-) -> Option<ResolvedLinkTarget> {
-    let trimmed = destination.trim();
-    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.chars().any(char::is_control) {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("mailto:")
-    {
-        return Some(ResolvedLinkTarget::ExternalUri(trimmed.to_owned()));
-    }
-    let base = base_dir.unwrap_or_else(|| Path::new("."));
-    let loc = location(trimmed, base, home_dir)?;
-    Some(ResolvedLinkTarget::LocalPath(loc))
-}
-
-/// Encode literal `#` characters in a plain-text auto-detected path before placing it in a
-/// Markdown link destination so `markdown_location` recovers the exact filename.
 pub fn encode_plain_path_for_markdown(raw: &str) -> String {
     if raw.starts_with("file://") {
         return raw.to_owned();
     }
     let (base, line) = split_line_anchor(raw);
-    let encoded = if base.contains('#') {
-        base.replace('#', "%23")
-    } else {
-        base.to_owned()
-    };
+    let encoded = base.replace('#', "%23");
     match line {
         Some(line) => format!("{encoded}#L{line}"),
         None => encoded,
     }
 }
 
-/// Stream over `text` without allocating a full `Vec<(usize, char)>` and without performing any
-/// filesystem `stat` calls, returning syntactic candidates plus optional probe metadata.
+/// Stream over `text` without allocating `Vec<(usize, char)>` or running filesystem `stat` probes.
 pub fn find_path_candidates(text: &str) -> Vec<PathCandidate> {
     let mut found = Vec::new();
     let mut iter = text.char_indices().peekable();
     let mut char_pos = 0usize;
-
     while let Some(&(byte_start, ch)) = iter.peek() {
         if is_token_delimiter(ch) {
             iter.next();
             char_pos += 1;
             continue;
         }
-        let token_byte_start = byte_start;
-        let token_char_start = char_pos;
-        let mut token_byte_end = byte_start;
+        let (tok_b_start, tok_c_start) = (byte_start, char_pos);
+        let mut tok_b_end = byte_start;
         while let Some(&(b, c)) = iter.peek() {
             if is_token_delimiter(c) {
                 break;
             }
-            token_byte_end = b + c.len_utf8();
+            tok_b_end = b + c.len_utf8();
             iter.next();
             char_pos += 1;
         }
-        let token = &text[token_byte_start..token_byte_end];
-        let Some((s_byte, e_byte, s_char, e_char)) =
-            trim_token_punct(token, token_char_start, char_pos)
-        else {
+        let token = &text[tok_b_start..tok_b_end];
+        let Some((s_b, e_b, s_c, e_c)) = trim_token_punct(token, tok_c_start, char_pos) else {
             continue;
         };
-        let trimmed = &token[s_byte..e_byte];
-
-        // Also handle key=path forms like `l3_report=/abs/path.md` or `path=src/main.rs:12`.
-        if let Some(eq_byte) = trimmed.find('=') {
-            let eq_chars = trimmed[..eq_byte].chars().count();
-            let after = &trimmed[eq_byte + 1..];
-            if !after.is_empty()
-                && let Some((sub_s_b, sub_e_b, sub_s_c, sub_e_c)) =
-                    trim_token_punct(after, s_char + eq_chars + 1, e_char)
+        let trimmed = &token[s_b..e_b];
+        if let Some(eq_b) = trimmed.find('=') {
+            let after = &trimmed[eq_b + 1..];
+            let after_c = s_c + trimmed[..eq_b].chars().count() + 1;
+            if let Some((sb, eb, sc, ec)) = trim_token_punct(after, after_c, e_c)
+                && let Some(cand) = classify_candidate(&after[sb..eb], sc, ec)
             {
-                let sub_candidate = &after[sub_s_b..sub_e_b];
-                if let Some(candidate) = classify_candidate(sub_candidate, sub_s_c, sub_e_c) {
-                    found.push(candidate);
-                    continue;
-                }
+                found.push(cand);
+                continue;
             }
         }
-
-        if let Some(candidate) = classify_candidate(trimmed, s_char, e_char) {
-            found.push(candidate);
+        if let Some(cand) = classify_candidate(trimmed, s_c, e_c) {
+            found.push(cand);
         }
     }
-
     found
 }
 
-/// Verify zero-`stat` candidates against `base_dir` while bounding total filesystem `stat` probes.
+/// Verify path candidates against `base_dir` within a bounded filesystem `stat` budget.
 pub fn verify_path_candidates(
     candidates: Vec<PathCandidate>,
     base_dir: Option<&Path>,
@@ -457,38 +295,33 @@ pub fn verify_path_candidates(
 ) -> Vec<DetectedPath> {
     let mut found = Vec::with_capacity(candidates.len());
     let mut probes_used = 0usize;
-    for candidate in candidates {
-        let accepted = match candidate.probe_path {
+    for cand in candidates {
+        let accepted = match cand.probe_path {
             None => true,
-            Some(ref probe) => {
-                if let Some(dir) = base_dir
-                    && probes_used < max_stat_probes
-                {
-                    probes_used += 1;
-                    let metadata = fs::metadata(dir.join(probe));
-                    if candidate.require_file {
-                        metadata.is_ok_and(|meta| meta.is_file())
-                    } else {
-                        metadata.is_ok()
-                    }
-                } else {
-                    false
+            Some(ref probe) => base_dir.is_some_and(|dir| {
+                if probes_used >= max_stat_probes {
+                    return false;
                 }
-            }
+                probes_used += 1;
+                let meta = fs::metadata(dir.join(probe));
+                if cand.require_file {
+                    meta.is_ok_and(|m| m.is_file())
+                } else {
+                    meta.is_ok()
+                }
+            }),
         };
         if accepted {
             found.push(DetectedPath {
-                start_char: candidate.start_char,
-                end_char: candidate.end_char,
-                raw: candidate.raw,
+                start_char: cand.start_char,
+                end_char: cand.end_char,
+                raw: cand.raw,
             });
         }
     }
     found
 }
 
-/// Detect clickable file path tokens (including optional `:line`, `:line:col`, or `#Lline`/`#lline`)
-/// using a caller-supplied maximum filesystem `stat` budget.
 pub fn find_paths_with_budget(
     text: &str,
     base_dir: Option<&Path>,
@@ -497,13 +330,11 @@ pub fn find_paths_with_budget(
     verify_path_candidates(find_path_candidates(text), base_dir, max_stat_probes)
 }
 
-/// Detect clickable file path tokens with the default bounded filesystem `stat` budget (`256`).
 pub fn find_paths(text: &str, base_dir: Option<&Path>) -> Vec<DetectedPath> {
     find_paths_with_budget(text, base_dir, DEFAULT_MAX_STAT_PROBES)
 }
 
-/// Merge auto-detected workspace paths into existing Markdown links without overlapping spans
-/// in `O(K + M log M)` time using a sorted two-pointer sweep.
+/// Merge auto-detected workspace paths into existing Markdown links in `O(K + M log M)` time.
 pub fn merge_detected_paths(
     existing_links: &mut Vec<LinkSpan>,
     mut detected: Vec<DetectedPath>,
@@ -530,7 +361,6 @@ pub fn merge_detected_paths(
     {
         detected.sort_by_key(|item| (item.start_char, item.end_char));
     }
-
     let mut cursor = 0usize;
     let mut added = Vec::new();
     for path in detected {
@@ -539,7 +369,7 @@ pub fn merge_detected_paths(
         }
         let overlaps = occupied
             .get(cursor)
-            .is_some_and(|&(start, end)| path.start_char < end && path.end_char > start);
+            .is_some_and(|&(s, e)| path.start_char < e && path.end_char > s);
         if !overlaps {
             added.push(LinkSpan {
                 start: path.start_char,
@@ -556,50 +386,65 @@ pub fn merge_detected_paths(
 
 fn trim_token_punct(
     token: &str,
-    token_char_start: usize,
-    token_char_end: usize,
+    char_start: usize,
+    char_end: usize,
 ) -> Option<(usize, usize, usize, usize)> {
-    let mut s_byte = 0usize;
-    let mut s_char = token_char_start;
+    let (mut sb, mut sc) = (0usize, char_start);
     for ch in token.chars() {
-        if is_leading_punct(ch) {
-            s_byte += ch.len_utf8();
-            s_char += 1;
+        if matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"' | '`' | '*' | '_') {
+            sb += ch.len_utf8();
+            sc += 1;
         } else {
             break;
         }
     }
-    let mut e_byte = token.len();
-    let mut e_char = token_char_end;
-    for ch in token[s_byte..].chars().rev() {
-        if is_trailing_punct(ch) {
-            e_byte -= ch.len_utf8();
-            e_char -= 1;
+    let (mut eb, mut ec) = (token.len(), char_end);
+    for ch in token[sb..].chars().rev() {
+        if matches!(
+            ch,
+            '.' | ','
+                | ';'
+                | ':'
+                | '!'
+                | '?'
+                | ')'
+                | ']'
+                | '}'
+                | '>'
+                | '\''
+                | '"'
+                | '`'
+                | '*'
+                | '_'
+        ) {
+            eb -= ch.len_utf8();
+            ec -= 1;
         } else {
             break;
         }
     }
-    (s_byte < e_byte).then_some((s_byte, e_byte, s_char, e_char))
+    (sb < eb).then_some((sb, eb, sc, ec))
 }
 
 fn classify_candidate(token: &str, start_char: usize, end_char: usize) -> Option<PathCandidate> {
     if token.len() < 2 || token.chars().any(char::is_control) {
         return None;
     }
-    if let Some(rest) = token.strip_prefix("file://") {
-        let (uri_path, _) = split_line_anchor(rest);
-        let decoded = unescape_file_uri(uri_path)?;
-        let (path_only, _) = strip_line_col_suffix(&decoded);
-        if path_only.is_empty() || has_parent_traversal(path_only) {
-            return None;
-        }
-        return Some(PathCandidate {
+    let confirmed = || {
+        Some(PathCandidate {
             start_char,
             end_char,
             raw: token.to_owned(),
             probe_path: None,
             require_file: false,
-        });
+        })
+    };
+    if let Some(rest) = token.strip_prefix("file://") {
+        let decoded = unescape_file_uri(split_line_anchor(rest).0)?;
+        let (path_only, _) = strip_line_col_suffix(&decoded);
+        return (!path_only.is_empty() && !has_parent_traversal(path_only))
+            .then(confirmed)
+            .flatten();
     }
     if token.contains("://") || token.starts_with("mailto:") || token.contains('@') {
         return None;
@@ -608,34 +453,26 @@ fn classify_candidate(token: &str, start_char: usize, end_char: usize) -> Option
     if has_blocked_opaque_scheme(without_anchor) {
         return None;
     }
-    let has_anchor = anchor_line.is_some();
     let (raw_path, has_line) = strip_line_col_suffix(without_anchor);
-    if raw_path.is_empty() || raw_path.ends_with('/') || has_parent_traversal(raw_path) {
-        return None;
-    }
-    // Reject pure numbers, decimals, and semantic versions like `v0.2.0`, `1.2.3`.
-    if is_version_or_number(raw_path) {
+    if raw_path.is_empty()
+        || raw_path.ends_with('/')
+        || has_parent_traversal(raw_path)
+        || is_version_or_number(raw_path)
+    {
         return None;
     }
     if raw_path.contains('/') {
-        let mut has_segment = false;
-        let mut last = "";
-        let mut all_digits = true;
+        let (mut count, mut last, mut all_digits) = (0usize, "", true);
         for seg in raw_path.split('/').filter(|s| !s.is_empty()) {
-            has_segment = true;
+            count += 1;
             last = seg;
-            if !seg.chars().all(|c| c.is_ascii_digit()) {
-                all_digits = false;
-            }
+            all_digits &= seg.chars().all(|c| c.is_ascii_digit());
         }
-        if !has_segment || last == "." || last == ".." {
-            return None;
-        }
-        if !last.chars().any(|c| c.is_alphanumeric()) {
-            return None;
-        }
-        // Reject ratios like `1/2` or dates like `2026/12/15`.
-        if all_digits {
+        if count == 0
+            || matches!(last, "." | "..")
+            || all_digits
+            || !last.chars().any(char::is_alphanumeric)
+        {
             return None;
         }
         if raw_path.starts_with('/')
@@ -643,15 +480,9 @@ fn classify_candidate(token: &str, start_char: usize, end_char: usize) -> Option
             || raw_path.starts_with("./")
             || has_known_extension(last)
             || has_line
-            || has_anchor
+            || anchor_line.is_some()
         {
-            return Some(PathCandidate {
-                start_char,
-                end_char,
-                raw: token.to_owned(),
-                probe_path: None,
-                require_file: false,
-            });
+            return confirmed();
         }
         return Some(PathCandidate {
             start_char,
@@ -661,19 +492,11 @@ fn classify_candidate(token: &str, start_char: usize, end_char: usize) -> Option
             require_file: false,
         });
     }
-
-    // Bare filename without slash: require a known extension or an existing file under base_dir.
     if !raw_path.contains('.') {
         return None;
     }
     if has_known_extension(raw_path) {
-        return Some(PathCandidate {
-            start_char,
-            end_char,
-            raw: token.to_owned(),
-            probe_path: None,
-            require_file: false,
-        });
+        return confirmed();
     }
     Some(PathCandidate {
         start_char,
@@ -703,17 +526,6 @@ fn is_token_delimiter(ch: char) -> bool {
         )
 }
 
-fn is_leading_punct(ch: char) -> bool {
-    matches!(ch, '(' | '[' | '{' | '<' | '\'' | '"' | '`' | '*' | '_')
-}
-
-fn is_trailing_punct(ch: char) -> bool {
-    matches!(
-        ch,
-        '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}' | '>' | '\'' | '"' | '`' | '*' | '_'
-    )
-}
-
 fn strip_line_col_suffix(value: &str) -> (&str, bool) {
     fn split_one(s: &str) -> Option<&str> {
         s.rsplit_once(':').and_then(|(head, tail)| {
@@ -722,34 +534,29 @@ fn strip_line_col_suffix(value: &str) -> (&str, bool) {
         })
     }
     if let Some(once) = split_one(value) {
-        if let Some(twice) = split_one(once) {
-            return (twice, true);
-        }
-        return (once, true);
+        return (split_one(once).unwrap_or(once), true);
     }
     (value, false)
 }
 
 fn is_version_or_number(value: &str) -> bool {
-    let trimmed = value
-        .strip_prefix('v')
-        .or_else(|| value.strip_prefix('V'))
-        .unwrap_or(value);
+    let trimmed = value.strip_prefix(['v', 'V']).unwrap_or(value);
     !trimmed.is_empty()
+        && !trimmed.contains('/')
         && trimmed
             .chars()
-            .all(|c| c.is_ascii_digit() || c == '.' || c == '-' || c == '_')
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '_'))
         && trimmed.chars().any(|c| c.is_ascii_digit())
-        && !trimmed.contains('/')
 }
 
 fn has_known_extension(name: &str) -> bool {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return false;
     };
-    if stem.is_empty() || ext.is_empty() || ext.len() > 10 {
-        return false;
-    }
-    let lower = ext.to_ascii_lowercase();
-    KNOWN_EXTENSIONS.contains(&lower.as_str())
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && KNOWN_EXTENSIONS
+            .split_ascii_whitespace()
+            .any(|known| ext.eq_ignore_ascii_case(known))
 }
