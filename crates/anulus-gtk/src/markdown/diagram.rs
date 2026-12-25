@@ -5,7 +5,10 @@ use super::{
     parser::{CodeBlockData, DiagramBlockData},
     theme::MarkdownPalette,
 };
-use crate::i18n::{Key, text};
+use crate::{
+    i18n::{Key, text},
+    syntax::Token,
+};
 use anulus_diagram::{
     Color, DiagramEngine, DiagramError, EdgeLine, HitRegion, Marker, Point, Primitive, Rect, Scene,
     Shape, TextSpan, Theme,
@@ -13,6 +16,7 @@ use anulus_diagram::{
 use gtk4::{cairo, gdk, gio, glib, graphene, pango, prelude::*, subclass::prelude::*};
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
@@ -199,15 +203,19 @@ pub struct DiagramCard {
     base_dir: Option<PathBuf>,
     callbacks: MarkdownCallbacks,
     collapsed: Rc<RefCell<Vec<String>>>,
+    resolved_wikilinks: RefCell<BTreeMap<String, String>>,
     dark: Rc<Cell<bool>>,
     width: Rc<Cell<f64>>,
     render_gen: Rc<Cell<u64>>,
 }
 
 impl DiagramCard {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         data: DiagramBlockData,
         initial: Result<Scene, DiagramError>,
+        fallback_spans: Vec<(Token, usize, usize)>,
+        resolved_wikilinks: BTreeMap<String, String>,
         dark: bool,
         content_width: f64,
         engine: Option<Arc<DiagramEngine>>,
@@ -258,6 +266,7 @@ impl DiagramCard {
                 code: data.source.clone(),
                 closed: true,
             },
+            fallback_spans,
             dark,
         );
         fallback_box.append(&fallback_code.widget);
@@ -276,6 +285,7 @@ impl DiagramCard {
             base_dir,
             callbacks,
             collapsed: Rc::new(RefCell::new(Vec::new())),
+            resolved_wikilinks: RefCell::new(resolved_wikilinks),
             dark: Rc::new(Cell::new(dark)),
             width: Rc::new(Cell::new(content_width.max(120.0))),
             render_gen: Rc::new(Cell::new(0)),
@@ -368,7 +378,9 @@ impl DiagramCard {
                 }
             }
             self.rerender_async();
-        } else if let Some(destination) = resolve_diagram_link(&hit, self.base_dir.as_deref()) {
+        } else if let Some(destination) =
+            resolve_diagram_link(&hit, &self.resolved_wikilinks.borrow())
+        {
             super::dispatch_link(&destination, self.base_dir.as_deref(), &self.callbacks);
         }
     }
@@ -437,21 +449,31 @@ impl DiagramCard {
             Theme::Light
         };
         let collapsed = self.collapsed.borrow().clone();
+        let base_dir = self.base_dir.clone();
 
         glib::MainContext::default().spawn_local(glib::clone!(
             #[weak(rename_to = this)]
             self,
             async move {
-                let result = gio::spawn_blocking(move || {
-                    engine.render_block(&source, true, 1, width, theme, &collapsed)
+                let (result, wikilinks) = gio::spawn_blocking(move || {
+                    let result = engine.render_block(&source, true, 1, width, theme, &collapsed);
+                    let wikilinks = result
+                        .as_ref()
+                        .map(|scene| resolve_scene_wikilinks(scene, base_dir.as_deref()))
+                        .unwrap_or_default();
+                    (result, wikilinks)
                 })
                 .await
                 .unwrap_or_else(|_| {
-                    Err(DiagramError::Engine {
-                        kind: "worker".into(),
-                    })
+                    (
+                        Err(DiagramError::Engine {
+                            kind: "worker".into(),
+                        }),
+                        BTreeMap::new(),
+                    )
                 });
                 if this.render_gen.get() == generation {
+                    *this.resolved_wikilinks.borrow_mut() = wikilinks;
                     this.apply_result(result);
                 }
             }
@@ -471,7 +493,27 @@ pub fn error_message(error: &DiagramError) -> &'static str {
     }
 }
 
-fn resolve_diagram_link(hit: &DiagramHit, base_dir: Option<&Path>) -> Option<String> {
+pub(super) fn resolve_scene_wikilinks(
+    scene: &Scene,
+    base_dir: Option<&Path>,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for hit in &scene.hit_regions {
+        let Some(target) = hit.link_target.as_deref().map(str::trim) else {
+            continue;
+        };
+        if target.is_empty() || map.contains_key(target) {
+            continue;
+        }
+        map.insert(target.to_owned(), resolve_wikilink_target(target, base_dir));
+    }
+    map
+}
+
+fn resolve_diagram_link(
+    hit: &DiagramHit,
+    resolved_wikilinks: &BTreeMap<String, String>,
+) -> Option<String> {
     let target = hit.link_target.as_deref()?.trim();
     if target.is_empty() {
         return None;
@@ -481,10 +523,13 @@ fn resolve_diagram_link(hit: &DiagramHit, base_dir: Option<&Path>) -> Option<Str
         .as_deref()
         .map(str::trim)
         .filter(|heading| !heading.is_empty());
-    let resolved_target = resolve_wikilink_target(target, base_dir);
+    let resolved_target = resolved_wikilinks
+        .get(target)
+        .map(String::as_str)
+        .unwrap_or(target);
     match heading {
         Some(heading) => Some(format!("{resolved_target}#{heading}")),
-        None => Some(resolved_target),
+        None => Some(resolved_target.to_owned()),
     }
 }
 

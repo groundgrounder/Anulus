@@ -1,8 +1,11 @@
 use std::path::Path;
 
+#[cfg(test)]
+pub use anulus_core::document::location::find_paths;
 pub use anulus_core::document::location::{
-    Location, ResolvedLinkTarget, encode_plain_path_for_markdown, find_paths, location,
-    merge_detected_paths, resolve_markdown_link_target,
+    DEFAULT_MAX_STAT_PROBES, DetectedPath, Location, PathCandidate, ResolvedLinkTarget,
+    encode_plain_path_for_markdown, find_path_candidates, location, merge_detected_paths,
+    resolve_markdown_link_target, verify_path_candidates,
 };
 
 pub fn quoted_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
@@ -16,9 +19,8 @@ pub fn quoted_files<'a>(paths: impl IntoIterator<Item = &'a Path>) -> String {
         .join(" ")
 }
 
-/// Convert plain text into Pango markup where detected workspace paths become clickable links.
-pub fn linkify_plain_text(text: &str, base_dir: Option<&Path>, link_fg: &str) -> String {
-    let paths = find_paths(text, base_dir);
+/// Convert plain text into Pango markup using already-detected workspace paths (zero I/O).
+pub fn linkify_detected_paths(text: &str, paths: &[DetectedPath], link_fg: &str) -> String {
     if paths.is_empty() {
         return glib::markup_escape_text(text).to_string();
     }
@@ -57,4 +59,17 @@ pub fn linkify_plain_text(text: &str, base_dir: Option<&Path>, link_fg: &str) ->
         out.push_str(&glib::markup_escape_text(&text[byte_cur..]));
     }
     out
+}
+
+/// Filter zero-I/O candidates down to confident paths that require no filesystem `stat`.
+pub fn confident_paths_from_candidates(candidates: &[PathCandidate]) -> Vec<DetectedPath> {
+    candidates
+        .iter()
+        .filter(|cand| cand.probe_path.is_none())
+        .map(|cand| DetectedPath {
+            start_char: cand.start_char,
+            end_char: cand.end_char,
+            raw: cand.raw.clone(),
+        })
+        .collect()
 }

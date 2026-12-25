@@ -14,10 +14,15 @@ use self::{
     table::TableBlock,
     theme::MarkdownPalette,
 };
-use crate::{i18n::text, location};
+use crate::{
+    i18n::text,
+    location,
+    syntax::{self, Token},
+};
 use anulus_diagram::{DiagramEngine, DiagramError, Scene, Theme};
 use gtk4::{gio, glib, pango, prelude::*};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -73,7 +78,10 @@ pub enum LinkTarget {
 pub struct PreparedMarkdown {
     pub document: ParsedDocument,
     pub options: RenderOptions,
+    pub code_spans: Vec<Vec<(Token, usize, usize)>>,
     pub diagram_results: Vec<Result<Scene, DiagramError>>,
+    pub diagram_fallback_spans: Vec<Vec<(Token, usize, usize)>>,
+    pub diagram_wikilinks: Vec<BTreeMap<String, String>>,
 }
 
 pub fn shared_diagram_engine() -> Option<Arc<DiagramEngine>> {
@@ -83,36 +91,136 @@ pub fn shared_diagram_engine() -> Option<Arc<DiagramEngine>> {
         .clone()
 }
 
-/// Parse Markdown/Mermaid and pre-render Mermaid scenes completely in memory without disk I/O.
+fn precompute_rich_block_links(
+    rich: &mut RichTextBlock,
+    base_dir: Option<&Path>,
+    remaining_probes: &mut usize,
+) {
+    if rich.is_empty() {
+        return;
+    }
+    let chars: Vec<char> = rich.text.chars().collect();
+    let fallback;
+    let metas: &[ParagraphMeta] = if rich.paragraphs.is_empty() {
+        fallback = [ParagraphMeta {
+            start: 0,
+            end: chars.len(),
+            indent_level: 0,
+            heading_level: None,
+            is_quote: false,
+            is_list_item: false,
+        }];
+        &fallback
+    } else {
+        &rich.paragraphs
+    };
+    let mut detected_all = Vec::new();
+    for meta in metas {
+        let p_start = meta.start.min(chars.len());
+        let p_end = meta.end.min(chars.len());
+        if p_start >= p_end {
+            continue;
+        }
+        let para_text: String = chars[p_start..p_end].iter().collect();
+        let candidates = location::find_path_candidates(&para_text);
+        if candidates.is_empty() {
+            continue;
+        }
+        let needed_probes = candidates.iter().filter(|c| c.probe_path.is_some()).count();
+        let budget = (*remaining_probes).min(needed_probes);
+        let detected = location::verify_path_candidates(candidates, base_dir, budget);
+        *remaining_probes = remaining_probes.saturating_sub(budget);
+        detected_all.extend(detected.into_iter().map(|mut path| {
+            path.start_char += p_start;
+            path.end_char += p_start;
+            path
+        }));
+    }
+    if !detected_all.is_empty() {
+        location::merge_detected_paths(
+            &mut rich.links,
+            detected_all,
+            location::encode_plain_path_for_markdown,
+        );
+    }
+}
+
+/// Parse Markdown/Mermaid and precompute syntax spans, path probes, and Mermaid scenes off the
+/// GTK main thread so main-thread mounting performs zero synchronous lexing or filesystem `stat`.
 pub fn prepare_markdown(
     source: &str,
     mmd: bool,
     options: RenderOptions,
     engine: Option<&Arc<DiagramEngine>>,
 ) -> PreparedMarkdown {
-    let document = parser::parse_document(source, mmd);
+    let mut document = parser::parse_document(source, mmd);
     let theme = if options.dark {
         Theme::Dark
     } else {
         Theme::Light
     };
     let width = diagram_target_width(options.style, options.content_width);
+    let mut code_spans = Vec::new();
     let mut diagram_results = Vec::new();
-    for block in &document.blocks {
-        if let ParsedBlock::Diagram(data) = block {
-            let result = match engine {
-                Some(engine) => engine.render_block(&data.source, true, 1, width, theme, &[]),
-                None => Err(DiagramError::Engine {
-                    kind: "font".into(),
-                }),
-            };
-            diagram_results.push(result);
+    let mut diagram_fallback_spans = Vec::new();
+    let mut diagram_wikilinks = Vec::new();
+    let mut remaining_stat_probes = location::DEFAULT_MAX_STAT_PROBES;
+
+    for block in &mut document.blocks {
+        match block {
+            ParsedBlock::RichText(rich) => {
+                precompute_rich_block_links(
+                    rich,
+                    options.base_dir.as_deref(),
+                    &mut remaining_stat_probes,
+                );
+            }
+            ParsedBlock::Callout(callout) => {
+                precompute_rich_block_links(
+                    &mut callout.body,
+                    options.base_dir.as_deref(),
+                    &mut remaining_stat_probes,
+                );
+            }
+            ParsedBlock::Code(code) => {
+                let mut spans = syntax::spans_for_language(code.language.as_deref(), &code.code);
+                spans.sort_by_key(|&(_, start, end)| (start, end));
+                code_spans.push(spans);
+            }
+            ParsedBlock::Diagram(data) => {
+                let result = match engine {
+                    Some(engine) => engine.render_block(&data.source, true, 1, width, theme, &[]),
+                    None => Err(DiagramError::Engine {
+                        kind: "font".into(),
+                    }),
+                };
+                match &result {
+                    Ok(scene) => {
+                        diagram_wikilinks.push(diagram::resolve_scene_wikilinks(
+                            scene,
+                            options.base_dir.as_deref(),
+                        ));
+                        diagram_fallback_spans.push(Vec::new());
+                    }
+                    Err(_) => {
+                        diagram_wikilinks.push(BTreeMap::new());
+                        let mut spans = syntax::spans_for_language(Some("mermaid"), &data.source);
+                        spans.sort_by_key(|&(_, start, end)| (start, end));
+                        diagram_fallback_spans.push(spans);
+                    }
+                }
+                diagram_results.push(result);
+            }
+            ParsedBlock::Table(_) | ParsedBlock::Rule => {}
         }
     }
     PreparedMarkdown {
         document,
         options,
+        code_spans,
         diagram_results,
+        diagram_fallback_spans,
+        diagram_wikilinks,
     }
 }
 
@@ -142,7 +250,14 @@ impl MarkdownSurface {
         }
     }
 
+    pub fn has_diagrams(&self) -> bool {
+        !self.diagrams.is_empty()
+    }
+
     pub fn relayout_to_width(&self, width: f64) {
+        if self.diagrams.is_empty() {
+            return;
+        }
         let target = diagram_target_width(self.style, width);
         for diagram in &self.diagrams {
             diagram.relayout_to_width(target);
@@ -207,7 +322,10 @@ pub fn mount_prepared(
     let mut code_cards = Vec::new();
     let mut tables = Vec::new();
     let mut diagrams = Vec::new();
+    let mut code_spans_iter = prepared.code_spans.into_iter();
     let mut diagram_iter = prepared.diagram_results.into_iter();
+    let mut diagram_fallback_iter = prepared.diagram_fallback_spans.into_iter();
+    let mut diagram_wikilinks_iter = prepared.diagram_wikilinks.into_iter();
 
     for block in prepared.document.blocks {
         match block {
@@ -258,7 +376,8 @@ pub fn mount_prepared(
                 root.append(&card);
             }
             ParsedBlock::Code(code) => {
-                let card = CodeBlockCard::new(&code, dark);
+                let spans = code_spans_iter.next().unwrap_or_default();
+                let card = CodeBlockCard::new(&code, spans, dark);
                 card.widget.set_vexpand(false);
                 root.append(&card.widget);
                 code_cards.push(card);
@@ -275,9 +394,13 @@ pub fn mount_prepared(
                         kind: "missing".into(),
                     })
                 });
+                let fallback_spans = diagram_fallback_iter.next().unwrap_or_default();
+                let wikilinks = diagram_wikilinks_iter.next().unwrap_or_default();
                 let card = DiagramCard::new(
                     data,
                     initial,
+                    fallback_spans,
+                    wikilinks,
                     dark,
                     diagram_width,
                     engine.clone(),
@@ -423,7 +546,7 @@ impl RichTextView {
                     kind: span.kind,
                 })
                 .collect();
-            let mut para_links: Vec<LinkSpan> = block
+            let para_links: Vec<LinkSpan> = block
                 .links
                 .iter()
                 .filter(|link| link.end > p_start && link.start < p_end)
@@ -433,11 +556,6 @@ impl RichTextView {
                     destination: link.destination.clone(),
                 })
                 .collect();
-            location::merge_detected_paths(
-                &mut para_links,
-                location::find_paths(&para_text, base_dir.as_deref()),
-                location::encode_plain_path_for_markdown,
-            );
 
             let is_first = idx == 0;
             let is_last = idx + 1 == total;

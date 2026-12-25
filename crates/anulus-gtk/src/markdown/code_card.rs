@@ -1,7 +1,7 @@
 use super::{install_vertical_scroll_passthrough, parser::CodeBlockData, theme::MarkdownPalette};
 use crate::{
     i18n::{Key, text},
-    syntax::{self, Token},
+    syntax::Token,
 };
 use gtk4::{gdk, glib, prelude::*};
 use std::{cell::RefCell, fmt::Write, rc::Rc, time::Duration};
@@ -14,7 +14,7 @@ pub struct CodeBlockCard {
 }
 
 impl CodeBlockCard {
-    pub fn new(data: &CodeBlockData, dark: bool) -> Self {
+    pub fn new(data: &CodeBlockData, mut spans: Vec<(Token, usize, usize)>, dark: bool) -> Self {
         let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         widget.add_css_class("markdown-code-card");
         widget.set_hexpand(true);
@@ -75,7 +75,6 @@ impl CodeBlockCard {
         header.append(&copy_btn);
         widget.append(&header);
 
-        let mut spans = syntax::spans_for_language(data.language.as_deref(), &data.code);
         spans.sort_by_key(|&(_, start, end)| (start, end));
 
         let code_label = gtk4::Label::new(None);
