@@ -5,9 +5,35 @@ enum SystemProxyResolver {
     private static let proxyNames = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY"]
     static let proxyKeys = proxyNames.flatMap { [$0, $0.lowercased()] }
 
-    static func resolve(login: [String: String]) -> [String: String] {
-        let settings = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]
-        return resolve(system: settings ?? [:], process: ProcessInfo.processInfo.environment, login: login)
+    private final class ProxySettingsCache: @unchecked Sendable {
+        static let shared = ProxySettingsCache()
+        private static let ttl: Duration = .seconds(5)
+        private let lock = NSLock()
+        private var cachedSettings: [String: Any]?
+        private var cachedAt: ContinuousClock.Instant?
+
+        func currentSettings(bypassCache: Bool) -> [String: Any] {
+            let now = ContinuousClock.now
+            if !bypassCache {
+                lock.lock()
+                if let cachedSettings, let cachedAt, now - cachedAt < Self.ttl {
+                    lock.unlock()
+                    return cachedSettings
+                }
+                lock.unlock()
+            }
+            let fresh = (CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any]) ?? [:]
+            lock.lock()
+            cachedSettings = fresh
+            cachedAt = now
+            lock.unlock()
+            return fresh
+        }
+    }
+
+    nonisolated static func resolve(login: [String: String], bypassCache: Bool = false) -> [String: String] {
+        let settings = ProxySettingsCache.shared.currentSettings(bypassCache: bypassCache)
+        return resolve(system: settings, process: ProcessInfo.processInfo.environment, login: login)
     }
 
     static func resolve(

@@ -70,7 +70,8 @@ public struct CenterPaneView: View {
                     session: session,
                     escapeRouter: escapeRouter,
                     dark: dark,
-                    increasedContrast: increasedContrast || reduceTransparency
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
                 )
                 .id(ObjectIdentifier(session))
             }
@@ -103,6 +104,7 @@ public struct CenterPaneView: View {
                 session: session,
                 dark: dark,
                 increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency,
                 onOpenLink: { dest in Task { await store.openWorkspaceLink(dest) } },
                 onCopied: {}
             )
@@ -139,7 +141,13 @@ public struct CenterPaneView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(ChromePalette.canvasBackground(dark: dark))
+                .fill(reduceTransparency
+                    ? ChromePalette.glassFallbackFill(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: true
+                    )
+                    : ChromePalette.canvasBackground(dark: dark))
                 .overlay(
                     RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
                         .fill(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
@@ -149,7 +157,10 @@ public struct CenterPaneView: View {
             RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
                 .strokeBorder(
                     ChromePalette.danger(dark: dark).opacity(dark ? 0.30 : 0.20),
-                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                    lineWidth: ChromeMetrics.hairlineWidth(
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    )
                 )
         )
         .accessibilityIdentifier("global-error-banner")
@@ -418,17 +429,26 @@ struct TimelineBottomTracking {
         stickToBottom = true
         return true
     }
+
+    mutating func pauseStickToBottomForFocusedCard() {
+        stickToBottom = false
+    }
 }
 
 private struct SessionTimelineStreamView: View {
     @Bindable var session: SessionStore
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
     let onOpenLink: (String) -> Void
     let onCopied: () -> Void
 
     @State private var bottomTracking = TimelineBottomTracking()
     @State private var lastForcedScrollHandled: SessionScrollTriggerKey?
+
+    private var effectiveContrast: Bool {
+        increasedContrast || reduceTransparency
+    }
 
     var body: some View {
         let forceScrollKey = SessionScrollTriggerKey(session: session)
@@ -510,6 +530,16 @@ private struct SessionTimelineStreamView: View {
                     proxy.scrollTo("anulus-timeline-bottom", anchor: .bottom)
                 }
             }
+            .task(id: session.pendingUserInputScrollTarget) {
+                guard let target = session.pendingUserInputScrollTarget else { return }
+                bottomTracking.pauseStickToBottomForFocusedCard()
+                withAnimation(.easeOut(duration: 0.16)) {
+                    proxy.scrollTo(target.scrollAnchorId, anchor: .top)
+                }
+                await Task.yield()
+                guard !Task.isCancelled, session.pendingUserInputScrollTarget == target else { return }
+                proxy.scrollTo(target.scrollAnchorId, anchor: .top)
+            }
         }
     }
 
@@ -520,7 +550,7 @@ private struct SessionTimelineStreamView: View {
             UserMessageRowView(
                 text: text,
                 dark: dark,
-                increasedContrast: increasedContrast,
+                increasedContrast: effectiveContrast,
                 onOpenLink: onOpenLink
             )
 
@@ -530,7 +560,7 @@ private struct SessionTimelineStreamView: View {
                 text: text,
                 expanded: expanded,
                 dark: dark,
-                increasedContrast: increasedContrast,
+                increasedContrast: effectiveContrast,
                 onToggle: { session.toggleGovernanceItem(id: id) },
                 onOpenLink: onOpenLink
             )
@@ -542,7 +572,7 @@ private struct SessionTimelineStreamView: View {
                 isReadOnlyVerify: session.isReadOnly,
                 baseDir: session.overview.cwd,
                 dark: dark,
-                increasedContrast: increasedContrast,
+                increasedContrast: effectiveContrast,
                 onToggleTraceGroup: { session.toggleTraceGroup(turnItemId: model.id, groupId: $0) },
                 onToggleTraceStep: { groupId, stepId in
                     session.toggleTraceStep(turnItemId: model.id, groupId: groupId, stepId: stepId)
@@ -634,13 +664,26 @@ private struct SessionTimelineStreamView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
+                .fill(reduceTransparency
+                    ? ChromePalette.glassFallbackFill(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: true
+                    )
+                    : .clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .fill(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
+                )
         )
         .overlay(
             RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
                 .strokeBorder(
                     ChromePalette.danger(dark: dark).opacity(dark ? 0.30 : 0.20),
-                    lineWidth: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
+                    lineWidth: ChromeMetrics.hairlineWidth(
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    )
                 )
         )
     }
@@ -659,8 +702,30 @@ private struct SessionTimelineStreamView: View {
         .padding(.vertical, 8)
         .background(
             RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
-                .fill(ChromePalette.amber(dark: dark).opacity(dark ? 0.14 : 0.09))
+                .fill(reduceTransparency
+                    ? ChromePalette.glassFallbackFill(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: true
+                    )
+                    : .clear)
+                .overlay(
+                    RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                        .fill(ChromePalette.amber(dark: dark).opacity(dark ? 0.14 : 0.09))
+                )
         )
+        .overlay {
+            if effectiveContrast {
+                RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous)
+                    .strokeBorder(
+                        ChromePalette.amber(dark: dark).opacity(dark ? 0.36 : 0.26),
+                        lineWidth: ChromeMetrics.hairlineWidth(
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        )
+                    )
+            }
+        }
     }
 
     private var welcomePlaceholder: some View {
@@ -701,8 +766,15 @@ private struct SessionTimelineStreamView: View {
         .padding(.top, 8)
         .overlay(alignment: .top) {
             Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                .fill(ChromePalette.subtleDivider(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ))
+                .frame(height: ChromeMetrics.hairlineWidth(
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ))
         }
     }
 }
@@ -774,6 +846,7 @@ private struct DockedComposerView: View {
     let escapeRouter: ChatEscapeRouter
     let dark: Bool
     let increasedContrast: Bool
+    let reduceTransparency: Bool
 
     @State private var isFocused = false
     @State private var hasMarkedText = false
@@ -782,9 +855,20 @@ private struct DockedComposerView: View {
     @State private var modelPillHovered = false
     @State private var permPillHovered = false
 
+    private var effectiveContrast: Bool {
+        increasedContrast || reduceTransparency
+    }
+
     var body: some View {
-        let hairlineWidth = ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast)
-        let hairlineColor = ChromePalette.hairline(dark: dark, increasedContrast: increasedContrast)
+        let hairlineWidth = ChromeMetrics.hairlineWidth(
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
+        let hairlineColor = ChromePalette.hairline(
+            dark: dark,
+            increasedContrast: increasedContrast,
+            reduceTransparency: reduceTransparency
+        )
 
         VStack(spacing: 0) {
             VStack(spacing: 6) {
@@ -873,8 +957,15 @@ private struct DockedComposerView: View {
                 .padding(.bottom, 2)
                 .overlay(alignment: .top) {
                     Rectangle()
-                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                        .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                        .fill(ChromePalette.subtleDivider(
+                            dark: dark,
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
+                        .frame(height: ChromeMetrics.hairlineWidth(
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
                 }
             }
 
@@ -892,8 +983,15 @@ private struct DockedComposerView: View {
                 .padding(.top, 6)
                 .overlay(alignment: .top) {
                     Rectangle()
-                        .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
-                        .frame(height: ChromeMetrics.hairlineWidth(increasedContrast: increasedContrast))
+                        .fill(ChromePalette.subtleDivider(
+                            dark: dark,
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
+                        .frame(height: ChromeMetrics.hairlineWidth(
+                            increasedContrast: increasedContrast,
+                            reduceTransparency: reduceTransparency
+                        ))
                 }
             }
         }
@@ -952,7 +1050,11 @@ private struct DockedComposerView: View {
                     .background(
                         Capsule()
                             .fill(modelPillHovered && controlsEditable
-                                  ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
+                                  ? ChromePalette.rowHover(
+                                      dark: dark,
+                                      increasedContrast: increasedContrast,
+                                      reduceTransparency: reduceTransparency
+                                  )
                                   : .clear)
                     )
                     .contentShape(.capsule)
@@ -969,6 +1071,8 @@ private struct DockedComposerView: View {
                         onSelectModel: { modelId in session.selectModel(modelId) },
                         onSelectThoughtLevel: { levelId in session.selectThoughtLevel(levelId) }
                     )
+                    .environment(\.anulusIncreasedContrastOverride, increasedContrast)
+                    .environment(\.anulusReduceTransparencyOverride, reduceTransparency)
                 }
             }
 
@@ -1109,7 +1213,11 @@ private struct DockedComposerView: View {
         .background(
             Capsule()
                 .fill(hovered
-                      ? ChromePalette.rowHover(dark: dark, increasedContrast: increasedContrast)
+                      ? ChromePalette.rowHover(
+                          dark: dark,
+                          increasedContrast: increasedContrast,
+                          reduceTransparency: reduceTransparency
+                      )
                       : .clear)
         )
         .contentShape(.capsule)

@@ -784,6 +784,15 @@ public final class SettingsStore {
     private let discoverProvider: @Sendable (String?) -> [DiscoveredAgentInfo]
     private let probeProvider: @Sendable (String, String?) -> CommandProbeInfo
     private let protocolPresetsProvider: @Sendable () -> [ProtocolAgentPresetInfo]
+    private typealias LoadedSettingsPayload = (
+        RuntimeSettingsInfo,
+        WorkspacesConfigInfo,
+        [EngineConfigEntryInfo],
+        [ProfileConfigEntryInfo],
+        [EngineCatalogEntryInfo]
+    )
+    @ObservationIgnored private var loadTask: Task<Result<LoadedSettingsPayload, Error>, Never>?
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
     @ObservationIgnored private(set) var probeTask: Task<Void, Never>?
     @ObservationIgnored private var probeGeneration: UInt64 = 0
     @ObservationIgnored private var connectionProbeTasks: [UUID: Task<Void, Never>] = [:]
@@ -889,27 +898,35 @@ public final class SettingsStore {
     }
 
     public func load() async {
-        guard let host else { return }
+        guard let host, !isTornDown else { return }
+        loadTask?.cancel()
+        loadGeneration &+= 1
+        let generation = loadGeneration
         isLoading = true
         errorMessage = nil
 
-        let loaded: Result<
-            (RuntimeSettingsInfo, WorkspacesConfigInfo, [EngineConfigEntryInfo], [ProfileConfigEntryInfo], [EngineCatalogEntryInfo]),
-            Error
-        > = await Task.detached(priority: .userInitiated) {
+        let task = Task.detached(priority: .userInitiated) { () -> Result<LoadedSettingsPayload, Error> in
             do {
+                try Task.checkCancellation()
                 let settings = try host.runtimeSettings()
+                try Task.checkCancellation()
                 let workspaces = try host.configuredWorkspaces()
+                try Task.checkCancellation()
                 let engines = try host.configuredEngines()
+                try Task.checkCancellation()
                 let profiles = try host.configuredProfiles()
+                try Task.checkCancellation()
                 let catalog = (try? host.cachedEngineCatalog()) ?? []
                 return .success((settings, workspaces, engines, profiles, catalog))
             } catch {
                 return .failure(error)
             }
-        }.value
+        }
+        loadTask = task
+        let loaded = await task.value
 
-        guard !isTornDown, !Task.isCancelled else { return }
+        guard !isTornDown, !Task.isCancelled, generation == loadGeneration else { return }
+        loadTask = nil
         isLoading = false
         switch loaded {
         case let .success((settings, workspaces, engines, profiles, catalog)):
@@ -1733,12 +1750,14 @@ public final class SettingsStore {
 
         switch saveResult {
         case let .success(choices):
+            guard !isTornDown else { return (choices, parsedExternal) }
             persistedEngineIds = Set(enginesToSave.map(\.id))
             for engineId in persistedEngineIds {
                 catalogErrorByEngine.removeValue(forKey: engineId)
             }
             return (choices, parsedExternal)
         case let .failure(error):
+            guard !isTornDown else { return nil }
             locateHostValidationError(error)
             errorMessage = SettingsValidation.localizeSaveError(error)
             return nil
@@ -1787,6 +1806,10 @@ public final class SettingsStore {
 
     public func teardown() {
         isTornDown = true
+        loadGeneration &+= 1
+        loadTask?.cancel()
+        loadTask = nil
+        isLoading = false
         invalidateCommandProbe()
         invalidateAllConnectionProbes()
         scanTask?.cancel()

@@ -42,7 +42,16 @@ public final class AppStore {
             if !leftSidebarVisible { historyWorkspaceId = nil }
         }
     }
-    public var rightInspectorVisible: Bool = true
+    public var rightInspectorVisible: Bool = true {
+        didSet {
+            inspector.isInspectorVisible = rightInspectorVisible
+        }
+    }
+    public private(set) var isMainWindowVisible: Bool = true {
+        didSet {
+            inspector.isHostWindowVisible = isMainWindowVisible
+        }
+    }
     public var leftSidebarWidth: CGFloat = ChromeMetrics.defaultLeftWidth
     public var rightInspectorWidth: CGFloat = ChromeMetrics.defaultRightWidth
     #if DEBUG
@@ -77,7 +86,16 @@ public final class AppStore {
 
     public var inspector = FileInspectorStore()
 
-    public var historyWorkspaceId: String?
+    public var historyWorkspaceId: String? {
+        didSet {
+            if historyWorkspaceId == nil, oldValue != nil {
+                historyRequestGeneration &+= 1
+                historyRequestTask?.cancel()
+                historyRequestTask = nil
+                loadingHistory = false
+            }
+        }
+    }
     public var historyEntries: [SessionHistoryEntryInfo] = []
     public var loadingHistory: Bool = false
 
@@ -99,21 +117,43 @@ public final class AppStore {
     private var refreshTask: Task<Void, Never>?
     private var overviewRefresh: Task<Void, Never>?
     private var refreshPending = false
+    private var lastPollIntervalWasIdleBackoff = false
+    private var hasManualVisibilityOverride = false
     private var startGeneration: UInt64 = 0
+    private var historyRequestGeneration: UInt64 = 0
+    private var historyRequestTask: Task<Void, Never>?
     private var startupTask: Task<Void, Never>?
     private var shutdownTask: Task<Void, Never>?
     private var inFlightHostTasks: [UUID: Task<Void, Never>] = [:]
     private var isReloading = false
+    @ObservationIgnored private nonisolated(unsafe) var windowVisibilityObservers: [NSObjectProtocol] = []
     public let controlPreferences: EngineControlPreferences
     private let userDefaults: UserDefaults
     private static let lastManualEngineKey = "anulus.lastManualEngine"
     private static let leftSidebarWidthKey = "anulus.layout.leftSidebarWidth"
     private static let rightInspectorWidthKey = "anulus.layout.rightInspectorWidth"
-    @ObservationIgnored var loginEnvironment: @Sendable () async -> LoginShellEnvironment.Snapshot = {
-        await LoginShellEnvironment.resolvedSnapshot(refresh: true)
+    public nonisolated static let activeOverviewPollInterval: Duration = .milliseconds(350)
+    public nonisolated static let idleBackgroundOverviewPollInterval: Duration = .milliseconds(2500)
+    @ObservationIgnored private var customLoginEnvironment: (@Sendable () async -> LoginShellEnvironment.Snapshot)?
+    @ObservationIgnored var loginEnvironment: @Sendable () async -> LoginShellEnvironment.Snapshot {
+        get {
+            customLoginEnvironment ?? { await LoginShellEnvironment.resolvedSnapshot(refresh: false) }
+        }
+        set {
+            customLoginEnvironment = newValue
+        }
     }
-    @ObservationIgnored var resolveInheritedProxy: @Sendable ([String: String]) -> [String: String] = {
-        SystemProxyResolver.resolve(login: $0)
+    @ObservationIgnored var loginEnvironmentLoader: @Sendable (_ refresh: Bool) async -> LoginShellEnvironment.Snapshot = { refresh in
+        await LoginShellEnvironment.resolvedSnapshot(refresh: refresh)
+    }
+    @ObservationIgnored private var customResolveInheritedProxy: (@Sendable ([String: String]) -> [String: String])?
+    @ObservationIgnored var resolveInheritedProxy: @Sendable ([String: String]) -> [String: String] {
+        get {
+            customResolveInheritedProxy ?? { SystemProxyResolver.resolve(login: $0) }
+        }
+        set {
+            customResolveInheritedProxy = newValue
+        }
     }
     @ObservationIgnored var revealInFinderHandler: (URL) -> Void = { url in
         NSWorkspace.shared.activateFileViewerSelecting([url])
@@ -151,6 +191,94 @@ public final class AppStore {
         if let lang = launchOptions.language, !lang.isEmpty {
             L10n.configure(language: lang)
         }
+        inspector.isInspectorVisible = rightInspectorVisible
+        inspector.isHostWindowVisible = isMainWindowVisible
+        installWindowVisibilityObservers()
+    }
+
+    deinit {
+        for observer in windowVisibilityObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    public var effectiveOverviewPollInterval: Duration {
+        (!isMainWindowVisible && activeRunningSessionCount == 0)
+            ? Self.idleBackgroundOverviewPollInterval
+            : Self.activeOverviewPollInterval
+    }
+
+    public func setMainWindowHiddenToMenuBar(_ hidden: Bool) {
+        hasManualVisibilityOverride = true
+        applyMainWindowVisibility(!hidden)
+    }
+
+    private func applyMainWindowVisibility(_ visible: Bool) {
+        guard isMainWindowVisible != visible else { return }
+        isMainWindowVisible = visible
+        if visible && host != nil && lastPollIntervalWasIdleBackoff {
+            startRefreshLoop(immediateRefresh: true)
+        }
+    }
+
+    private func syncMainWindowVisibilityFromAppKitIfAvailable() {
+        guard !hasManualVisibilityOverride,
+              let mainWindow = NSApp?.windows.first(where: { $0.identifier?.rawValue == "anulus-main-window" }) else {
+            return
+        }
+        let visible = mainWindow.isVisible && !mainWindow.isMiniaturized
+        if isMainWindowVisible != visible {
+            isMainWindowVisible = visible
+        }
+    }
+
+    private func installWindowVisibilityObservers() {
+        guard windowVisibilityObservers.isEmpty else { return }
+        let names: [Notification.Name] = [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+        ]
+        for name in names {
+            let observer = NotificationCenter.default.addObserver(
+                forName: name,
+                object: nil,
+                queue: .main
+            ) { [weak self] notification in
+                let window = notification.object as? NSWindow
+                MainActor.assumeIsolated {
+                    guard let self,
+                          let window,
+                          window.identifier?.rawValue == "anulus-main-window" else { return }
+                    let visible = window.isVisible && !window.isMiniaturized
+                    self.hasManualVisibilityOverride = false
+                    self.applyMainWindowVisibility(visible)
+                }
+            }
+            windowVisibilityObservers.append(observer)
+        }
+    }
+
+    private func removeWindowVisibilityObservers() {
+        for observer in windowVisibilityObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        windowVisibilityObservers.removeAll()
+    }
+
+    private func resolveLoginEnvironment(refresh: Bool) async -> LoginShellEnvironment.Snapshot {
+        if let custom = customLoginEnvironment {
+            return await custom()
+        }
+        return await loginEnvironmentLoader(refresh)
+    }
+
+    private func makeProxyResolver(bypassCache: Bool) -> @Sendable ([String: String]) -> [String: String] {
+        if let custom = customResolveInheritedProxy {
+            return custom
+        }
+        return { SystemProxyResolver.resolve(login: $0, bypassCache: bypassCache) }
     }
 
     public func persistSidebarWidths(left: CGFloat? = nil, right: CGFloat? = nil) {
@@ -347,7 +475,7 @@ public final class AppStore {
 
     private func startHost(generation: UInt64) async {
         let options = launchOptions
-        let login = await loginEnvironment()
+        let login = await resolveLoginEnvironment(refresh: false)
         guard !isShutDown, generation == startGeneration else { return }
         let mergedPath = effectiveAgentPath(
             loginPath: login.path,
@@ -355,9 +483,11 @@ public final class AppStore {
             homeDir: options.homeDir
         )
         let open = hostOpener
-        let proxies = resolveInheritedProxy(login.proxyEnvironment)
+        let resolveProxy = makeProxyResolver(bypassCache: true)
+        let loginProxies = login.proxyEnvironment
         let result = await Task.detached(priority: .userInitiated) {
             Result {
+                let proxies = resolveProxy(loginProxies)
                 let opened = try open(options, mergedPath)
                 let fingerprint = AppStore.readConfigDiskFingerprint(at: options.configPath)
                 do {
@@ -441,7 +571,20 @@ public final class AppStore {
         self.host = handle
         self.choices = choices
         self.cachedExternalEditor = externalEditor
-        self.loadedConfigFingerprint = configFingerprint ?? Self.readConfigDiskFingerprint(at: launchOptions.configPath)
+        self.loadedConfigFingerprint = configFingerprint
+        if configFingerprint == nil {
+            let configPath = launchOptions.configPath
+            let generation = startGeneration
+            trackHostTask { [weak self] in
+                let fingerprint = await Task.detached(priority: .utility) {
+                    AppStore.readConfigDiskFingerprint(at: configPath)
+                }.value
+                guard let self, !Task.isCancelled, !self.isShutDown,
+                      self.host === handle, self.startGeneration == generation,
+                      self.loadedConfigFingerprint == nil else { return }
+                self.loadedConfigFingerprint = fingerprint
+            }
+        }
         self.isLoading = false
         self.needsFirstLaunchSetup = false
         self.firstLaunchError = nil
@@ -480,16 +623,19 @@ public final class AppStore {
         let generation = startGeneration
         let configPath = launchOptions.configPath
         let homeDir = launchOptions.homeDir
-        let login = await loginEnvironment()
+        inspector.teardown()
+        let login = await resolveLoginEnvironment(refresh: true)
         guard !isShutDown, self.host === host, generation == startGeneration else { return .skipped }
         let mergedPath = effectiveAgentPath(
             loginPath: login.path,
             currentPath: ProcessInfo.processInfo.environment["PATH"],
             homeDir: homeDir
         )
-        let proxies = resolveInheritedProxy(login.proxyEnvironment)
+        let resolveProxy = makeProxyResolver(bypassCache: true)
+        let loginProxies = login.proxyEnvironment
         let detachedReload = Task.detached(priority: .userInitiated) {
             Result {
+                let proxies = resolveProxy(loginProxies)
                 try host.setInheritedProxyEnv(env: proxies)
                 let nextChoices = try host.reloadConfig()
                 let nextOverview = try host.overview()
@@ -572,6 +718,9 @@ public final class AppStore {
         guard lastReportedRunningCount != count else { return }
         lastReportedRunningCount = count
         onRunningStateChanged?(count)
+        if count > 0 && host != nil && lastPollIntervalWasIdleBackoff {
+            startRefreshLoop(immediateRefresh: false)
+        }
     }
 
     public func hasRunningWork() async -> Bool {
@@ -635,6 +784,11 @@ public final class AppStore {
     private func shutdownHostOnly(preserveSettingsWindow: Bool = false) -> Task<Void, Never> {
         if let shutdownTask { return shutdownTask }
         startGeneration += 1
+        removeWindowVisibilityObservers()
+        inspector.teardown()
+        historyRequestGeneration &+= 1
+        historyRequestTask?.cancel()
+        historyRequestTask = nil
         let starting = startupTask
         startupTask = nil
         let activeRefresh = refreshTask
@@ -700,13 +854,20 @@ public final class AppStore {
         return task
     }
 
-    private func startRefreshLoop() {
+    private func startRefreshLoop(immediateRefresh: Bool = false) {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(350))
-                if Task.isCancelled { break }
+            if immediateRefresh {
                 await self?.refreshOverview()
+            }
+            while !Task.isCancelled {
+                guard let self else { break }
+                self.syncMainWindowVisibilityFromAppKitIfAvailable()
+                let interval = self.effectiveOverviewPollInterval
+                self.lastPollIntervalWasIdleBackoff = interval == Self.idleBackgroundOverviewPollInterval
+                try? await Task.sleep(for: interval)
+                if Task.isCancelled { break }
+                await self.refreshOverview()
             }
         }
     }
@@ -990,23 +1151,58 @@ public final class AppStore {
     }
 
     public func openCurrentFileExternally() {
-        if !inspector.openCurrentExternally(
-            externalEditor: cachedExternalEditor, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir
-        ) {
+        guard let url = inspector.document?.url else {
             rightInspectorVisible = true
             inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+            return
+        }
+        if (!inspector.isTextDocument && inspector.errorMessage == nil) || cachedExternalEditor == nil {
+            if !NSWorkspace.shared.open(url) {
+                rightInspectorVisible = true
+                inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+            }
+            return
+        }
+        let externalEditor = cachedExternalEditor
+        let pathEnv = resolvedPathEnv
+        let homeDir = launchOptions.homeDir
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let opened = await self.inspector.openEntryExternallyAsync(
+                at: url,
+                externalEditor: externalEditor,
+                pathEnv: pathEnv,
+                homeDir: homeDir
+            )
+            if !opened && !self.isShutDown {
+                self.rightInspectorVisible = true
+                self.inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+            }
         }
     }
 
     public func openFileExternally(at url: URL) {
-        if !inspector.openEntryExternally(
-            at: url,
-            externalEditor: cachedExternalEditor,
-            pathEnv: resolvedPathEnv,
-            homeDir: launchOptions.homeDir
-        ) {
-            rightInspectorVisible = true
-            inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+        guard let externalEditor = cachedExternalEditor else {
+            if !NSWorkspace.shared.open(url) {
+                rightInspectorVisible = true
+                inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+            }
+            return
+        }
+        let pathEnv = resolvedPathEnv
+        let homeDir = launchOptions.homeDir
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let opened = await self.inspector.openEntryExternallyAsync(
+                at: url,
+                externalEditor: externalEditor,
+                pathEnv: pathEnv,
+                homeDir: homeDir
+            )
+            if !opened && !self.isShutDown {
+                self.rightInspectorVisible = true
+                self.inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
+            }
         }
     }
 
@@ -1053,6 +1249,10 @@ public final class AppStore {
             historyWorkspaceId = nil
             return
         }
+        historyRequestGeneration &+= 1
+        let generation = historyRequestGeneration
+        historyRequestTask?.cancel()
+        historyRequestTask = nil
         historyWorkspaceId = workspaceId
         loadingHistory = true
         historyEntries = []
@@ -1060,14 +1260,17 @@ public final class AppStore {
             loadingHistory = false
             return
         }
-        trackHostTask { [weak self] in
+        historyRequestTask = trackHostTask { [weak self] in
             let entries: [SessionHistoryEntryInfo] = await Task.detached(priority: .userInitiated) {
                 (try? host.listSessionHistory(workspace: workspaceId)) ?? []
             }.value
             guard let self, !Task.isCancelled, !self.isShutDown,
-                  self.host === host, self.historyWorkspaceId == workspaceId else { return }
+                  self.host === host,
+                  self.historyRequestGeneration == generation,
+                  self.historyWorkspaceId == workspaceId else { return }
             self.historyEntries = entries.sorted { $0.updatedAtMs > $1.updatedAtMs }
             self.loadingHistory = false
+            self.historyRequestTask = nil
         }
     }
 
@@ -1175,10 +1378,12 @@ public final class AppStore {
     }
 
     private func openSession(host: any AnulusHostHandleProtocol, request: SessionRequestInput) async throws -> String {
-        let login = await loginEnvironment()
+        let login = await resolveLoginEnvironment(refresh: false)
         guard self.host === host else { throw CancellationError() }
-        let proxies = resolveInheritedProxy(login.proxyEnvironment)
+        let resolveProxy = makeProxyResolver(bypassCache: false)
+        let loginProxies = login.proxyEnvironment
         return try await Task.detached(priority: .userInitiated) {
+            let proxies = resolveProxy(loginProxies)
             try host.setInheritedProxyEnv(env: proxies)
             return try host.openSession(request: request)
         }.value
@@ -1249,11 +1454,15 @@ public final class AppStore {
                     guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                     await self.sessionStores[sessionId]?.teardown()?.value
                     guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
-                    let login = await self.loginEnvironment()
+                    let login = await self.resolveLoginEnvironment(refresh: false)
                     guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
-                    let proxies = self.resolveInheritedProxy(login.proxyEnvironment)
+                    let resolveProxy = self.makeProxyResolver(bypassCache: false)
                     nextId = try await Self.resumeAfterExit(
-                        host: host, sessionId: sessionId, request: resumeRequest, proxies: proxies
+                        host: host,
+                        sessionId: sessionId,
+                        request: resumeRequest,
+                        loginProxyEnv: login.proxyEnvironment,
+                        resolveProxy: resolveProxy
                     )
                     guard !Task.isCancelled, !self.isShutDown, self.host === host, self.startGeneration == generation else { return }
                     self.sessionStores.removeValue(forKey: sessionId)
@@ -1296,11 +1505,15 @@ public final class AppStore {
     }
 
     private nonisolated static func resumeAfterExit(
-        host: any AnulusHostHandleProtocol, sessionId: String, request: SessionRequestInput,
-        proxies: [String: String]
+        host: any AnulusHostHandleProtocol,
+        sessionId: String,
+        request: SessionRequestInput,
+        loginProxyEnv: [String: String],
+        resolveProxy: @escaping @Sendable ([String: String]) -> [String: String]
     ) async throws -> String {
         let inner = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
+            let proxies = resolveProxy(loginProxyEnv)
             try host.setInheritedProxyEnv(env: proxies)
             let deadline = ContinuousClock.now + .seconds(8)
             while true {
@@ -1625,12 +1838,20 @@ public final class AppStore {
         if let source, !source.belongsToHost(host) { return }
         self.choices = choices
         self.cachedExternalEditor = externalEditor
-        self.loadedConfigFingerprint = Self.readConfigDiskFingerprint(at: launchOptions.configPath)
         if let source {
             settingsWindowController.close(matching: source)
         }
+        let configPath = launchOptions.configPath
+        let generation = startGeneration
+        let expectedHost = host
         trackHostTask { [weak self] in
-            await self?.refreshOverview()
+            let fingerprint = await Task.detached(priority: .userInitiated) {
+                AppStore.readConfigDiskFingerprint(at: configPath)
+            }.value
+            guard let self, !Task.isCancelled, !self.isShutDown,
+                  self.startGeneration == generation, self.host === expectedHost else { return }
+            self.loadedConfigFingerprint = fingerprint
+            await self.refreshOverview()
         }
     }
 

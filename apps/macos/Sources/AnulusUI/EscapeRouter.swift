@@ -110,13 +110,34 @@ public struct ChatEscapeAnchor: NSViewRepresentable {
 
 @MainActor
 public final class ChatEscapeRouter: NSObject {
+    private final class MonitorToken: @unchecked Sendable {
+        let value: Any
+        init(_ value: Any) {
+            self.value = value
+        }
+    }
+
     private weak var store: AppStore?
     private weak var anchor: NSView?
-    private var eventMonitor: Any?
+    private nonisolated(unsafe) var eventMonitor: MonitorToken?
     private var trackingMenus: Set<ObjectIdentifier> = []
 
     public override init() {
         super.init()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        if let token = eventMonitor {
+            eventMonitor = nil
+            if Thread.isMainThread {
+                NSEvent.removeMonitor(token.value)
+            } else {
+                DispatchQueue.main.async {
+                    NSEvent.removeMonitor(token.value)
+                }
+            }
+        }
     }
 
     public func configure(store: AppStore) {
@@ -131,8 +152,10 @@ public final class ChatEscapeRouter: NSObject {
         if self.anchor === anchor, eventMonitor != nil { return }
         if eventMonitor != nil { uninstall() }
         self.anchor = anchor
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
             self?.route(event) == true ? nil : event
+        }) {
+            eventMonitor = MonitorToken(monitor)
         }
         let notifications = NotificationCenter.default
         notifications.addObserver(
@@ -150,7 +173,9 @@ public final class ChatEscapeRouter: NSObject {
     }
 
     public func uninstall() {
-        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        if let token = eventMonitor {
+            NSEvent.removeMonitor(token.value)
+        }
         eventMonitor = nil
         anchor = nil
         NotificationCenter.default.removeObserver(self)

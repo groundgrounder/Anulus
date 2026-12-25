@@ -629,6 +629,31 @@ public enum GovernanceClassifier {
     }
 }
 
+/// Scroll target identifier emitted when a new interactive user-input card arrives,
+/// guiding `SessionTimelineStreamView` to anchor the top of the card into view.
+public struct PendingUserInputScrollTarget: Equatable, Hashable, Sendable {
+    public let requestId: UInt64
+    public let token: UInt64
+
+    public nonisolated init(requestId: UInt64, token: UInt64) {
+        self.requestId = requestId
+        self.token = token
+    }
+
+    public nonisolated var scrollAnchorId: String {
+        Self.scrollAnchorId(for: requestId)
+    }
+
+    public nonisolated static func scrollAnchorId(for requestId: UInt64) -> String {
+        "anulus-user-input-top-\(requestId)"
+    }
+}
+
+struct PreparedSessionEvent: Sendable {
+    let event: HostSessionEventInfo
+    let preformattedToolOutput: String?
+}
+
 /// Manages the live protocol event stream, composer controls, approvals, queued turns,
 /// and cross-restart v1 transcript persistence for one Anulus session.
 @Observable
@@ -662,6 +687,7 @@ public final class SessionStore {
 
     public var forceScrollToBottomCounter: Int = 0
     public var softScrollToBottomCounter: Int = 0
+    public private(set) var pendingUserInputScrollTarget: PendingUserInputScrollTarget?
     public var focusInputCounter: Int = 0
 
     public var modelPopoverPresented: Bool = false
@@ -672,6 +698,9 @@ public final class SessionStore {
     private var stream: SessionEventStream?
     private(set) var pollTask: Task<Void, Never>?
     private var pollGeneration: UInt64 = 0
+    @ObservationIgnored private var isApplyingEventBatch = false
+    @ObservationIgnored private var batchNeedsSoftScroll = false
+    @ObservationIgnored private var userInputScrollToken: UInt64 = 0
     private var turnIndexById: [UInt64: UUID] = [:]
     private var appliedSubmittedTurnIds: Set<UInt64> = []
     private var completedTurnIds: Set<UInt64> = []
@@ -819,6 +848,27 @@ public final class SessionStore {
         return task
     }
 
+    nonisolated static func prepareEventBatch(_ events: [HostSessionEventInfo]) -> [PreparedSessionEvent] {
+        events.map { event in
+            if case let .toolUpdated(update) = event {
+                let formatted = Self.formatToolOutput(
+                    content: update.content,
+                    structuredContent: update.structuredContent
+                )
+                return PreparedSessionEvent(event: event, preformattedToolOutput: formatted)
+            }
+            return PreparedSessionEvent(event: event, preformattedToolOutput: nil)
+        }
+    }
+
+    private func requestSoftScroll() {
+        if isApplyingEventBatch {
+            batchNeedsSoftScroll = true
+        } else {
+            softScrollToBottomCounter += 1
+        }
+    }
+
     /// Loads saved local transcript, subscribes to live event stream, and starts background polling.
     public func attachIfNeeded() {
         guard pollTask == nil, !completedExitedAttach, let host else { return }
@@ -828,18 +878,20 @@ public final class SessionStore {
         let generation = pollGeneration
         let sid = sessionId
         pollTask = Task { [weak self] in
-            let bootstrap: (RestoredTranscriptPayload?, SessionEventStream, [UserInputRequestInfo])? = await Task.detached(priority: .userInitiated) {
-                let saved = try? host.loadSessionTranscript(sessionId: sid)
-                guard let stream = try? host.subscribeSessionEvents(sessionId: sid) else {
-                    return nil
-                }
-                let pendingInputs = (try? host.pendingUserInputs(sessionId: sid)) ?? []
-                let restored = saved.flatMap { raw -> RestoredTranscriptPayload? in
-                    guard !raw.isEmpty else { return nil }
-                    return Self.parseRestoredTranscript(raw)
-                }
-                return (restored, stream, pendingInputs)
-            }.value
+            let bootstrap: (RestoredTranscriptPayload?, SessionEventStream, [PreparedSessionEvent], [UserInputRequestInfo])? =
+                await Task.detached(priority: .userInitiated) {
+                    let saved = try? host.loadSessionTranscript(sessionId: sid)
+                    guard let stream = try? host.subscribeSessionEvents(sessionId: sid) else {
+                        return nil
+                    }
+                    let initialEvents = Self.prepareEventBatch(stream.initialEvents())
+                    let pendingInputs = (try? host.pendingUserInputs(sessionId: sid)) ?? []
+                    let restored = saved.flatMap { raw -> RestoredTranscriptPayload? in
+                        guard !raw.isEmpty else { return nil }
+                        return Self.parseRestoredTranscript(raw)
+                    }
+                    return (restored, stream, initialEvents, pendingInputs)
+                }.value
 
             defer {
                 bootstrap?.1.closeStream()
@@ -852,12 +904,12 @@ public final class SessionStore {
                 }
             }
             guard !Task.isCancelled, let self, !self.isTornDown,
-                  let (restored, stream, pendingInputs) = bootstrap else { return }
+                  let (restored, stream, initialEvents, pendingInputs) = bootstrap else { return }
             self.stream = stream
             if let restored, !self.restoredHistory {
                 _ = self.applyRestoredTranscript(restored)
             }
-            self.applyInitialEvents(stream.initialEvents(), pendingUserInputs: pendingInputs)
+            self.applyPreparedInitialEvents(initialEvents, pendingUserInputs: pendingInputs)
             if self.isReady {
                 await self.checkReplayedEntriesIfNeeded()
                 guard !Task.isCancelled, !self.isTornDown else { return }
@@ -865,14 +917,15 @@ public final class SessionStore {
             }
 
             while !Task.isCancelled && !self.isTornDown {
-                let batch = await Task.detached(priority: .userInitiated) {
-                    stream.pollEvents(timeoutMs: 60)
+                let (preparedEvents, disconnected) = await Task.detached(priority: .userInitiated) {
+                    let batch = stream.pollEvents(timeoutMs: 60)
+                    return (Self.prepareEventBatch(batch.events), batch.disconnected)
                 }.value
                 guard !Task.isCancelled, !self.isTornDown else { break }
-                for event in batch.events {
-                    self.applyEvent(event)
+                if !preparedEvents.isEmpty {
+                    self.applyPreparedEventBatch(preparedEvents)
                 }
-                if batch.disconnected { break }
+                if disconnected { break }
             }
         }
     }
@@ -907,6 +960,7 @@ public final class SessionStore {
         permissionMode = confirmedPermissionMode
         restoringControlsInFlight = false
         turnFinishedDuringControlRestore = false
+        pendingUserInputScrollTarget = nil
         userInputDrafts.removeAll()
 
         let activeStream = stream
@@ -1158,6 +1212,16 @@ public final class SessionStore {
         _ events: [HostSessionEventInfo],
         pendingUserInputs: [UserInputRequestInfo] = []
     ) {
+        applyPreparedInitialEvents(
+            events.map { PreparedSessionEvent(event: $0, preformattedToolOutput: nil) },
+            pendingUserInputs: pendingUserInputs
+        )
+    }
+
+    private func applyPreparedInitialEvents(
+        _ preparedEvents: [PreparedSessionEvent],
+        pendingUserInputs: [UserInputRequestInfo] = []
+    ) {
         struct Submission: Equatable {
             let origin: TurnOriginInfo
             let text: String
@@ -1178,8 +1242,8 @@ public final class SessionStore {
             }
             return (submission, reply)
         }
-        let backlog: [(id: UInt64, submission: Submission)] = events.compactMap { event in
-            guard case let .turnSubmitted(id, text, origin) = event else { return nil }
+        let backlog: [(id: UInt64, submission: Submission)] = preparedEvents.compactMap { item in
+            guard case let .turnSubmitted(id, text, origin) = item.event else { return nil }
             return (id, .init(origin: origin, text: text))
         }
         var duplicateApprovals: Set<UInt64> = []
@@ -1203,7 +1267,10 @@ public final class SessionStore {
             }
         }
         unfinishedRestoredTurns.removeAll()
-        for event in events {
+        var filteredEvents: [PreparedSessionEvent] = []
+        filteredEvents.reserveCapacity(preparedEvents.count + pendingUserInputs.count)
+        for item in preparedEvents {
+            let event = item.event
             if case let .approvalRequested(request) = event, completedTurnIds.contains(request.turnId) {
                 duplicateApprovals.insert(request.id)
                 continue
@@ -1214,7 +1281,7 @@ public final class SessionStore {
                 continue
             }
             if case let .userInputResolved(id, _) = event, duplicateUserInputs.contains(id) { continue }
-            applyEvent(event)
+            filteredEvents.append(item)
         }
         if !exited {
             for request in pendingUserInputs {
@@ -1223,12 +1290,46 @@ public final class SessionStore {
                       !completedTurnIds.contains(request.turnId) else {
                     continue
                 }
-                applyEvent(.userInputRequested(request: request))
+                filteredEvents.append(PreparedSessionEvent(
+                    event: .userInputRequested(request: request),
+                    preformattedToolOutput: nil
+                ))
             }
+        }
+        applyPreparedEventBatch(filteredEvents)
+    }
+
+    public func applyEventBatch(_ events: [HostSessionEventInfo]) {
+        applyPreparedEventBatch(events.map { PreparedSessionEvent(event: $0, preformattedToolOutput: nil) })
+    }
+
+    func applyPreparedEventBatch(_ preparedEvents: [PreparedSessionEvent]) {
+        guard !preparedEvents.isEmpty else { return }
+        let wasBatching = isApplyingEventBatch
+        isApplyingEventBatch = true
+        if !wasBatching {
+            batchNeedsSoftScroll = false
+        }
+        defer {
+            if !wasBatching {
+                let shouldScroll = batchNeedsSoftScroll
+                batchNeedsSoftScroll = false
+                isApplyingEventBatch = false
+                if shouldScroll {
+                    softScrollToBottomCounter += 1
+                }
+            }
+        }
+        for item in preparedEvents {
+            applyEvent(item.event, preformattedToolOutput: item.preformattedToolOutput)
         }
     }
 
     public func applyEvent(_ event: HostSessionEventInfo) {
+        applyEvent(event, preformattedToolOutput: nil)
+    }
+
+    private func applyEvent(_ event: HostSessionEventInfo, preformattedToolOutput: String?) {
         switch event {
         case let .queueUpdated(items):
             queuedUserTurns = items
@@ -1276,7 +1377,7 @@ public final class SessionStore {
             _ = ensureAssistantTurn(turnId: turnId)
             sessionState = .running
             onActivityStateChanged?()
-            softScrollToBottomCounter += 1
+            requestSoftScroll()
 
         case let .textDelta(turnId, itemId, text):
             guard !completedTurnIds.contains(turnId), !text.isEmpty else { return }
@@ -1284,7 +1385,7 @@ public final class SessionStore {
                 model.appendText(itemId: itemId, text: text)
             }
             markTranscriptDirty()
-            softScrollToBottomCounter += 1
+            requestSoftScroll()
 
         case let .thoughtDelta(turnId, itemId, text):
             guard !completedTurnIds.contains(turnId), !text.isEmpty else { return }
@@ -1292,7 +1393,7 @@ public final class SessionStore {
                 model.appendThought(itemId: itemId, text: text)
             }
             markTranscriptDirty()
-            softScrollToBottomCounter += 1
+            requestSoftScroll()
 
         case let .planUpdated(turnId, explanation, entries):
             guard !exited, latestTurnId.map({ turnId >= $0 }) ?? true else { return }
@@ -1306,7 +1407,7 @@ public final class SessionStore {
 
         case let .toolUpdated(update):
             guard !completedTurnIds.contains(update.turnId) else { return }
-            let formattedOutput = Self.formatToolOutput(
+            let formattedOutput = preformattedToolOutput ?? Self.formatToolOutput(
                 content: update.content,
                 structuredContent: update.structuredContent
             )
@@ -1314,7 +1415,7 @@ public final class SessionStore {
                 model.updateTool(update, output: formattedOutput)
             }
             markTranscriptDirty()
-            softScrollToBottomCounter += 1
+            requestSoftScroll()
 
         case let .approvalRequested(request):
             let rawTitle = request.title?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1345,7 +1446,7 @@ public final class SessionStore {
                     model.appendBlock(.approval(row))
                 }
             }
-            softScrollToBottomCounter += 1
+            requestSoftScroll()
 
         case let .approvalResolved(id, disposition):
             if let hidden = hiddenAutoApprovals.removeValue(forKey: id) {
@@ -1358,7 +1459,7 @@ public final class SessionStore {
                     }
                     markTranscriptDirty()
                     enqueueTranscriptWrite()
-                    softScrollToBottomCounter += 1
+                    requestSoftScroll()
                 }
                 return
             }
@@ -1397,11 +1498,19 @@ public final class SessionStore {
                     model.appendBlock(.userInput(row))
                 }
             }
-            softScrollToBottomCounter += 1
+            userInputScrollToken &+= 1
+            pendingUserInputScrollTarget = PendingUserInputScrollTarget(
+                requestId: request.id,
+                token: userInputScrollToken
+            )
+            batchNeedsSoftScroll = false
 
         case let .userInputResolved(id, disposition):
             resolvedUserInputIds.insert(id)
             userInputDrafts.removeValue(forKey: id)
+            if pendingUserInputScrollTarget?.requestId == id {
+                pendingUserInputScrollTarget = nil
+            }
             for idx in timeline.indices {
                 guard case var .assistant(model) = timeline[idx],
                       let inputIndex = model.userInputIndex(id) else {
@@ -1483,7 +1592,7 @@ public final class SessionStore {
             }
             markTranscriptDirty()
             enqueueTranscriptWrite()
-            softScrollToBottomCounter += 1
+            requestSoftScroll()
 
         case let .error(code, stage, _, detail):
             let localized = ErrorLocalizer.localizeProtocolError(code: code, stage: stage, detail: detail)
@@ -1520,6 +1629,7 @@ public final class SessionStore {
     }
 
     private func markExited(code: Int32?, signal: Int32?, requested: Bool) {
+        pendingUserInputScrollTarget = nil
         userInputDrafts.removeAll()
         for idx in timeline.indices {
             if case var .assistant(model) = timeline[idx] {
