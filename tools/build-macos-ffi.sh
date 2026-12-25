@@ -29,11 +29,28 @@ unset RUSTFLAGS
 
 # Keep the archive and the executable at known paths for the Swift package.
 cargo build --release --locked --target-dir target -p anulus-ffi -p anulus-cli
+
+bindgen_tmp="$(mktemp -d "${TMPDIR:-/tmp}/anulus-bindgen.XXXXXX")"
+trap 'rm -rf -- "$bindgen_tmp"' EXIT
+
 cargo run --release --locked --target-dir target -p anulus-ffi --features bindgen --bin anulus-bindgen -- generate \
   --library target/release/libanulus_ffi.dylib --language swift \
-  --config crates/anulus-ffi/uniffi.toml --out-dir apps/apple/Generated/bindings
+  --config crates/anulus-ffi/uniffi.toml --out-dir "$bindgen_tmp"
 
-mkdir -p apps/apple/Generated/{AnulusCore,AnulusFFI}
-cp apps/apple/Generated/bindings/AnulusCore.swift apps/apple/Generated/AnulusCore/
-cp apps/apple/Generated/bindings/AnulusFFI.h apps/apple/Generated/AnulusFFI/
-cp apps/apple/Generated/bindings/AnulusFFI.modulemap apps/apple/Generated/AnulusFFI/module.modulemap
+rm -rf apps/apple/Generated/bindings
+mkdir -p apps/apple/Generated/AnulusCore apps/apple/Generated/AnulusFFI
+
+update_if_changed() {
+  local src="$1"
+  local dst="$2"
+  if [[ -f "$dst" ]] && cmp -s "$src" "$dst"; then
+    return 0
+  fi
+  local tmp_dst="${dst}.tmp.$$"
+  cp "$src" "$tmp_dst"
+  mv -f "$tmp_dst" "$dst"
+}
+
+update_if_changed "$bindgen_tmp/AnulusCore.swift" apps/apple/Generated/AnulusCore/AnulusCore.swift
+update_if_changed "$bindgen_tmp/AnulusFFI.h" apps/apple/Generated/AnulusFFI/AnulusFFI.h
+update_if_changed "$bindgen_tmp/AnulusFFI.modulemap" apps/apple/Generated/AnulusFFI/module.modulemap
