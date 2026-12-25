@@ -22,7 +22,7 @@
       '';
       package = name: binary: extra: pkgs.rustPlatform.buildRustPackage ({
         pname = name;
-        version = "0.3.0";
+        version = "0.4.0";
         src = self;
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" name ];
@@ -62,7 +62,7 @@
           meta.priority = 6;
           nativeBuildInputs = with pkgs; [ pkg-config wrapGAppsHook4 makeShellWrapper ];
           buildInputs = desktop;
-          nativeCheckInputs = with pkgs; [ xvfb xvfb-run dbus git ];
+          nativeCheckInputs = with pkgs; [ xvfb xvfb-run dbus git python3 ];
           env.GDK_PIXBUF_MODULE_FILE = "${pixbufLoaders}";
           dontWrapGApps = true;
           preCheck = ''

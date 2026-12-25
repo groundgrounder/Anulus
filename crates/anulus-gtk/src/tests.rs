@@ -27316,7 +27316,7 @@ fn xvfb_async_teardown_and_generation_guards_block_stale_callbacks() {
                     cfg,
                     HostOptions::new(
                         "teardown-guard-host",
-                        PathBuf::from("/usr/bin/false"),
+                        PathBuf::from("/bin/sh"),
                         repo_root.join("workflow/skills"),
                     ),
                 )
@@ -27907,7 +27907,7 @@ fn anl_lnx_19_xvfb_idle_session_zero_wakeups_and_lazy_history() {
                 cfg,
                 HostOptions::new(
                     "zero-hz-host",
-                    PathBuf::from("/usr/bin/false"),
+                    PathBuf::from("/bin/sh"),
                     repo_root.join("workflow/skills"),
                 ),
             )

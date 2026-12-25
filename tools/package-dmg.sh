@@ -79,6 +79,8 @@ check_app() {
   check_binary "$1/Contents/Helpers/anulus"
   test -s "$1/Contents/Resources/LICENSE"
   test -s "$1/Contents/Resources/workflow/skills/level2-core/SKILL.md"
+  test -s "$1/Contents/Resources/workflow/roles/level1.md"
+  test -s "$1/Contents/Resources/workflow/manifest.yaml"
   test -s "$1/Contents/Resources/workflow/protocol.md"
   codesign --verify --deep --strict "$1"
 }

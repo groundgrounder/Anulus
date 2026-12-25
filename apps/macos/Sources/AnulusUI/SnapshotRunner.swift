@@ -390,7 +390,7 @@ public enum SnapshotRunner {
             atomically: true,
             encoding: .utf8
         )
-        try? "export const version = \"0.3.0\";\n".write(
+        try? "export const version = \"0.4.0\";\n".write(
             to: wsApp.appending(path: "release-notes.md"),
             atomically: true,
             encoding: .utf8
@@ -437,7 +437,7 @@ public enum SnapshotRunner {
         try? busContent.write(to: busFile, atomically: true, encoding: .utf8)
         let verifyBusFile = wsVerifyWorktree.appending(path: "bus_transport.rs")
         try? busContent.write(to: verifyBusFile, atomically: true, encoding: .utf8)
-        try? "[package]\nname = \"anulus-core\"\nversion = \"0.3.0\"\n"
+        try? "[package]\nname = \"anulus-core\"\nversion = \"0.4.0\"\n"
             .write(to: wsVerifyWorktree.appending(path: "Cargo.toml"), atomically: true, encoding: .utf8)
 
         let models: [ModelOptionInfo] = [

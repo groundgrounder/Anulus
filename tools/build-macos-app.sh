@@ -128,11 +128,20 @@ fi
 chmod 755 "$macos_dir/Anulus"
 
 cp "$helper_bin" "$helpers_dir/anulus"
+if [[ "$config" == release ]]; then
+  strip -x "$helpers_dir/anulus"
+fi
 chmod 755 "$helpers_dir/anulus"
 
 cp -R "$repo_root/workflow/skills" "$res_dir/workflow/skills"
+cp -R "$repo_root/workflow/roles" "$res_dir/workflow/roles"
+cp "$repo_root/workflow/manifest.yaml" "$res_dir/workflow/manifest.yaml"
 cp "$repo_root/workflow/protocol.md" "$res_dir/workflow/protocol.md"
 cp "$repo_root/LICENSE" "$res_dir/LICENSE"
+test -s "$res_dir/workflow/skills/level2-core/SKILL.md"
+test -s "$res_dir/workflow/roles/level1.md"
+test -s "$res_dir/workflow/manifest.yaml"
+test -s "$res_dir/workflow/protocol.md"
 test -s "$res_dir/LICENSE"
 
 xcrun xcstringstool compile apps/macos/Localizable.xcstrings \
@@ -161,22 +170,29 @@ codesign --force --deep --sign - "$staged_app"
 codesign --verify --deep --strict "$staged_app"
 
 if [[ "$config" == release ]]; then
-  python3 -B - "$macos_dir/Anulus" "$res_dir" <<'PYTHON'
+  python3 -B - "$macos_dir/Anulus" "$helpers_dir/anulus" "$res_dir" <<'PYTHON'
 from pathlib import Path
 import subprocess
 import sys
 
 binary = Path(sys.argv[1])
-res_dir = Path(sys.argv[2])
+helper = Path(sys.argv[2])
+res_dir = Path(sys.argv[3])
 
 otool_out = subprocess.check_output(["otool", "-L", str(binary)], text=True)
 if "ScreenCaptureKit" in otool_out:
     raise SystemExit("Release binary must not link ScreenCaptureKit")
 
-strings_out = subprocess.check_output(["strings", str(binary)], text=True, errors="ignore")
+strings_out = subprocess.check_output(["strings", "-a", str(binary)], text=True, errors="ignore")
 for forbidden in ("--snapshot", "--inspect-scene", "SnapshotRunner"):
     if forbidden in strings_out:
         raise SystemExit(f"Release binary must not contain debug marker: {forbidden}")
+if "/Users/" in strings_out:
+    raise SystemExit(f"Local path found in {binary}")
+
+helper_strings = subprocess.check_output(["strings", "-a", str(helper)], text=True, errors="ignore")
+if "/Users/" in helper_strings:
+    raise SystemExit(f"Local path found in {helper}")
 
 if (res_dir / "DebugShowcase.json").exists():
     raise SystemExit("Release bundle must not include DebugShowcase.json")

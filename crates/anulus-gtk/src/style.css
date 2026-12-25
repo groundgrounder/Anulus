@@ -1471,6 +1471,11 @@ menubutton.settings-add-btn > button {
   font-weight: 600;
 }
 
+row.settings-engine-row box.header,
+row.settings-route-row box.header {
+  min-height: 54px;
+}
+
 row.settings-engine-row.settings-engine-selected {
   background-color: alpha(@accent_bg_color, 0.13);
 }

@@ -25,13 +25,13 @@ Follow these four steps to send your first message:
 
 1. **Prepare a CLI tool.** Anulus does not bundle models or API keys. Install and sign in to at least one supported official CLI in your terminal first (for example Codex, Claude Code / `claude-agent-acp`, OpenCode, or Gemini CLI).
 
-2. **Install Anulus.** Packages for `v0.3.0` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases) (six assets):
-   - `Anulus-0.3.0-arm64.dmg`
-   - `anulus-cli-0.3.0-arm64.tar.gz`
-   - `anulus-linux_0.3.0_amd64.deb`
-   - `anulus-linux-0.3.0-1.x86_64.rpm`
-   - `anulus-linux-0.3.0-x86_64-linux.tar.gz`
-   - `anulus-cli-0.3.0-x86_64-linux.tar.gz`
+2. **Install Anulus.** Packages for `v0.4.0` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases), including six assets:
+   - `Anulus-0.4.0-arm64.dmg`
+   - `anulus-cli-0.4.0-arm64.tar.gz`
+   - `anulus-linux_0.4.0_amd64.deb`
+   - `anulus-linux-0.4.0-1.x86_64.rpm`
+   - `anulus-linux-0.4.0-x86_64-linux.tar.gz`
+   - `anulus-cli-0.4.0-x86_64-linux.tar.gz`
 
    On **macOS** (26.0+, Apple silicon), release builds use ad-hoc signing. After dragging `Anulus.app` into `/Applications`, clear the quarantine attribute before first launch:
 

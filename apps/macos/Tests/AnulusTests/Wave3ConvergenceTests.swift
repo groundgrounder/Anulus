@@ -421,12 +421,12 @@ struct Wave3ConvergenceTests {
             "CFBundleIdentifier": "org.anulus.test.blank",
             "CFBundleShortVersionString": "   ",
         ])
-        #expect(AnulusAppDelegate.resolveApplicationVersion(bundle: blank) == "0.3.0")
+        #expect(AnulusAppDelegate.resolveApplicationVersion(bundle: blank) == "0.4.0")
 
         let missing = try makeBundle(name: "Missing", infoPlist: [
             "CFBundleIdentifier": "org.anulus.test.missing",
         ])
-        #expect(AnulusAppDelegate.resolveApplicationVersion(bundle: missing) == "0.3.0")
+        #expect(AnulusAppDelegate.resolveApplicationVersion(bundle: missing) == "0.4.0")
     }
 
     // MARK: - Accessibility Tree Helpers

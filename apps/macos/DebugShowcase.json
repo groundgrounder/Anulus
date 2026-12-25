@@ -12,8 +12,8 @@
     "zh-Hans": "会话核对"
   },
   "showcase.doc.markdown": {
-    "en": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: Three-Pane Native\n---\n\n## Native Rendering Engine\n\n> [!TIP]\n> Both center timeline and inspector preview share one Core Text and Core Graphics pipeline.\n\n| Pane | Responsibility | Status |\n| :--- | :---: | ---: |\n| Left | Workspace tiers & batches | Ready |\n| Center | Frameless conversation | Active |\n| Right | Preview & source editor | Ready |\n\n```mermaid\nmindmap\n  root((Anulus UI))\n    Timeline\n      Rich Text\n      Callout\n    Inspector\n      Mermaid 22\n      Source Editor\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```",
-    "zh-Hans": "---\nstage: v0.3.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: 原生三栏\n---\n\n## 原生渲染引擎\n\n> [!TIP]\n> 中栏对话流与右栏预览共享同一套 Core Text 排版与 Core Graphics 绘图管线。\n\n| 分栏 | 职责 | 状态 |\n| :--- | :---: | ---: |\n| 左栏 | 工作区层级与批次 | 就绪 |\n| 中栏 | 无边框对话流 | 运行中 |\n| 右栏 | 预览与源码编辑 | 就绪 |\n\n```mermaid\nmindmap\n  root((Anulus 界面))\n    对话流\n      富文本\n      提示卡\n    检视区\n      Mermaid 22 类\n      源码编辑\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```"
+    "en": "---\nstage: v0.4.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: Three-Pane Native\n---\n\n## Native Rendering Engine\n\n> [!TIP]\n> Both center timeline and inspector preview share one Core Text and Core Graphics pipeline.\n\n| Pane | Responsibility | Status |\n| :--- | :---: | ---: |\n| Left | Workspace tiers & batches | Ready |\n| Center | Frameless conversation | Active |\n| Right | Preview & source editor | Ready |\n\n```mermaid\nmindmap\n  root((Anulus UI))\n    Timeline\n      Rich Text\n      Callout\n    Inspector\n      Mermaid 22\n      Source Editor\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```",
+    "zh-Hans": "---\nstage: v0.4.0\nshell: SwiftUI + AppKit + UniFFI\nlayout: 原生三栏\n---\n\n## 原生渲染引擎\n\n> [!TIP]\n> 中栏对话流与右栏预览共享同一套 Core Text 排版与 Core Graphics 绘图管线。\n\n| 分栏 | 职责 | 状态 |\n| :--- | :---: | ---: |\n| 左栏 | 工作区层级与批次 | 就绪 |\n| 中栏 | 无边框对话流 | 运行中 |\n| 右栏 | 预览与源码编辑 | 就绪 |\n\n```mermaid\nmindmap\n  root((Anulus 界面))\n    对话流\n      富文本\n      提示卡\n    检视区\n      Mermaid 22 类\n      源码编辑\n```\n\n```rust\npub fn retry_connect(ok: bool) -> bool {\n    ok\n}\n```"
   },
   "showcase.effort.high": {
     "en": "High",
@@ -168,8 +168,8 @@
     "zh-Hans": "总览会话"
   },
   "showcase.session.l2": {
-    "en": "v0.3.0 Mainline Plan",
-    "zh-Hans": "v0.3.0 主线规划"
+    "en": "v0.4.0 Mainline Plan",
+    "zh-Hans": "v0.4.0 主线规划"
   },
   "showcase.session.l3_manual": {
     "en": "Manual · Profiling",

@@ -147,6 +147,13 @@ struct Record {
 
 impl HistoryStore {
     pub(crate) fn open(root: PathBuf) -> Result<Self> {
+        Self::open_with_writer(root, write_meta)
+    }
+
+    fn open_with_writer(
+        root: PathBuf,
+        mut write_meta_fn: impl FnMut(&Path, &SessionHistoryEntry) -> Result<()>,
+    ) -> Result<Self> {
         DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -178,7 +185,7 @@ impl HistoryStore {
             entry.has_transcript = regular_file(&directory.join("transcript.json"));
             if entry.status == HistorySessionStatus::Running {
                 entry.status = HistorySessionStatus::Interrupted;
-                if let Err(error) = write_meta(&directory, &entry) {
+                if let Err(error) = write_meta_fn(&directory, &entry) {
                     startup_diagnostics.insert(
                         format!("history:{id}"),
                         format!("skipped history session {id}: {error}"),
@@ -860,12 +867,55 @@ mod tests {
 
         let ro_dir = root.path().join("sessions/readonly");
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
-
-        let reopened = HistoryStore::open(root.path().into());
+        // Root containers with CAP_DAC_OVERRIDE can still create files inside 0o500 directories.
+        let bypasses_dir_mode = tempfile::NamedTempFile::new_in(&ro_dir).is_ok();
+        let reopened = if bypasses_dir_mode {
+            None
+        } else {
+            Some(HistoryStore::open(root.path().into()))
+        };
         fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let reopened =
-            reopened.expect("single unwritable session must not fail HistoryStore::open");
+        if let Some(reopened) = reopened {
+            let reopened =
+                reopened.expect("single unwritable session must not fail HistoryStore::open");
+            let ids: Vec<_> = reopened
+                .list(None)
+                .into_iter()
+                .map(|item| (item.session_id, item.status))
+                .collect();
+            assert_eq!(
+                ids,
+                vec![("healthy".into(), HistorySessionStatus::Interrupted)]
+            );
+            let diags = reopened.take_startup_diagnostics();
+            assert!(
+                diags.contains_key("history:readonly"),
+                "expected startup diagnostic for unwritable session: {diags:?}"
+            );
+        }
+
+        // Always verify the skip-and-diagnose contract via writer injection (including root).
+        let injected_root = tempfile::tempdir().unwrap();
+        let injected_store = HistoryStore::open(injected_root.path().into()).unwrap();
+        for id in ["healthy", "readonly"] {
+            injected_store
+                .start(entry(id, "first", ProtocolKind::Acp), false)
+                .unwrap();
+            injected_store.ready(id, format!("ext-{id}"), None).unwrap();
+        }
+        drop(injected_store);
+
+        let reopened = HistoryStore::open_with_writer(injected_root.path().into(), |dir, item| {
+            if item.session_id == "readonly" {
+                return Err(operation(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected write failure",
+                )));
+            }
+            write_meta(dir, item)
+        })
+        .expect("single unwritable session must not fail HistoryStore::open_with_writer");
         let ids: Vec<_> = reopened
             .list(None)
             .into_iter()

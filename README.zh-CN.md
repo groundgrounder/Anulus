@@ -23,15 +23,15 @@ Anulus 是一个面向本机 CLI Agent 的原生桌面与终端宿主（支持 m
 
 按以下 4 步即可发出第一条消息：
 
-1. **准备一个 CLI 工具。** Anulus 本身不内置模型或 API 密钥。请先在终端安装并登录至少一个支持的官方 CLI 工具（例如 Codex、Claude Code / `claude-agent-acp`、OpenCode 或 Gemini CLI）。
+1. **准备一个 CLI 工具**。 Anulus 本身不内置模型或 API 密钥。请先在终端安装并登录至少一个支持的官方 CLI 工具（例如 Codex、Claude Code / `claude-agent-acp`、OpenCode 或 Gemini CLI）。
 
-2. **安装 Anulus。** 公开版本 `v0.3.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
-   - `Anulus-0.3.0-arm64.dmg`
-   - `anulus-cli-0.3.0-arm64.tar.gz`
-   - `anulus-linux_0.3.0_amd64.deb`
-   - `anulus-linux-0.3.0-1.x86_64.rpm`
-   - `anulus-linux-0.3.0-x86_64-linux.tar.gz`
-   - `anulus-cli-0.3.0-x86_64-linux.tar.gz`
+2. **安装 Anulus**。 公开版本 `v0.4.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
+   - `Anulus-0.4.0-arm64.dmg`
+   - `anulus-cli-0.4.0-arm64.tar.gz`
+   - `anulus-linux_0.4.0_amd64.deb`
+   - `anulus-linux-0.4.0-1.x86_64.rpm`
+   - `anulus-linux-0.4.0-x86_64-linux.tar.gz`
+   - `anulus-cli-0.4.0-x86_64-linux.tar.gz`
 
    **macOS**（要求 macOS 26.0+ 及 Apple 芯片）发布包采用 ad-hoc 签名；将 `Anulus.app` 拖入 `/Applications` 后，首次启动前执行以下命令放行：
 
@@ -46,9 +46,9 @@ Anulus 是一个面向本机 CLI Agent 的原生桌面与终端宿主（支持 m
    nix profile add github:groundgrounder/Anulus
    ```
 
-3. **首次启动并添加工具（图形界面）。** 若 `~/.config/anulus/config.toml` 尚不存在，启动 Anulus 会直接进入欢迎引导页（也可通过 `--config` 或 `$XDG_CONFIG_HOME/anulus/config.toml` 指定其他路径，macOS 同时支持 `ANULUS_CONFIG`）。选择或保留默认工作目录（`~/anulus-workspace`），点击 **「开始使用」**；应用会自动写入包含 `home_mode = "native"`（继承本机现有 CLI 登录态）和 `[level1]` 的默认 `~/.config/anulus/config.toml`，就地重载宿主并自动打开 **「设置 → 工具」**。从 **「本机已安装」** 列表直接添加已检测到的工具（或点击 `+` 从 13 项内置预设中选择），点击 **「测试连接」** 确认启动 `initialize` 握手后，点击 **「保存」** 即时热生效。
+3. **首次启动并添加工具（图形界面）**。 若 `~/.config/anulus/config.toml` 尚不存在，启动 Anulus 会直接进入欢迎引导页（也可通过 `--config` 或 `$XDG_CONFIG_HOME/anulus/config.toml` 指定其他路径，macOS 同时支持 `ANULUS_CONFIG`）。选择或保留默认工作目录（`~/anulus-workspace`），点击 **「开始使用」**；应用会自动写入包含 `home_mode = "native"`（继承本机现有 CLI 登录态）和 `[level1]` 的默认 `~/.config/anulus/config.toml`，就地重载宿主并自动打开 **「设置 → 工具」**。从 **「本机已安装」** 列表直接添加已检测到的工具（或点击 `+` 从 13 项内置预设中选择），点击 **「测试连接」** 确认启动 `initialize` 握手后，点击 **「保存」** 即时热生效。
 
-4. **发出第一条消息。** 回到主窗口点击 **「新建会话」**，选定工作区和工具即可开始对话，在文件预览区查看或编辑文件，并处理行内审批与提问。日常单会话无需配置三层工作区；需要多项目规划、任务派发和独立验收时，再到 **「设置 → 工作区」** 和 **「设置 → 路由」** 添加二级/三级目录与 `general` / `verify` 路由，或在一级工作区新建会话，让 Agent 结合内置 [Workflow v2](workflow/README.md) 引导初始化项目目录与 `plan.yaml`。
+4. **发出第一条消息**。 回到主窗口点击 **「新建会话」**，选定工作区和工具即可开始对话，在文件预览区查看或编辑文件，并处理行内审批与提问。日常单会话无需配置三层工作区；需要多项目规划、任务派发和独立验收时，再到 **「设置 → 工作区」** 和 **「设置 → 路由」** 添加二级/三级目录与 `general` / `verify` 路由，或在一级工作区新建会话，让 Agent 结合内置 [Workflow v2](workflow/README.md) 引导初始化项目目录与 `plan.yaml`。
 
 <details>
 <summary>终端 / 手动配置（可选）</summary>

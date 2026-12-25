@@ -313,6 +313,22 @@ fn find_first_descendant<T: IsA<gtk4::Widget>>(root: &gtk4::Widget) -> Option<T>
     None
 }
 
+fn stabilize_single_line_action_row(row: &adw::ActionRow) {
+    fn visit(widget: &gtk4::Widget) {
+        if let Ok(label) = widget.clone().downcast::<gtk4::Label>() {
+            label.set_wrap(false);
+            label.set_single_line_mode(true);
+        }
+        let mut child = widget.first_child();
+        while let Some(next) = child {
+            visit(&next);
+            child = next.next_sibling();
+        }
+    }
+    row.set_title_lines(1);
+    visit(row.upcast_ref());
+}
+
 fn build_preferences_page(tab: SettingsTab, max_clamp_width: i32) -> adw::PreferencesPage {
     let page = adw::PreferencesPage::builder()
         .name(tab.as_name())
@@ -2232,8 +2248,10 @@ impl SettingsController {
                 .title(text(Key::SettingsEmptyConfigured))
                 .activatable(false)
                 .use_markup(false)
+                .title_lines(1)
                 .build();
             empty.add_css_class("dim-label");
+            stabilize_single_line_action_row(&empty);
             self.configured_list.append(&empty);
             return;
         }
@@ -2248,6 +2266,7 @@ impl SettingsController {
                 .subtitle(draft.subtitle())
                 .activatable(true)
                 .use_markup(false)
+                .title_lines(1)
                 .subtitle_lines(1)
                 .build();
             row.add_css_class("settings-engine-row");
@@ -2288,6 +2307,7 @@ impl SettingsController {
                 }
             ));
             row.add_suffix(&remove_btn);
+            stabilize_single_line_action_row(&row);
 
             row.connect_activated(glib::clone!(
                 #[weak(rename_to = this)]
@@ -2343,6 +2363,7 @@ impl SettingsController {
                 .subtitle(&subtitle)
                 .activatable(false)
                 .use_markup(false)
+                .title_lines(1)
                 .subtitle_lines(1)
                 .build();
             let add_btn = gtk4::Button::with_label(text(Key::SettingsAddBtn));
@@ -2356,6 +2377,7 @@ impl SettingsController {
                 }
             ));
             row.add_suffix(&add_btn);
+            stabilize_single_line_action_row(&row);
             self.discovered_list.append(&row);
         }
     }
@@ -3318,7 +3340,8 @@ impl SettingsController {
             let mut builder = adw::ActionRow::builder()
                 .title(&title_text)
                 .activatable(true)
-                .use_markup(false);
+                .use_markup(false)
+                .title_lines(1);
             if let Some(desc) = profile.display_description() {
                 builder = builder.subtitle(&desc).subtitle_lines(1);
             }
@@ -3332,6 +3355,7 @@ impl SettingsController {
             count_badge.add_css_class("numeric");
             count_badge.set_valign(gtk4::Align::Center);
             row.add_suffix(&count_badge);
+            stabilize_single_line_action_row(&row);
             row.connect_activated(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
