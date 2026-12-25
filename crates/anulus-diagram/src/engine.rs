@@ -11,16 +11,50 @@ use crate::{
 use std::path::PathBuf;
 use std::sync::Mutex;
 
+const DEFAULT_RENDER_WIDTH: f64 = 960.0;
+const MIN_RENDER_WIDTH: f64 = 120.0;
+const MAX_RENDER_WIDTH: f64 = 16_384.0;
+const MAX_MERMAID_SOURCE_BYTES: usize = 256 * 1024;
+const MAX_DOCUMENT_MERMAID_BLOCKS: usize = 64;
+const MAX_CACHED_DOCUMENT_BYTES: usize = 512 * 1024;
+
 struct EngineState {
     fonts: SystemFonts,
     source: String,
     mmd: bool,
+    truncated_blocks: bool,
     diagrams: Vec<Result<Diagram, DiagramError>>,
 }
 
 /// Long-lived, thread-safe Mermaid layout engine with pre-warmed font metrics and parse caching.
 pub struct DiagramEngine {
     state: Mutex<EngineState>,
+}
+
+fn sanitize_width(width: f64) -> f64 {
+    if width.is_finite() {
+        width.clamp(MIN_RENDER_WIDTH, MAX_RENDER_WIDTH)
+    } else {
+        DEFAULT_RENDER_WIDTH
+    }
+}
+
+fn parse_bounded_source(source: &str) -> Result<Diagram, DiagramError> {
+    if source.len() > MAX_MERMAID_SOURCE_BYTES {
+        return Err(DiagramError::Engine {
+            kind: "source_too_large".into(),
+        });
+    }
+    parse_diagram_at(source, 0)
+}
+
+fn parse_bounded_block(block: &MermaidBlock<'_>) -> Result<Diagram, DiagramError> {
+    if block.source.len() > MAX_MERMAID_SOURCE_BYTES {
+        return Err(DiagramError::Engine {
+            kind: "source_too_large".into(),
+        });
+    }
+    block.parse_diagram()
 }
 
 impl DiagramEngine {
@@ -49,6 +83,7 @@ impl DiagramEngine {
                 fonts,
                 source: String::new(),
                 mmd: false,
+                truncated_blocks: false,
                 diagrams: Vec::new(),
             }),
         }
@@ -74,32 +109,82 @@ impl DiagramEngine {
         let mut state = self.state.lock().map_err(|_| DiagramError::Engine {
             kind: "poisoned".into(),
         })?;
-        if state.source != source || state.mmd != mmd || state.diagrams.is_empty() {
-            state.diagrams = if mmd {
-                vec![parse_diagram_at(source, 0)]
-            } else {
-                mermaid_blocks(source)
-                    .into_iter()
-                    .map(|block| block.parse_diagram())
-                    .collect()
-            };
-            state.source.clear();
-            state.source.push_str(source);
-            state.mmd = mmd;
-        }
 
-        let diagram = block_ordinal
-            .checked_sub(1)
-            .and_then(|index| state.diagrams.get(index))
-            .ok_or(DiagramError::MissingBlock {
-                requested: block_ordinal,
-            })?
-            .as_ref()
-            .map_err(Clone::clone)?
-            .clone();
+        let diagram = if mmd {
+            if block_ordinal != 1 {
+                return Err(DiagramError::MissingBlock {
+                    requested: block_ordinal,
+                });
+            }
+            if source.len() > MAX_MERMAID_SOURCE_BYTES {
+                return Err(DiagramError::Engine {
+                    kind: "source_too_large".into(),
+                });
+            }
+            if state.source != source || !state.mmd || state.diagrams.is_empty() {
+                state.diagrams = vec![parse_bounded_source(source)];
+                state.source.clear();
+                state.source.push_str(source);
+                state.mmd = true;
+                state.truncated_blocks = false;
+            }
+            state.diagrams[0].as_ref().map_err(Clone::clone)?.clone()
+        } else if source.len() > MAX_CACHED_DOCUMENT_BYTES {
+            // 超大外层 Markdown 不长期驻留整份原文副本，按需只解析本次请求的单个块。
+            if !state.source.is_empty() || !state.diagrams.is_empty() {
+                state.source = String::new();
+                state.diagrams.clear();
+                state.truncated_blocks = false;
+            }
+            let blocks = mermaid_blocks(source);
+            if block_ordinal > MAX_DOCUMENT_MERMAID_BLOCKS {
+                if blocks.len() > MAX_DOCUMENT_MERMAID_BLOCKS {
+                    return Err(DiagramError::Engine {
+                        kind: "too_many_blocks".into(),
+                    });
+                }
+                return Err(DiagramError::MissingBlock {
+                    requested: block_ordinal,
+                });
+            }
+            let block = block_ordinal
+                .checked_sub(1)
+                .and_then(|index| blocks.get(index))
+                .ok_or(DiagramError::MissingBlock {
+                    requested: block_ordinal,
+                })?;
+            parse_bounded_block(block)?
+        } else {
+            if state.source != source || state.mmd || state.diagrams.is_empty() {
+                let blocks = mermaid_blocks(source);
+                state.truncated_blocks = blocks.len() > MAX_DOCUMENT_MERMAID_BLOCKS;
+                state.diagrams = blocks
+                    .into_iter()
+                    .take(MAX_DOCUMENT_MERMAID_BLOCKS)
+                    .map(|block| parse_bounded_block(&block))
+                    .collect();
+                state.source.clear();
+                state.source.push_str(source);
+                state.mmd = false;
+            }
+            if block_ordinal > MAX_DOCUMENT_MERMAID_BLOCKS && state.truncated_blocks {
+                return Err(DiagramError::Engine {
+                    kind: "too_many_blocks".into(),
+                });
+            }
+            block_ordinal
+                .checked_sub(1)
+                .and_then(|index| state.diagrams.get(index))
+                .ok_or(DiagramError::MissingBlock {
+                    requested: block_ordinal,
+                })?
+                .as_ref()
+                .map_err(Clone::clone)?
+                .clone()
+        };
 
         let options = LayoutOptions {
-            width: width.max(120.0),
+            width: sanitize_width(width),
             theme,
             collapsed: collapsed.iter().cloned().collect(),
             previous: None,
@@ -146,5 +231,31 @@ impl DiagramEngine {
     ) -> Result<String, DiagramError> {
         self.render_block(source, mmd, block_ordinal, width, theme, collapsed)
             .map(|scene| scene.to_svg())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_markdown_document_is_not_retained_in_engine_cache() {
+        let engine = DiagramEngine::new().expect("initialize diagram engine");
+        let mut large_md = String::with_capacity(MAX_CACHED_DOCUMENT_BYTES + 4096);
+        large_md.push_str("# Large Doc\n\n");
+        large_md.push_str(&"a".repeat(MAX_CACHED_DOCUMENT_BYTES + 1024));
+        large_md.push_str("\n\n```mermaid\nflowchart LR\n  A[One] --> B[Two]\n```\n");
+
+        let scene = engine
+            .render_block(&large_md, false, 1, 640.0, Theme::Light, &[])
+            .expect("large markdown block should render without retaining full document");
+        assert!(scene.width > 0.0 && scene.height > 0.0);
+
+        let state = engine.state.lock().unwrap();
+        assert!(
+            state.source.is_empty(),
+            "oversized markdown document must not be cached in EngineState"
+        );
+        assert!(state.diagrams.is_empty());
     }
 }

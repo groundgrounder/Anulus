@@ -242,15 +242,17 @@ fn single_width(text: &str, fonts: &mut dyn FontMetrics) -> f64 {
         .fold(0.0, f64::max)
 }
 
-fn row_cols(row: &SequenceRow) -> Option<Vec<usize>> {
+fn row_cols(row: &SequenceRow) -> Option<(usize, usize)> {
     match row {
-        SequenceRow::Message(message) => Some(vec![message.from, message.to]),
+        SequenceRow::Message(message) => {
+            Some((message.from.min(message.to), message.from.max(message.to)))
+        }
         SequenceRow::Note(note) => match &note.side {
-            NoteSide::LeftOf(c) | NoteSide::RightOf(c) => Some(vec![*c]),
-            NoteSide::Over(cols) => Some(cols.clone()),
+            NoteSide::LeftOf(c) | NoteSide::RightOf(c) => Some((*c, *c)),
+            NoteSide::Over(cols) => Some((*cols.iter().min()?, *cols.iter().max()?)),
         },
         SequenceRow::Activate { participant, .. } | SequenceRow::Deactivate { participant, .. } => {
-            Some(vec![*participant])
+            Some((*participant, *participant))
         }
         _ => None,
     }
@@ -300,7 +302,7 @@ fn plan_frames(
     fonts: &mut dyn FontMetrics,
 ) -> Vec<FrameMeta> {
     struct Open {
-        refs: Vec<usize>,
+        col_span: Option<(usize, usize)>,
         dividers: Vec<String>,
         kind: FragmentKind,
         fill: Option<Color>,
@@ -313,9 +315,12 @@ fn plan_frames(
     let mut by_start: Vec<Option<usize>> = Vec::new();
     let mut start_stack: Vec<usize> = Vec::new();
     for row in &diagram.rows {
-        if let Some(cols) = row_cols(row) {
+        if let Some((row_min, row_max)) = row_cols(row) {
             for frame in &mut open {
-                frame.refs.extend(cols.iter().copied());
+                frame.col_span = Some(match frame.col_span {
+                    Some((lo, hi)) => (lo.min(row_min), hi.max(row_max)),
+                    None => (row_min, row_max),
+                });
             }
         }
         match row {
@@ -328,7 +333,7 @@ fn plan_frames(
                 start_stack.push(by_start.len());
                 by_start.push(None);
                 open.push(Open {
-                    refs: Vec::new(),
+                    col_span: None,
                     dividers: Vec::new(),
                     kind: *kind,
                     fill: *fill,
@@ -347,14 +352,7 @@ fn plan_frames(
                     _ => continue,
                 };
                 let depth = start_stack.len();
-                let (min_col, max_col) = if frame.refs.is_empty() {
-                    (0, count - 1)
-                } else {
-                    (
-                        *frame.refs.iter().min().unwrap(),
-                        *frame.refs.iter().max().unwrap(),
-                    )
-                };
+                let (min_col, max_col) = frame.col_span.unwrap_or((0, count - 1));
                 let base_x0 = xs[min_col] - pills[min_col].width / 2.0 - FRAGMENT_PAD_X;
                 let base_x1 = xs[max_col] + pills[max_col].width / 2.0 + FRAGMENT_PAD_X;
                 let inset = FRAGMENT_INSET * depth as f64;

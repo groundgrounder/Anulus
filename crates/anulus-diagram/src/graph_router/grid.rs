@@ -29,6 +29,8 @@ pub(super) const DETOUR: f64 = 8.0;
 pub(super) const DETOUR_SLACK: f64 = 64.0;
 /// 单次 A* 的最大出堆次数；超出视为无路，交由外层回退。
 const MAX_POPS: usize = 250_000;
+/// 单图跨全部边的全局 A* 最大累计出堆总预算；超限后剩余边优雅回退 O(1) 折线路由。
+pub(super) const TOTAL_MAX_POPS: usize = 2_000_000;
 /// 网格单元上限；超过时减少每段空隙内插入的平行泳道数。
 /// 带端点符号净空的图型（class/er/architecture/block/C4/requirement）保持 60_000；
 /// 流程图与状态图（`clearance == 0.0`）在大网格下收紧至 12_000，并优先保留 1 条泳道。
@@ -190,7 +192,6 @@ struct ScratchNode {
 }
 
 /// A* 复用缓冲：单数组紧致布局，四叉堆，按需惰性计算 0-1 BFS 最小交叉下界。
-#[derive(Default)]
 pub(super) struct Scratch {
     nodes: Vec<ScratchNode>,
     generation: u32,
@@ -198,9 +199,33 @@ pub(super) struct Scratch {
     min_cross: Vec<u16>,
     q0: Vec<u32>,
     q1: Vec<u32>,
+    remaining_pops: usize,
+}
+
+impl Default for Scratch {
+    fn default() -> Self {
+        Self::with_budget(TOTAL_MAX_POPS)
+    }
 }
 
 impl Scratch {
+    pub(super) fn with_budget(budget: usize) -> Self {
+        Self {
+            nodes: Vec::new(),
+            generation: 0,
+            heap: MinHeap4::default(),
+            min_cross: Vec::new(),
+            q0: Vec::new(),
+            q1: Vec::new(),
+            remaining_pops: budget,
+        }
+    }
+
+    #[inline]
+    pub(super) fn budget_exhausted(&self) -> bool {
+        self.remaining_pops == 0
+    }
+
     fn reset(&mut self, size: usize) {
         if self.nodes.len() != size {
             self.nodes = vec![ScratchNode::default(); size];
@@ -270,7 +295,7 @@ impl Grid {
         ports: &[Vec<(Port, Port)>],
         metrics: Metrics,
         compact_lanes: bool,
-    ) -> Self {
+    ) -> Option<Self> {
         let (width, height) = request.canvas;
         let lo_x = metrics.margin.min(width / 2.0);
         let hi_x = (width - metrics.margin).max(width / 2.0);
@@ -352,7 +377,10 @@ impl Grid {
         } else {
             MAX_CELLS
         };
-        let raw_cells = xs.len() * ys.len();
+        let raw_cells = xs.len().saturating_mul(ys.len());
+        if raw_cells > MAX_CELLS {
+            return None;
+        }
         let compact_large = compact_lanes && raw_cells > FLOWCHART_SINGLE_LANE_RAW_CELLS;
         let mut lanes = if compact_large {
             1
@@ -363,9 +391,10 @@ impl Grid {
             let max_gap = if compact_large { 18.0 } else { f64::INFINITY };
             let gx = with_lanes(&xs, lanes, metrics.lane, max_gap);
             let gy = with_lanes(&ys, lanes, metrics.lane, max_gap);
-            if gx.len() * gy.len() <= max_cells
+            let cells = gx.len().saturating_mul(gy.len());
+            if cells <= max_cells
                 || lanes == 0
-                || (compact_lanes && lanes == 1 && gx.len() * gy.len() <= MAX_CELLS)
+                || (compact_lanes && lanes == 1 && cells <= MAX_CELLS)
             {
                 break (gx, gy);
             }
@@ -373,7 +402,10 @@ impl Grid {
         };
         let nx = xs.len();
         let ny = ys.len();
-        let count = nx * ny;
+        let count = nx.saturating_mul(ny);
+        if count > MAX_CELLS {
+            return None;
+        }
         let owners = request
             .edges
             .iter()
@@ -478,7 +510,7 @@ impl Grid {
                 }
             }
         }
-        grid
+        Some(grid)
     }
 
     pub fn owner(&self, index: usize) -> Owner {
@@ -945,6 +977,9 @@ impl Grid {
         let nx = self.nx;
         let ny = self.ny;
         let count = nx * ny;
+        if scratch.remaining_pops == 0 {
+            return None;
+        }
         if use_min_cross {
             self.compute_min_cross(
                 goal,
@@ -1004,6 +1039,10 @@ impl Grid {
             if cur_node.stamp != scratch.generation || cur_g > cur_node.dist + 1e-9 {
                 continue;
             }
+            if scratch.remaining_pops == 0 {
+                break;
+            }
+            scratch.remaining_pops -= 1;
             pops += 1;
             // 仅对复杂阻塞长边（> 256 次出堆）按需切换至 0-1 BFS 最小交叉下界重搜，
             // 短边与无冲突边保持零额外开销。

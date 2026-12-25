@@ -5,7 +5,8 @@
 //! 均通过本模块的 `route_geometric` 入口完成正交路由与边标签放置。
 
 use super::grid::{
-    DETOUR_SLACK, ENVELOPE_EXCURSION, EXCURSION, Grid, HARD, Owner, SOFT, Scratch, Search, contains,
+    DETOUR_SLACK, ENVELOPE_EXCURSION, EXCURSION, Grid, HARD, Owner, SOFT, Scratch, Search,
+    TOTAL_MAX_POPS, contains,
 };
 use super::label::{
     LabelQuery, edge_marker_rects, inflate, label_fits, label_still_clear, min_label_gap,
@@ -488,6 +489,15 @@ pub(crate) fn route_with_clearance(
     clearance: f64,
     marker_length: f64,
 ) -> GeometricRoutes {
+    route_with_clearance_and_budget(request, clearance, marker_length, TOTAL_MAX_POPS)
+}
+
+fn route_with_clearance_and_budget(
+    request: &GeometricRequest<'_>,
+    clearance: f64,
+    marker_length: f64,
+    total_pop_budget: usize,
+) -> GeometricRoutes {
     // 拆分连线软障与标签障碍：容器全宽标头带仅作为标签禁区，连线只避让
     // request.soft 中登记的实际标题文字框，避免跨容器顶边被整条标头带当成墙。
     let (width, height) = request.canvas;
@@ -524,7 +534,9 @@ pub(crate) fn route_with_clearance(
         }
     }
     let flowchart_mode = clearance == 0.0 && marker_length == 0.0 && !request.center_vertical;
-    let mut grid = Grid::new(request, &ports, metrics, flowchart_mode);
+    let Some(mut grid) = Grid::new(request, &ports, metrics, flowchart_mode) else {
+        return route_fallback_without_grid(request, &ports, width, height);
+    };
     for path in request.existing_paths {
         let cells = grid.cells_of(path);
         grid.occupy(&cells, Owner::FOREIGN_ID, true);
@@ -554,7 +566,7 @@ pub(crate) fn route_with_clearance(
         cards: &cards,
         include_endpoint_rects: clearance == 0.0,
     };
-    let mut scratch = Scratch::default();
+    let mut scratch = Scratch::with_budget(total_pop_budget);
     let mut routes: Vec<Routed> = vec![Routed::default(); edges.len()];
     let mut reserved: Vec<Option<Rect>> = vec![None; edges.len()];
 
@@ -729,6 +741,9 @@ pub(crate) fn route_with_clearance(
             .any(|sa| crate::geometry::segment_intersects(sa[0], sa[1], r))
     };
     for round in 0..REROUTE_ROUNDS {
+        if scratch.budget_exhausted() {
+            break;
+        }
         // 第 0 轮覆盖全部 >= SOFT 冲突边；仅流程图后续轮次聚焦叠线/缺标签/硬冲突（>= OVERLAP），
         // 避免把 2..3 次纯拓扑必交（8_000..12_000）误判为 CLOSE 反复触发全图 exhaustive 泛洪。
         let min_penalty = if round == 0 || !flowchart_mode {
@@ -750,6 +765,9 @@ pub(crate) fn route_with_clearance(
         });
         let mut improved = false;
         for &index in conflicted.iter().take(REROUTE_EDGES) {
+            if scratch.budget_exhausted() {
+                break;
+            }
             let old_points = routes[index].points.clone();
             let old_label_box = reserved[index];
             grid.occupy(&routes[index].cells, index as u32, false);
@@ -1627,108 +1645,127 @@ fn route_edge(
     let owner = grid.owner(index);
     let primary = (ports[index][0].0.side, ports[index][0].1.side);
     let mut best: Option<(f64, Routed, Option<Score>)> = None;
-    for allow_hard in [false, true] {
-        for (choice, (source, target)) in ports[index].iter().enumerate() {
-            let side_pen = side_penalty(primary, (source.side, target.side));
-            let stub_len = (source.point.x - source.stub.x).abs()
-                + (source.point.y - source.stub.y).abs()
-                + (target.point.x - target.stub.x).abs()
-                + (target.point.y - target.stub.y).abs();
-            let manhattan =
-                (source.stub.x - target.stub.x).abs() + (source.stub.y - target.stub.y).abs();
-            // 精确分支定界：若该端口组合的理论下界已不优于当前已知最优解，直接跳过搜索。
-            let best_rank = best.as_ref().map_or(initial_cutoff, |(old, _, _)| *old);
-            let min_extra = if exhaustive { stub_len } else { 0.0 };
-            if side_pen + min_extra + manhattan >= best_rank {
-                continue;
-            }
-            let astar_cutoff = if best_rank.is_finite() {
-                // `exhaustive` 模式下 `score.total` 可能少计短段或转弯微小差，留 64px 安全余量保持严格最优。
-                (best_rank - side_pen + if exhaustive { 64.0 } else { 0.01 }).max(0.0)
-            } else {
-                f64::INFINITY
-            };
-            let start = grid.locate(source.stub);
-            let goal = grid.locate(target.stub);
-            let slack = if request.canvas.0 < 220.0 {
-                DETOUR_SLACK / 2.0
-            } else {
-                DETOUR_SLACK
-            };
-            let y_bounds = effective_y_bounds(nodes, edge, source.side, target.side);
-            let search = Search {
-                start,
-                start_axis: u8::from(source.side.vertical()),
-                start_back: grid.toward(start, source.side),
-                goal,
-                goal_axis: u8::from(target.side.vertical()),
-                goal_back: grid.toward(goal, target.side),
-                exempt,
-                owner,
-                allow_hard,
-                detour_box: detour_area(
-                    nodes,
-                    edge,
-                    source.stub,
-                    target.stub,
-                    slack,
-                    context.include_endpoint_rects,
-                ),
-                y_bounds,
-                cutoff: astar_cutoff,
-            };
-            let Some((cost, base, cells)) = grid.astar(&search, scratch) else {
-                continue;
-            };
-            let mut points = vec![source.point, source.stub];
-            points.extend(cells.iter().map(|cell| grid.point(*cell)));
-            points.push(target.stub);
-            points.push(target.point);
-            let points = simplify(points);
-            if points.len() < 2 {
-                continue;
-            }
-            let (from, to) = Context::endpoint_sides(&points);
-            if context.is_invalid(index, &points, from, to) {
-                continue;
-            }
-            if exhaustive {
-                let routed = Routed {
-                    cells: grid.cells_of(&points),
-                    points,
-                    ..Default::default()
-                };
-                let score = context.score(grid, index, &routed);
-                let rank = score.total;
-                if best.as_ref().is_none_or(|(old, _, _)| rank < *old) {
-                    best = Some((rank, routed, Some(score)));
+    if !scratch.budget_exhausted() {
+        for allow_hard in [false, true] {
+            for (choice, (source, target)) in ports[index].iter().enumerate() {
+                if scratch.budget_exhausted() {
+                    break;
                 }
-            } else {
-                let label_miss = context.label_miss(index, &points);
-                let rank = cost + side_pen + if label_miss { LABEL_MISS } else { 0.0 };
-                if best.as_ref().is_none_or(|(old, _, _)| rank < *old) {
+                let side_pen = side_penalty(primary, (source.side, target.side));
+                let stub_len = (source.point.x - source.stub.x).abs()
+                    + (source.point.y - source.stub.y).abs()
+                    + (target.point.x - target.stub.x).abs()
+                    + (target.point.y - target.stub.y).abs();
+                let manhattan =
+                    (source.stub.x - target.stub.x).abs() + (source.stub.y - target.stub.y).abs();
+                // 精确分支定界：若该端口组合的理论下界已不优于当前已知最优解，直接跳过搜索。
+                let best_rank = best.as_ref().map_or(initial_cutoff, |(old, _, _)| *old);
+                let min_extra = if exhaustive { stub_len } else { 0.0 };
+                if side_pen + min_extra + manhattan >= best_rank {
+                    continue;
+                }
+                let astar_cutoff = if best_rank.is_finite() {
+                    // `exhaustive` 模式下 `score.total` 可能少计短段或转弯微小差，留 64px 安全余量保持严格最优。
+                    (best_rank - side_pen + if exhaustive { 64.0 } else { 0.01 }).max(0.0)
+                } else {
+                    f64::INFINITY
+                };
+                let start = grid.locate(source.stub);
+                let goal = grid.locate(target.stub);
+                let slack = if request.canvas.0 < 220.0 {
+                    DETOUR_SLACK / 2.0
+                } else {
+                    DETOUR_SLACK
+                };
+                let y_bounds = effective_y_bounds(nodes, edge, source.side, target.side);
+                let search = Search {
+                    start,
+                    start_axis: u8::from(source.side.vertical()),
+                    start_back: grid.toward(start, source.side),
+                    goal,
+                    goal_axis: u8::from(target.side.vertical()),
+                    goal_back: grid.toward(goal, target.side),
+                    exempt,
+                    owner,
+                    allow_hard,
+                    detour_box: detour_area(
+                        nodes,
+                        edge,
+                        source.stub,
+                        target.stub,
+                        slack,
+                        context.include_endpoint_rects,
+                    ),
+                    y_bounds,
+                    cutoff: astar_cutoff,
+                };
+                let Some((cost, base, cells)) = grid.astar(&search, scratch) else {
+                    continue;
+                };
+                let mut points = vec![source.point, source.stub];
+                points.extend(cells.iter().map(|cell| grid.point(*cell)));
+                points.push(target.stub);
+                points.push(target.point);
+                let points = simplify(points);
+                if points.len() < 2 {
+                    continue;
+                }
+                let (from, to) = Context::endpoint_sides(&points);
+                if context.is_invalid(index, &points, from, to) {
+                    continue;
+                }
+                if exhaustive {
                     let routed = Routed {
                         cells: grid.cells_of(&points),
                         points,
                         ..Default::default()
                     };
-                    best = Some((rank, routed, None));
-                }
-                // 首选组合无实际冲突（仅贴近/微绕）即收口，避免无谓的换侧搜索。
-                if choice == 0 && cost - base < SOFT && !label_miss {
-                    break;
+                    let score = context.score(grid, index, &routed);
+                    let rank = score.total;
+                    if best.as_ref().is_none_or(|(old, _, _)| rank < *old) {
+                        best = Some((rank, routed, Some(score)));
+                    }
+                } else {
+                    let label_miss = context.label_miss(index, &points);
+                    let rank = cost + side_pen + if label_miss { LABEL_MISS } else { 0.0 };
+                    if best.as_ref().is_none_or(|(old, _, _)| rank < *old) {
+                        let routed = Routed {
+                            cells: grid.cells_of(&points),
+                            points,
+                            ..Default::default()
+                        };
+                        best = Some((rank, routed, None));
+                    }
+                    // 首选组合无实际冲突（仅贴近/微绕）即收口，避免无谓的换侧搜索。
+                    if choice == 0 && cost - base < SOFT && !label_miss {
+                        break;
+                    }
                 }
             }
-        }
-        if best.is_some() {
-            break;
+            if best.is_some() || scratch.budget_exhausted() {
+                break;
+            }
         }
     }
     if let Some((_, routed, score)) = best {
         return (routed, score);
     }
-    // 网格完全不可达（极窄画布）：直角折线回退，坐标随后夹紧到画布内。
+    // 网格完全不可达（极窄画布或总预算耗尽）：直角折线回退，坐标随后夹紧到画布内。
     let (source, target) = ports[index][0];
+    let points = fallback_polyline(source, target);
+    (
+        Routed {
+            cells: grid.cells_of(&points),
+            points,
+            penalty: HARD,
+
+            seeded: false,
+        },
+        None,
+    )
+}
+
+fn fallback_polyline(source: Port, target: Port) -> Vec<Point> {
     let elbow = if source.side.vertical() {
         Point {
             x: source.stub.x,
@@ -1740,23 +1777,59 @@ fn route_edge(
             y: source.stub.y,
         }
     };
-    let points = simplify(vec![
+    simplify(vec![
         source.point,
         source.stub,
         elbow,
         target.stub,
         target.point,
-    ]);
-    (
-        Routed {
-            cells: grid.cells_of(&points),
-            points,
-            penalty: HARD,
+    ])
+}
 
-            seeded: false,
-        },
-        None,
-    )
+/// 当原始网格规模在 `lanes == 0` 下仍超出 `MAX_CELLS` 时，跳过网格分配并直接退回 O(1) 直角折线。
+fn route_fallback_without_grid(
+    request: &GeometricRequest<'_>,
+    ports: &[Vec<(Port, Port)>],
+    width: f64,
+    height: f64,
+) -> GeometricRoutes {
+    let pad = request.label_pads.first().copied().unwrap_or(6.0);
+    let mut paths = Vec::with_capacity(request.edges.len());
+    let mut labels = Vec::with_capacity(request.edges.len());
+    for (index, edge) in request.edges.iter().enumerate() {
+        let raw = if let Some(seed) = &edge.seed {
+            simplify(seed.clone())
+        } else if let Some(&(source, target)) = ports[index].first() {
+            fallback_polyline(source, target)
+        } else {
+            let from = center(request.nodes[edge.from].rect);
+            let to = center(request.nodes[edge.to].rect);
+            simplify(vec![from, Point { x: from.x, y: to.y }, to])
+        };
+        let path = clamp_points(raw, width, height);
+        let label = edge.label.and_then(|(w, h)| {
+            edge.seed_label.or_else(|| {
+                let best_seg = path.windows(2).max_by(|a, b| {
+                    let la = (a[0].x - a[1].x).hypot(a[0].y - a[1].y);
+                    let lb = (b[0].x - b[1].x).hypot(b[0].y - b[1].y);
+                    la.total_cmp(&lb)
+                })?;
+                let rect_w = (w + pad * 2.0).max(1.0).min((width - 2.0).max(1.0));
+                let rect_h = h.max(1.0).min((height - 2.0).max(1.0));
+                let mid_x = (best_seg[0].x + best_seg[1].x) * 0.5;
+                let mid_y = (best_seg[0].y + best_seg[1].y) * 0.5;
+                Some(Rect {
+                    x: (mid_x - rect_w * 0.5).clamp(1.0, (width - rect_w - 1.0).max(1.0)),
+                    y: (mid_y - rect_h * 0.5).clamp(1.0, (height - rect_h - 1.0).max(1.0)),
+                    width: rect_w,
+                    height: rect_h,
+                })
+            })
+        });
+        paths.push(path);
+        labels.push(label);
+    }
+    GeometricRoutes { paths, labels }
 }
 
 fn clamp_points(mut points: Vec<Point>, width: f64, height: f64) -> Vec<Point> {
@@ -1968,7 +2041,7 @@ mod tests {
             cards: &[],
             include_endpoint_rects: true,
         };
-        let mut grid = Grid::new(&request, &ports, metrics, true);
+        let mut grid = Grid::new(&request, &ports, metrics, true).expect("small test grid");
         let path = |grid: &Grid, points: Vec<Point>| Routed {
             cells: grid.cells_of(&points),
             points,
@@ -2080,5 +2153,104 @@ mod tests {
                 .windows(2)
                 .all(|p| !crate::geometry::segment_intersects(p[0], p[1], nodes[1].rect))
         );
+    }
+
+    #[test]
+    fn oversized_grid_and_exhausted_pop_budget_fall_back_to_polylines() {
+        // 构造 260 个对角错位节点，使原始网格坐标线超过 MAX_CELLS（lanes == 0 仍超限）。
+        let n = 260usize;
+        let nodes: Vec<RouteNode> = (0..n)
+            .map(|i| RouteNode {
+                rect: Rect {
+                    x: 20.0 + i as f64 * 17.0,
+                    y: 20.0 + i as f64 * 13.0,
+                    width: 12.0,
+                    height: 10.0,
+                },
+                shape: Shape::Rectangle,
+                container: false,
+                header: 0.0,
+            })
+            .collect();
+        let edges: Vec<RouteEdge> = (0..n - 1)
+            .map(|i| {
+                RouteEdge::simple(
+                    i,
+                    i + 1,
+                    PortRule::Auto,
+                    PortRule::Auto,
+                    (i % 10 == 0).then_some((24.0, 14.0)),
+                )
+            })
+            .collect();
+        let request = GeometricRequest {
+            canvas: (5_000.0, 4_000.0),
+            nodes: &nodes,
+            soft: &[],
+            existing_paths: &[],
+            existing_labels: &[],
+            edges: &edges,
+            port_gap: 8.0,
+            label_pads: &[6.0],
+            extra_ys: &[],
+            center_vertical: false,
+        };
+        let metrics = Metrics {
+            margin: 6.0,
+            stub: 10.0,
+            gap: 10.0,
+            lane: 7.0,
+        };
+        let candidates: Vec<_> = edges
+            .iter()
+            .map(|edge| side_candidates(&nodes, edge))
+            .collect();
+        let ports = plan_ports(&request, &candidates, metrics, 0.0);
+        assert!(
+            Grid::new(&request, &ports, metrics, true).is_none(),
+            "oversized raw grid must refuse allocation and return None"
+        );
+        let fallback = route_geometric(&request);
+        assert_eq!(fallback.paths.len(), edges.len());
+        assert!(fallback.paths.iter().all(|p| p.len() >= 2));
+
+        // 零预算下跨边总 A* 弹出上限立即触发并安全回退直角折线。
+        let small_nodes = [10.0, 110.0, 210.0].map(|x| RouteNode {
+            rect: Rect {
+                x,
+                y: 90.0,
+                width: 20.0,
+                height: 20.0,
+            },
+            shape: Shape::Rectangle,
+            container: false,
+            header: 0.0,
+        });
+        let small_edges = [RouteEdge::simple(
+            0,
+            2,
+            PortRule::Fixed(PortSide::Right),
+            PortRule::Fixed(PortSide::Left),
+            None,
+        )];
+        let budgeted = route_with_clearance_and_budget(
+            &GeometricRequest {
+                canvas: (250.0, 200.0),
+                nodes: &small_nodes,
+                soft: &[],
+                existing_paths: &[],
+                existing_labels: &[],
+                edges: &small_edges,
+                port_gap: 12.0,
+                label_pads: &[],
+                extra_ys: &[],
+                center_vertical: false,
+            },
+            0.0,
+            0.0,
+            0,
+        );
+        assert_eq!(budgeted.paths.len(), 1);
+        assert!(budgeted.paths[0].len() >= 2);
     }
 }

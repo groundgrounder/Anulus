@@ -574,6 +574,7 @@ fn parse_diagram_body(source: &str) -> Result<Diagram, DiagramError> {
                 crate::graph_parser::parse(source).map(Diagram::Graph)
             }
         }
+        Err(err) if crate::graph_parser::is_limit_error(&err) => Err(err),
         Err(_) => match parse_tree_body(source) {
             Ok(tree) => Ok(Diagram::Tree(tree)),
             Err(_) => crate::graph_parser::parse(source).map(Diagram::Graph),
@@ -882,12 +883,16 @@ fn parse_flow_statement(text: &str, at: usize, builder: &mut Builder) -> Result<
         }
         return Ok(());
     }
+    const MAX_TREE_EDGES: usize = 100_000;
     let mut cursor = 0;
     let mut previous = vec![parse_ref(text, &mut cursor, at, builder)?];
     loop {
         skip_space(text, &mut cursor);
         if !text[cursor..].starts_with('&') {
             break;
+        }
+        if previous.len() >= crate::graph_parser::MAX_GRAPH_EDGES {
+            return Err(unsupported(at..at + text.len(), "graph_edge_limit"));
         }
         cursor += 1;
         previous.push(parse_ref(text, &mut cursor, at, builder)?);
@@ -901,6 +906,16 @@ fn parse_flow_statement(text: &str, at: usize, builder: &mut Builder) -> Result<
         let mut targets = Vec::new();
         loop {
             let next = parse_ref(text, &mut cursor, at, builder)?;
+            let next_targets_len = targets.len() + 1;
+            let expanding_group = previous.len() > 1
+                || !targets.is_empty()
+                || text[cursor..].trim_start().starts_with('&');
+            let batch = previous.len().saturating_mul(next_targets_len);
+            if (expanding_group && batch > crate::graph_parser::MAX_GRAPH_EDGES)
+                || builder.edges.len().saturating_add(previous.len()) > MAX_TREE_EDGES
+            {
+                return Err(unsupported(at..at + text.len(), "graph_edge_limit"));
+            }
             for &from in &previous {
                 builder.edges.push((from, next, prefix.clone()));
             }

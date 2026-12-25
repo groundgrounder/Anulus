@@ -9,6 +9,9 @@ use crate::{Color, EdgeLine, Marker};
 use std::collections::HashMap;
 use std::ops::Range;
 
+/// 序列图组合块（`loop`/`alt`/`opt`/`par`/`critical`/`break`/`rect`）最大嵌套深度。
+const MAX_FRAGMENT_DEPTH: usize = 32;
+
 /// 一段图表文字与其在图源码中的字节范围。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SequenceText {
@@ -249,6 +252,9 @@ impl Parser {
             ("rect", FragmentKind::Rect),
         ] {
             if starts_word(text, word) {
+                if self.open_fragments.len() >= MAX_FRAGMENT_DEPTH {
+                    return Err(unsupported(statement, "fragment_nesting_limit"));
+                }
                 let (value, range) = trimmed_tail(text, word.len());
                 let fill = (kind == FragmentKind::Rect)
                     .then(|| Color::parse_css(value))

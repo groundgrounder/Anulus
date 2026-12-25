@@ -86,6 +86,11 @@ struct LoadedFace {
     postscript: String,
 }
 
+/// 系统字体度量缓存上限；超限时清空重建，避免长会话流式重排中常驻内存无限增长。
+const MAX_MEASURE_CACHE_ENTRIES: usize = 16_384;
+/// 字符字体选型缓存上限。
+const MAX_SELECTION_CACHE_ENTRIES: usize = 16_384;
+
 /// 系统字体发现 + OpenType 整形。对象可复用，整形缓存只在内存中，不写笔记目录。
 pub struct SystemFonts {
     db: Database,
@@ -355,6 +360,9 @@ impl SystemFonts {
             id = self.fallback_id;
             let _ = self.load(id);
         }
+        if self.selections.len() >= MAX_SELECTION_CACHE_ENTRIES {
+            self.selections.clear();
+        }
         self.selections.insert((ch, weight, monospace), id);
         id
     }
@@ -470,6 +478,9 @@ impl SystemFonts {
                 }
             }
         }
+        if self.cache.len() >= MAX_MEASURE_CACHE_ENTRIES {
+            self.cache.clear();
+        }
         self.cache.insert(key, result.clone());
         result
     }
@@ -487,6 +498,13 @@ impl FontMetrics for SystemFonts {
     }
     fn reference_fonts_available(&self) -> bool {
         self.reference
+    }
+}
+
+impl SystemFonts {
+    /// 返回当前已缓存的字体度量条目数（用于诊断与内存边界回归测试）。
+    pub fn cached_measurements(&self) -> usize {
+        self.cache.len()
     }
 }
 
@@ -634,5 +652,21 @@ mod tests {
             "expected Noto Sans Mono to be used for monospace runs, got {:?}",
             code.runs
         );
+    }
+
+    #[test]
+    fn measure_cache_evicts_when_exceeding_cap() {
+        let mut fonts = SystemFonts::new().expect("system fonts available");
+        for i in 0..(MAX_MEASURE_CACHE_ENTRIES + 512) {
+            let size = 10.0 + (i as f64) * 0.0001;
+            let _ = fonts.measure("", size, 400);
+        }
+        assert!(
+            fonts.cache.len() <= MAX_MEASURE_CACHE_ENTRIES,
+            "cache grew past cap: {}",
+            fonts.cache.len()
+        );
+        let real = fonts.measure("Evicted Cache Check 中文", 15.0, 400);
+        assert!(real.width.is_finite() && real.width > 0.0);
     }
 }

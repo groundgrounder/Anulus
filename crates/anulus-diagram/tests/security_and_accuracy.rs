@@ -1,7 +1,7 @@
 use anulus_diagram::{
-    DeterministicMetrics, Diagram, DiagramEngine, DiagramError, LayoutOptions, Primitive, Rect,
-    Scene, Theme, XyOrientation, layout_gantt, layout_graph, layout_quadrant, layout_xy_chart,
-    parse_diagram,
+    DeterministicMetrics, Diagram, DiagramEngine, DiagramError, FontMetrics, LayoutOptions,
+    Primitive, Rect, Scene, SystemFonts, Theme, XyOrientation, layout_class, layout_gantt,
+    layout_graph, layout_quadrant, layout_sequence, layout_xy_chart, parse, parse_diagram,
 };
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -615,4 +615,337 @@ fn gantt_weekend_friday_and_saturday_apply_to_working_days_and_chains() {
         parse_diagram("gantt\n  weekend wednesday\n  Task :a, 2026-12-18, 1d\n"),
         Err(DiagramError::Syntax { kind, .. }) if kind == "invalid_gantt_weekend"
     ));
+}
+
+#[test]
+fn flowchart_cartesian_ampersand_and_node_edge_limits_reject_fast() {
+    // 1. `&` 笛卡尔乘积（200 × 200 = 40_000 条边）在 parse_diagram 与直接 parse 路径均立即拒绝。
+    let lhs = vec!["a"; 200].join(" & ");
+    let rhs = vec!["b"; 200].join(" & ");
+    let cartesian = format!("flowchart TB\n  {lhs} --> {rhs}\n");
+
+    let started = Instant::now();
+    let diagram_err = parse_diagram(&cartesian);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "cartesian parse_diagram took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            diagram_err,
+            Err(DiagramError::UnsupportedConstruct { ref kind, .. }) if kind == "graph_edge_limit"
+        ),
+        "expected graph_edge_limit from parse_diagram, got {diagram_err:?}"
+    );
+
+    let started = Instant::now();
+    let tree_err = parse(&cartesian);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "cartesian parse took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            tree_err,
+            Err(DiagramError::UnsupportedConstruct { ref kind, .. }) if kind == "graph_edge_limit"
+        ),
+        "expected graph_edge_limit from parse, got {tree_err:?}"
+    );
+
+    // 2. 单侧巨型 `&` 节点列表在展开前即拒绝。
+    let single_side = format!("flowchart LR\n  {}\n", vec!["a"; 4_500].join(" & "));
+    let started = Instant::now();
+    let single_err = parse_diagram(&single_side);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(
+        single_err,
+        Err(DiagramError::UnsupportedConstruct { ref kind, .. }) if kind == "graph_edge_limit"
+    ));
+
+    // 3. 超出 MAX_GRAPH_NODES (2_000) 的节点数快速返回 graph_node_limit。
+    let mut too_many_nodes = String::from("flowchart LR\n");
+    for i in 0..2_050 {
+        too_many_nodes.push_str(&format!("  n{i} --> n{}\n", i + 1));
+    }
+    let started = Instant::now();
+    let node_err = parse_diagram(&too_many_nodes);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "node limit rejection took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(
+        node_err,
+        Err(DiagramError::UnsupportedConstruct { ref kind, .. }) if kind == "graph_node_limit"
+    ));
+
+    // 4. 合法大图（1_000 节点 / 1_998 边）经线性化 finish() 仍能在 500ms 内完成解析。
+    let mut valid_large = String::from("flowchart LR\n");
+    for i in 0..999 {
+        valid_large.push_str(&format!("  n{i} --> n{}\n", i + 1));
+        if i + 2 < 1_000 {
+            valid_large.push_str(&format!("  n{i} --> n{}\n", i + 2));
+        }
+    }
+    let started = Instant::now();
+    let parsed = parse_diagram(&valid_large).expect("1000-node DAG should parse cleanly");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "linearized finish() took {:?}",
+        started.elapsed()
+    );
+    assert!(matches!(parsed, Diagram::Graph(g) if g.nodes.len() == 1_000));
+}
+
+#[test]
+fn large_horizontal_banding_and_router_grid_fallback_stay_fast() {
+    // 1. 超过 64 列的大规模 LR 子图触发快速贪心/二分分带（避免 O(n^4)）与路由网格降级。
+    let mut lr_subgraph =
+        String::from("flowchart LR\n  subgraph G[Long Pipeline]\n    direction LR\n");
+    for i in 0..120 {
+        lr_subgraph.push_str(&format!(
+            "    n{i}[Step {i}] --> n{}[Step {}]\n",
+            i + 1,
+            i + 1
+        ));
+    }
+    lr_subgraph.push_str("  end\n");
+    let Diagram::Graph(graph) = parse_diagram(&lr_subgraph).expect("parse large lr subgraph")
+    else {
+        panic!("expected flowchart");
+    };
+    let started = Instant::now();
+    let result = layout_graph(
+        &graph,
+        &LayoutOptions {
+            width: 760.0,
+            theme: Theme::Light,
+            ..LayoutOptions::default()
+        },
+        &mut DeterministicMetrics,
+    )
+    .expect("large lr subgraph layout should succeed");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "large lr subgraph layout took {:?}",
+        started.elapsed()
+    );
+    assert_all_rects_finite_non_negative(&result.scene, "large lr subgraph");
+
+    // 1b. 超过 64 列的 RL 子图直接命中 place_horizontal_component 快速分带路径。
+    let mut rl_subgraph = String::from("flowchart RL\n  subgraph G[Reverse Chain]\n");
+    for i in 0..120 {
+        rl_subgraph.push_str(&format!("    r{i}[S{i}] --> r{}[S{}]\n", i + 1, i + 1));
+    }
+    rl_subgraph.push_str("  end\n");
+    let Diagram::Graph(rl_graph) = parse_diagram(&rl_subgraph).expect("parse large rl subgraph")
+    else {
+        panic!("expected flowchart");
+    };
+    let started = Instant::now();
+    let rl_result = layout_graph(
+        &rl_graph,
+        &LayoutOptions {
+            width: 760.0,
+            theme: Theme::Light,
+            ..LayoutOptions::default()
+        },
+        &mut DeterministicMetrics,
+    )
+    .expect("large rl subgraph layout should succeed");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "large rl subgraph layout took {:?}",
+        started.elapsed()
+    );
+    assert_all_rects_finite_non_negative(&rl_result.scene, "large rl subgraph");
+
+    // 2. 多列大类图（180 节点链）在基础网格 lanes == 0 超出 MAX_CELLS 时优雅降级 O(1) 折线。
+    let mut large_class = String::from("classDiagram\n");
+    for i in 0..180 {
+        large_class.push_str(&format!("  C{i} --> C{}\n", i + 1));
+    }
+    let Diagram::Class(class_diagram) = parse_diagram(&large_class).expect("parse large class")
+    else {
+        panic!("expected class diagram");
+    };
+    let started = Instant::now();
+    let class_scene = layout_class(
+        &class_diagram,
+        &LayoutOptions {
+            width: 960.0,
+            theme: Theme::Dark,
+            ..LayoutOptions::default()
+        },
+        &mut DeterministicMetrics,
+    )
+    .expect("large class diagram layout should fall back cleanly");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "large class grid fallback took {:?}",
+        started.elapsed()
+    );
+    assert_all_rects_finite_non_negative(&class_scene, "large class grid fallback");
+}
+
+#[test]
+fn sequence_deep_fragment_nesting_is_bounded_and_layout_is_linear() {
+    // 1. 超过 MAX_FRAGMENT_DEPTH (32) 层的嵌套块快速拒绝。
+    let mut deep = String::from("sequenceDiagram\n  participant A\n  participant B\n");
+    for i in 0..48 {
+        deep.push_str(&format!("  opt level {i}\n"));
+    }
+    deep.push_str("  A->>B: ping\n");
+    for _ in 0..48 {
+        deep.push_str("  end\n");
+    }
+    let started = Instant::now();
+    let err = parse_diagram(&deep);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "deep sequence rejection took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        matches!(
+            err,
+            Err(DiagramError::UnsupportedConstruct { ref kind, .. }) if kind == "fragment_nesting_limit"
+        ),
+        "expected fragment_nesting_limit, got {err:?}"
+    );
+
+    // 2. 合法上限深度（32 层）嵌套多消息时 O(1) 帧跨度快速完成排版。
+    let mut bounded =
+        String::from("sequenceDiagram\n  participant A\n  participant B\n  participant C\n");
+    for i in 0..32 {
+        bounded.push_str(&format!("  opt depth {i}\n"));
+    }
+    for i in 0..120 {
+        if i % 2 == 0 {
+            bounded.push_str(&format!("  A->>B: msg {i}\n"));
+        } else {
+            bounded.push_str(&format!("  B->>C: fwd {i}\n"));
+        }
+    }
+    for _ in 0..32 {
+        bounded.push_str("  end\n");
+    }
+    let started = Instant::now();
+    let Diagram::Sequence(seq) = parse_diagram(&bounded).expect("32-level sequence should parse")
+    else {
+        panic!("expected sequence diagram");
+    };
+    let scene = layout_sequence(
+        &seq,
+        &LayoutOptions {
+            width: 760.0,
+            theme: Theme::Light,
+            ..LayoutOptions::default()
+        },
+        &mut DeterministicMetrics,
+    )
+    .expect("32-level sequence layout should succeed");
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "32-level sequence layout took {:?}",
+        started.elapsed()
+    );
+    assert_all_rects_finite_non_negative(&scene, "32-level sequence");
+}
+
+#[test]
+fn diagram_engine_sanitizes_widths_bounds_inputs_and_caps_font_cache() {
+    let engine = DiagramEngine::new().expect("initialize diagram engine");
+    let sample = "flowchart LR\n  A[Start] --> B[End]\n";
+
+    // 1. 非有限 width 与极大/极小 width 全部安全钳制且输出有限非负几何。
+    for width in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1000.0,
+        0.0,
+        1e9,
+    ] {
+        let started = Instant::now();
+        let scene = engine
+            .render_block(sample, true, 1, width, Theme::Light, &[])
+            .unwrap_or_else(|err| panic!("width={width:?} should succeed: {err}"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+        assert!(
+            scene.width <= 16_384.0 + 1.0,
+            "scene width {} exceeded clamp for input {width:?}",
+            scene.width
+        );
+        assert_all_rects_finite_non_negative(&scene, &format!("engine width={width:?}"));
+    }
+
+    // 2. 超大单块源码（> 256 KiB）在独立 .mmd 与 Markdown 围栏路径均快速返回受控错误。
+    let huge_mmd = format!("flowchart LR\n  A[{}] --> B\n", "x".repeat(270 * 1024));
+    let started = Instant::now();
+    let huge_err = engine.render_block(&huge_mmd, true, 1, 640.0, Theme::Light, &[]);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(
+        huge_err,
+        Err(DiagramError::Engine { ref kind }) if kind == "source_too_large"
+    ));
+
+    let huge_fenced = format!("# Huge\n\n```mermaid\n{huge_mmd}\n```\n");
+    let started = Instant::now();
+    let huge_fenced_err = engine.render_block(&huge_fenced, false, 1, 640.0, Theme::Light, &[]);
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(matches!(
+        huge_fenced_err,
+        Err(DiagramError::Engine { ref kind }) if kind == "source_too_large"
+    ));
+
+    // 3. 单文档超过 64 个 Mermaid 块时，前 64 块正常渲染，越界块快速返回 too_many_blocks。
+    let mut many_blocks = String::new();
+    for i in 0..70 {
+        many_blocks.push_str(&format!(
+            "```mermaid\nflowchart LR\n  A{i} --> B{i}\n```\n\n"
+        ));
+    }
+    let started = Instant::now();
+    let first_ok = engine
+        .render_block(&many_blocks, false, 1, 480.0, Theme::Light, &[])
+        .expect("block 1 within 64-block cap should render");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_all_rects_finite_non_negative(&first_ok, "many blocks first");
+
+    let over_cap = engine.render_block(&many_blocks, false, 65, 480.0, Theme::Light, &[]);
+    assert!(matches!(
+        over_cap,
+        Err(DiagramError::Engine { ref kind }) if kind == "too_many_blocks"
+    ));
+
+    // 4. 超大外层 Markdown（> 512 KiB）渲染不缓存全文且快速完成。
+    let mut large_md = String::with_capacity(600 * 1024);
+    large_md.push_str(&"p ".repeat(280 * 1024));
+    large_md.push_str("\n\n```mermaid\nflowchart LR\n  S[OK] --> T[Done]\n```\n");
+    let started = Instant::now();
+    let large_scene = engine
+        .render_block(&large_md, false, 1, 640.0, Theme::Dark, &[])
+        .expect("large markdown should render requested block");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert_all_rects_finite_non_negative(&large_scene, "large markdown render");
+
+    // 5. SystemFonts 度量缓存超过 16_384 条目自动淘汰，不无限增长。
+    let mut fonts = SystemFonts::new().expect("initialize system fonts");
+    let started = Instant::now();
+    for i in 0..17_000usize {
+        let _ = fonts.measure("", 10.0 + (i as f64) * 0.0001, 400);
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "font cache cap loop took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        fonts.cached_measurements() <= 16_384,
+        "font measurement cache exceeded cap: {}",
+        fonts.cached_measurements()
+    );
 }

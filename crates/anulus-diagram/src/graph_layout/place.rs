@@ -222,6 +222,103 @@ const COLUMN_GAP: f64 = 32.0;
 const COMPONENT_GAP: f64 = 40.0;
 /// 标签胶囊两侧为箭头与端点短段保留的余量。
 const LABEL_ARROW_ROOM: f64 = 28.0;
+/// 水平分带动态规划列数阈值；超过后切换至贪心 + 二分快速分带，避免 `O(n⁴)` 退化。
+const FAST_BAND_THRESHOLD: usize = 64;
+
+fn band_span(widths: &[f64], gaps: &[f64], range: &std::ops::Range<usize>) -> f64 {
+    if range.is_empty() {
+        return 0.0;
+    }
+    widths[range.clone()].iter().sum::<f64>()
+        + gaps[range.start..range.end.saturating_sub(1)]
+            .iter()
+            .sum::<f64>()
+}
+
+fn greedy_band_count(widths: &[f64], gaps: &[f64], limit: f64) -> usize {
+    if widths.is_empty() {
+        return 0;
+    }
+    let mut bands = 1usize;
+    let mut cur = widths[0];
+    for i in 1..widths.len() {
+        let next = cur + gaps[i - 1] + widths[i];
+        if next <= limit {
+            cur = next;
+        } else {
+            bands += 1;
+            cur = widths[i];
+        }
+    }
+    bands
+}
+
+fn greedy_band_ranges(widths: &[f64], gaps: &[f64], limit: f64) -> Vec<std::ops::Range<usize>> {
+    if widths.is_empty() {
+        return Vec::new();
+    }
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut cur = widths[0];
+    for i in 1..widths.len() {
+        let next = cur + gaps[i - 1] + widths[i];
+        if next <= limit {
+            cur = next;
+        } else {
+            ranges.push(start..i);
+            start = i;
+            cur = widths[i];
+        }
+    }
+    ranges.push(start..widths.len());
+    ranges
+}
+
+/// 大规模水平列集的快速分带：先贪心求不超宽的最小带数，再二分收紧每带宽度以保持行长均衡。
+fn partition_bands_fast(
+    widths: &[f64],
+    gaps: &[f64],
+    available: f64,
+    min_bands: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let n = widths.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let limit_hi = available + 0.01;
+    let fit = greedy_band_ranges(widths, gaps, limit_hi);
+    let target_k = fit.len().max(min_bands).min(n);
+    if target_k >= n {
+        return (0..n).map(|i| i..i + 1).collect();
+    }
+    if target_k <= 1 {
+        return fit;
+    }
+    let mut hi = fit
+        .iter()
+        .filter(|range| range.len() > 1)
+        .map(|range| band_span(widths, gaps, range))
+        .fold(0.0_f64, f64::max)
+        .min(limit_hi);
+    let mut lo = widths
+        .iter()
+        .copied()
+        .filter(|&w| w <= limit_hi)
+        .fold(0.0_f64, f64::max)
+        .min(hi);
+    if hi <= lo + 0.01 {
+        return fit;
+    }
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        if greedy_band_count(widths, gaps, mid) <= target_k {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    greedy_band_ranges(widths, gaps, hi)
+}
 
 /// 弱连通分量编号（含隐形排序边），按各分量首个节点的源码顺序编号。
 pub(super) fn weak_components(graph: &Graph, count: usize) -> (Vec<usize>, usize) {
@@ -299,32 +396,6 @@ fn place_horizontal(
     (y - COMPONENT_GAP + outer, groups)
 }
 
-/// 相邻两列之间直接连边的最宽标签所需列距；单列放不下时由分带自然折行。
-fn column_gap(
-    graph: &Graph,
-    left: &[usize],
-    right: &[usize],
-    label_widths: &[Option<f64>],
-    available: f64,
-) -> f64 {
-    let widest = graph
-        .edges
-        .iter()
-        .zip(label_widths)
-        .filter(|(edge, _)| {
-            (left.contains(&edge.from) && right.contains(&edge.to))
-                || (left.contains(&edge.to) && right.contains(&edge.from))
-        })
-        .filter_map(|(_, width)| *width)
-        .fold(0.0, f64::max);
-    if widest <= 0.0 {
-        return COLUMN_GAP;
-    }
-    (widest + theme::EDGE_LABEL_PAD_X * 2.0 + LABEL_ARROW_ROOM)
-        .max(COLUMN_GAP)
-        .min((available * 0.5).max(COLUMN_GAP))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn place_horizontal_component(
     graph: &Graph,
@@ -347,28 +418,51 @@ fn place_horizontal_component(
                 .fold(0.0, f64::max)
         })
         .collect();
-    // gaps[i] 为第 i 列与第 i+1 列之间的列距。
+    let mut column_of = HashMap::new();
+    for (index, column) in columns.iter().enumerate() {
+        for node in column {
+            column_of.insert(*node, index);
+        }
+    }
+    // gaps[i] 为第 i 列与第 i+1 列之间的列距（O(E + n) 预计算相邻列最宽标签）。
+    let mut adj_widest = vec![0.0_f64; columns.len()];
+    for (edge, label_width) in graph.edges.iter().zip(label_widths) {
+        let Some(width) = *label_width else {
+            continue;
+        };
+        let (Some(&a), Some(&b)) = (column_of.get(&edge.from), column_of.get(&edge.to)) else {
+            continue;
+        };
+        if a.abs_diff(b) == 1 {
+            let slot = a.min(b);
+            adj_widest[slot] = adj_widest[slot].max(width);
+        }
+    }
     let gaps: Vec<f64> = (0..columns.len())
         .map(|i| {
-            columns.get(i + 1).map_or(COLUMN_GAP, |next| {
-                column_gap(graph, &columns[i], next, label_widths, available)
-            })
+            if i + 1 >= columns.len() || adj_widest[i] <= 0.0 {
+                COLUMN_GAP
+            } else {
+                (adj_widest[i] + theme::EDGE_LABEL_PAD_X * 2.0 + LABEL_ARROW_ROOM)
+                    .max(COLUMN_GAP)
+                    .min((available * 0.5).max(COLUMN_GAP))
+            }
         })
         .collect();
-    let weights: Vec<f64> = widths.iter().zip(&gaps).map(|(w, g)| w + g).collect();
-    let span = |range: &std::ops::Range<usize>| {
-        widths[range.clone()].iter().sum::<f64>()
-            + gaps[range.start..range.end.saturating_sub(1)]
-                .iter()
-                .sum::<f64>()
-    };
-    let mut k = columns.len().div_ceil(4).max(1);
-    let ranges = loop {
-        let ranges = crate::partition(&weights, k);
-        if ranges.iter().all(|range| span(range) <= available + 0.01) || k == columns.len() {
-            break ranges;
+    let span = |range: &std::ops::Range<usize>| band_span(&widths, &gaps, range);
+    let min_k = columns.len().div_ceil(4).max(1);
+    let ranges = if columns.len() > FAST_BAND_THRESHOLD {
+        partition_bands_fast(&widths, &gaps, available, min_k)
+    } else {
+        let weights: Vec<f64> = widths.iter().zip(&gaps).map(|(w, g)| w + g).collect();
+        let mut k = min_k;
+        loop {
+            let ranges = crate::partition(&weights, k);
+            if ranges.iter().all(|range| span(range) <= available + 0.01) || k == columns.len() {
+                break ranges;
+            }
+            k += 1;
         }
-        k += 1;
     };
     let band_of_column: Vec<usize> = {
         let mut result = vec![0; columns.len()];
@@ -379,12 +473,6 @@ fn place_horizontal_component(
         }
         result
     };
-    let mut column_of = HashMap::new();
-    for (index, column) in columns.iter().enumerate() {
-        for node in column {
-            column_of.insert(*node, index);
-        }
-    }
     let mut y = top;
     let band_count = ranges.len();
     for (band, range) in ranges.into_iter().enumerate() {
@@ -566,24 +654,29 @@ fn place_lr_container_nodes(
     } else {
         NODE_GAP
     };
-    let weights = widths
-        .iter()
-        .map(|width| width + col_gap)
-        .collect::<Vec<_>>();
     let band_width = |range: &std::ops::Range<usize>| {
         widths[range.clone()].iter().sum::<f64>() + col_gap * range.len().saturating_sub(1) as f64
     };
-    let mut band_count = 1usize;
-    let ranges = loop {
-        let ranges = crate::partition(&weights, band_count);
-        if ranges
+    let ranges = if order.len() > FAST_BAND_THRESHOLD {
+        let uniform_gaps = vec![col_gap; order.len()];
+        partition_bands_fast(&widths, &uniform_gaps, available, 1)
+    } else {
+        let weights = widths
             .iter()
-            .all(|range| band_width(range) <= available + 0.01)
-            || band_count == order.len()
-        {
-            break ranges;
+            .map(|width| width + col_gap)
+            .collect::<Vec<_>>();
+        let mut band_count = 1usize;
+        loop {
+            let ranges = crate::partition(&weights, band_count);
+            if ranges
+                .iter()
+                .all(|range| band_width(range) <= available + 0.01)
+                || band_count == order.len()
+            {
+                break ranges;
+            }
+            band_count += 1;
         }
-        band_count += 1;
     };
     let widest = ranges.iter().map(&band_width).fold(0.0, f64::max);
     let origin = outer + (available - widest).max(0.0) / 2.0;

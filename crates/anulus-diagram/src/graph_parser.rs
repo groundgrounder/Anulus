@@ -8,11 +8,26 @@ use crate::syntax::{
     GRAPH_STATEMENTS, connector_start, is_id_char, scan_shape_body, skip_space, split_style_items,
     starts_word, unquote, word_tail,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Flowchart 嵌套 `subgraph` 安全深度上限，防止极端输入栈溢出。
 const MAX_SUBGRAPH_DEPTH: usize = 8;
+/// 单个流程图最大节点数上限，防止超大输入耗尽内存与排版时间。
+pub(crate) const MAX_GRAPH_NODES: usize = 2_000;
+/// 单个流程图最大边数上限，防止 `&` 笛卡尔乘积放大导致 OOM。
+pub(crate) const MAX_GRAPH_EDGES: usize = 4_000;
+
+pub(crate) fn is_limit_error(error: &DiagramError) -> bool {
+    matches!(
+        error,
+        DiagramError::UnsupportedConstruct { kind, .. }
+            if matches!(
+                kind.as_str(),
+                "graph_node_limit" | "graph_edge_limit" | "subgraph_nesting_limit"
+            )
+    )
+}
 
 pub(crate) fn parse(source: &str) -> Result<Graph, DiagramError> {
     parse_mode(source, false)
@@ -109,6 +124,7 @@ struct Builder {
     class_defs: HashMap<String, Style>,
     inline_styles: HashMap<String, Style>,
     containers: Vec<GraphContainer>,
+    container_members: Vec<HashSet<usize>>,
     owner: Option<usize>,
     uses_v11_syntax: bool,
 }
@@ -139,10 +155,13 @@ impl Builder {
         label: Option<(String, Range<usize>)>,
         class: Option<String>,
         source_range: Range<usize>,
-    ) -> usize {
+    ) -> Result<usize, DiagramError> {
         let index = if let Some(index) = self.ids.get(id).copied() {
             index
         } else {
+            if self.nodes.len() >= MAX_GRAPH_NODES {
+                return Err(unsupported(source_range, "graph_node_limit"));
+            }
             let index = self.nodes.len();
             self.ids.insert(id.into(), index);
             self.defined.push(false);
@@ -165,14 +184,14 @@ impl Builder {
             if class.is_some() {
                 node.class = class;
             }
-            return index;
+            return Ok(index);
         }
         if node.owner.is_none() {
             node.owner = self.owner;
         }
         if let Some(owner) = node.owner
             && let Some(container) = self.containers.get_mut(owner)
-            && !container.members.contains(&index)
+            && self.container_members[owner].insert(index)
         {
             container.members.push(index);
         }
@@ -191,44 +210,43 @@ impl Builder {
         if class.is_some() {
             node.class = class;
         }
-        index
+        Ok(index)
     }
 
     fn finish(mut self) -> Graph {
-        let parents = self
-            .edges
-            .iter()
-            .filter(|edge| {
-                edge.connector.line == EdgeLine::Solid
-                    && edge.connector.start == Marker::None
-                    && edge.connector.end == Marker::Arrow
-            })
-            .fold(
-                vec![Vec::<usize>::new(); self.nodes.len()],
-                |mut parents, edge| {
-                    if !parents[edge.to].contains(&edge.from) {
-                        parents[edge.to].push(edge.from);
-                    }
-                    parents
-                },
-            );
-        let roots = parents.iter().filter(|parents| parents.is_empty()).count();
-        let mut seen = vec![false; self.nodes.len()];
-        let mut pending: Vec<_> = parents
-            .iter()
-            .enumerate()
-            .filter_map(|(i, p)| p.is_empty().then_some(i))
-            .collect();
+        let node_count = self.nodes.len();
+        let mut parent_sets = vec![HashSet::<usize>::new(); node_count];
+        let mut children = vec![Vec::<usize>::new(); node_count];
+        for edge in &self.edges {
+            if edge.connector.line == EdgeLine::Solid
+                && edge.connector.start == Marker::None
+                && edge.connector.end == Marker::Arrow
+                && parent_sets[edge.to].insert(edge.from)
+            {
+                children[edge.from].push(edge.to);
+            }
+        }
+        let mut roots = 0usize;
+        let mut all_single_parent = true;
+        let mut pending = Vec::new();
+        for (i, parents) in parent_sets.iter().enumerate() {
+            if parents.is_empty() {
+                roots += 1;
+                pending.push(i);
+            } else if parents.len() > 1 {
+                all_single_parent = false;
+            }
+        }
+        let mut seen = vec![false; node_count];
         while let Some(node) = pending.pop() {
             if std::mem::replace(&mut seen[node], true) {
                 continue;
             }
-            pending.extend(
-                parents
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, p)| p.contains(&node).then_some(i)),
-            );
+            for &child in &children[node] {
+                if !seen[child] {
+                    pending.push(child);
+                }
+            }
         }
         // 身份由端点、语义和同类边序号决定，插入无关边不改变已有边的身份。
         let mut occurrences = HashMap::new();
@@ -257,9 +275,7 @@ impl Builder {
             edges: self.edges,
             class_defs: self.class_defs,
             inline_styles: self.inline_styles,
-            forest: roots > 1
-                && seen.iter().all(|seen| *seen)
-                && parents.iter().all(|parents| parents.len() <= 1),
+            forest: roots > 1 && seen.iter().all(|seen| *seen) && all_single_parent,
             containers: self.containers,
             uses_v11_syntax: self.uses_v11_syntax,
         };
@@ -442,7 +458,7 @@ fn parse_subgraph(
         Some((title.clone(), title_range.clone())),
         class,
         at..at + text.len(),
-    );
+    )?;
     if builder.nodes[index].kind == GraphNodeKind::Container
         || existing
             .is_some_and(|index| builder.defined[index] || builder.nodes[index].owner.is_some())
@@ -454,7 +470,7 @@ fn parse_subgraph(
     builder.nodes[index].source_range = at..at + text.len();
     builder.defined[index] = true;
     if let Some(parent_idx) = parent
-        && !builder.containers[parent_idx].members.contains(&index)
+        && builder.container_members[parent_idx].insert(index)
     {
         builder.containers[parent_idx].members.push(index);
     }
@@ -469,6 +485,7 @@ fn parse_subgraph(
         title_range,
         source_range: at..at + text.len(),
     });
+    builder.container_members.push(HashSet::new());
     Ok(container)
 }
 
@@ -533,7 +550,7 @@ fn parse_statement(
             None,
             None,
             id_at..id_at + id.len(),
-        );
+        )?;
         builder.inline_styles.insert(id.into(), style);
         return Ok(());
     }
@@ -553,7 +570,7 @@ fn parse_statement(
                 None,
                 Some(class.trim().into()),
                 id_at..id_at + id.len(),
-            );
+            )?;
             id_at += id.len() + 1;
         }
         return Ok(());
@@ -570,6 +587,13 @@ fn parse_statement(
         let parsed = parse_connector(text, &mut cursor, at)?;
         let connector_range = at + connector_at..at + cursor;
         let targets = parse_node_set(text, &mut cursor, at, builder)?;
+        let added = previous
+            .len()
+            .checked_mul(targets.len())
+            .ok_or_else(|| unsupported(connector_range.clone(), "graph_edge_limit"))?;
+        if builder.edges.len().saturating_add(added) > MAX_GRAPH_EDGES {
+            return Err(unsupported(connector_range, "graph_edge_limit"));
+        }
         for from in &previous {
             for to in &targets {
                 let (from_index, to_index, edge_connector) = if parsed.reverse {
@@ -589,13 +613,7 @@ fn parse_statement(
                     id: builder.edges.len(),
                     from: from_index,
                     to: to_index,
-                    source_range: from_range(
-                        &previous,
-                        &targets,
-                        from_index,
-                        to_index,
-                        parsed.reverse,
-                    ),
+                    source_range: from.range.start..to.range.end.max(from.range.start),
                     connector_range: connector_range.clone(),
                     label: parsed.label.clone(),
                     label_range: parsed.label_range.clone(),
@@ -617,25 +635,6 @@ fn parse_statement(
     }
 }
 
-fn from_range(
-    previous: &[NodeRef],
-    targets: &[NodeRef],
-    from: usize,
-    to: usize,
-    reverse: bool,
-) -> Range<usize> {
-    let (left, right) = if reverse { (to, from) } else { (from, to) };
-    let source = previous
-        .iter()
-        .find(|node| node.index == left)
-        .expect("parsed source");
-    let target = targets
-        .iter()
-        .find(|node| node.index == right)
-        .expect("parsed target");
-    source.range.start..target.range.end
-}
-
 fn parse_node_set(
     text: &str,
     cursor: &mut usize,
@@ -647,6 +646,12 @@ fn parse_node_set(
         skip_space(text, cursor);
         if !text[*cursor..].starts_with('&') {
             return Ok(nodes);
+        }
+        if nodes.len() >= MAX_GRAPH_EDGES {
+            return Err(unsupported(
+                at + *cursor..at + text.len(),
+                "graph_edge_limit",
+            ));
         }
         *cursor += 1;
         nodes.push(parse_node(text, cursor, at, builder)?);
@@ -688,7 +693,7 @@ fn parse_node(
         label.map(|(label, range)| (label, at + range.start..at + range.end)),
         class,
         at + start..at + end,
-    );
+    )?;
     Ok(NodeRef {
         index,
         range: at + start..at + end,
