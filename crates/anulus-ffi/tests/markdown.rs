@@ -177,3 +177,31 @@ fn local_markdown_anchors_resolve_to_the_underlying_file() {
         })
     );
 }
+
+#[test]
+fn deeply_nested_yaml_frontmatter_lists_are_bounded_and_fast() {
+    use std::time::{Duration, Instant};
+
+    let nested = format!("{}leaf{}", "[".repeat(10_000), "]".repeat(10_000));
+    let source = format!("---\ntags: {nested}\nplain: [a, \"b\", 'c']\n---\n\nBody text.\n");
+    let handle = std::thread::Builder::new()
+        .name("yaml-depth-check".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let engine = MarkdownEngineHandle::new().unwrap();
+            let started = Instant::now();
+            let document = engine.prepare_markdown(source, false, false, 700.0, false, None);
+            (document, started.elapsed())
+        })
+        .unwrap();
+    let (document, elapsed) = handle.join().unwrap();
+    assert!(
+        elapsed < Duration::from_millis(50),
+        "deeply nested YAML frontmatter took {elapsed:?}, expected < 50ms"
+    );
+    assert_eq!(document.frontmatter.len(), 2);
+    assert_eq!(document.frontmatter[0].key, "tags");
+    assert!(document.frontmatter[0].value.contains("leaf"));
+    assert_eq!(document.frontmatter[1].key, "plain");
+    assert_eq!(document.frontmatter[1].value, "a, b, c");
+}
