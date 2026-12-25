@@ -381,7 +381,7 @@ struct Active {
     approvals: BTreeMap<ApprovalId, PendingApproval>,
     user_inputs: BTreeMap<UserInputId, PendingUserInput>,
     input_wait_started: Option<Instant>,
-    answered: Vec<Value>,
+    handled_requests: usize,
     items: BTreeMap<String, Item>,
     error_emitted: bool,
 }
@@ -1186,7 +1186,7 @@ impl Worker {
             approvals: BTreeMap::new(),
             user_inputs: BTreeMap::new(),
             input_wait_started: None,
-            answered: Vec::new(),
+            handled_requests: 0,
             items: BTreeMap::new(),
             error_emitted: false,
         });
@@ -1302,8 +1302,8 @@ impl Worker {
         let (resolved, empty) = {
             let active = self.active.as_mut().unwrap();
             let resolved = active.approvals.remove(&id);
-            if let Some(pending) = resolved {
-                active.answered.push(pending.wire_id);
+            if resolved.is_some() {
+                active.handled_requests += 1;
                 active.last_activity = now;
                 if !active.heard {
                     active.begun = now;
@@ -1412,8 +1412,8 @@ impl Worker {
         now: Instant,
     ) {
         let active = self.active.as_mut().unwrap();
-        let pending = active.user_inputs.remove(&id).unwrap();
-        active.answered.push(pending.wire_id);
+        active.user_inputs.remove(&id).unwrap();
+        active.handled_requests += 1;
         active.last_activity = now;
         if active.user_inputs.is_empty() {
             if let Some(started) = active.input_wait_started.take() {
@@ -1760,11 +1760,10 @@ impl Worker {
         {
             return self.respond(&id, route.decline());
         }
-        if active.answered.contains(&id)
-            || active
-                .approvals
-                .values()
-                .any(|pending| pending.wire_id == id)
+        if active
+            .approvals
+            .values()
+            .any(|pending| pending.wire_id == id)
             || active
                 .user_inputs
                 .values()
@@ -1772,24 +1771,29 @@ impl Worker {
         {
             return Ok(());
         }
-        if active.answered.len() + active.approvals.len() + active.user_inputs.len() >= MAX_ITEMS {
+        if active.handled_requests + active.approvals.len() + active.user_inputs.len() >= MAX_ITEMS
+        {
             self.respond(&id, route.decline())?;
             return Err(RuntimeError::new(ErrorCode::QueueFull, "approval_history"));
         }
-        if matches!(route, RequestRoute::UserInput(_)) {
-            if id.as_str().is_some_and(|id| id.len() > 4096) {
-                return self.respond(&id, route.decline());
-            }
-            if !protocol::user_input::within_budget(params) {
-                active.answered.push(id.clone());
-                return self.respond(&id, route.decline());
-            }
+        if id
+            .as_str()
+            .is_some_and(|id| id.len() > protocol::MAX_APPROVAL_TEXT)
+        {
+            active.handled_requests += 1;
+            return self.respond(&id, route.decline());
+        }
+        if matches!(route, RequestRoute::UserInput(_))
+            && !protocol::user_input::within_budget(params)
+        {
+            active.handled_requests += 1;
+            return self.respond(&id, route.decline());
         }
         let Some(approval) = self.protocol.approval(method, params) else {
             if let RequestRoute::UserInput(route) = route {
                 return self.inbound_user_input(id, route, method, params);
             }
-            active.answered.push(id.clone());
+            active.handled_requests += 1;
             return self.respond(&id, route.decline());
         };
         active.last_activity = self.clock.now();
@@ -1800,7 +1804,7 @@ impl Worker {
             || !self.protocol.permits_approval(&approval)
         {
             active.heard = true;
-            active.answered.push(id.clone());
+            active.handled_requests += 1;
             return self.respond(&id, approval.route.result(denial(&approval.choices)));
         }
         self.approval_serial += 1;
@@ -1852,11 +1856,11 @@ impl Worker {
             } else {
                 UserInputDisposition::Declined
             };
-            active.answered.push(wire_id.clone());
+            active.handled_requests += 1;
             return self.respond(&wire_id, route.result(disposition));
         }
         let Some(form) = self.protocol.user_input(method, params) else {
-            active.answered.push(wire_id.clone());
+            active.handled_requests += 1;
             return self.respond(&wire_id, route.result(UserInputDisposition::Declined));
         };
         self.user_input_serial += 1;

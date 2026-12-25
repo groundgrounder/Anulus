@@ -84,7 +84,6 @@ pub(crate) struct Choice {
 #[derive(Clone, Copy)]
 pub(crate) enum ApprovalRoute {
     AcpPermission,
-    AcpForm,
     Codex,
 }
 
@@ -97,12 +96,6 @@ impl ApprovalRoute {
                     None => json!({"outcome":"cancelled"}),
                 }
             }),
-            Self::AcpForm => match choice {
-                Some(choice) if allowed(choice) => json!({
-                    "action":"accept","content":{"value":choice.id}
-                }),
-                _ => json!({"action":"decline"}),
-            },
             Self::Codex => {
                 json!({"decision":choice.map_or("decline", |choice| choice.id.as_str())})
             }
@@ -369,31 +362,119 @@ fn model_id(value: &Value) -> Option<ModelId> {
     string(value).map(ModelId)
 }
 
-fn path_fields(value: &Value, keys: &[&str]) -> Vec<PathBuf> {
-    fn collect(value: &Value, keys: &[&str], paths: &mut Vec<PathBuf>) {
+pub(crate) const MAX_APPROVAL_TEXT: usize = 4096;
+pub(crate) const MAX_APPROVAL_OPTIONS: usize = 64;
+pub(crate) const MAX_APPROVAL_PATHS: usize = 256;
+const MAX_PATH_DEPTH: usize = 16;
+const MAX_PATH_NODES: usize = 2048;
+const MAX_PATH_BYTES: usize = 4096;
+
+pub(crate) struct PathCollector {
+    paths: Vec<PathBuf>,
+    visited: usize,
+    failed_closed: bool,
+}
+
+impl PathCollector {
+    pub(crate) fn new() -> Self {
+        Self {
+            paths: Vec::new(),
+            visited: 0,
+            failed_closed: false,
+        }
+    }
+
+    pub(crate) fn fail_closed(&mut self) {
+        if !self.failed_closed {
+            self.failed_closed = true;
+            self.paths.push(PathBuf::new());
+        }
+    }
+
+    pub(crate) fn collect_keys(&mut self, value: &Value, keys: &[&str]) {
+        if self.failed_closed {
+            return;
+        }
+        self.visited += 1;
+        if self.visited > MAX_PATH_NODES {
+            self.fail_closed();
+            return;
+        }
         match value {
             Value::Null => {}
-            Value::String(path) if !path.trim().is_empty() => paths.push(path.into()),
+            Value::Object(map) => {
+                for key in keys {
+                    if let Some(entry) = map.get(*key) {
+                        self.collect_value(entry, keys, 0);
+                        if self.failed_closed {
+                            return;
+                        }
+                    }
+                }
+            }
+            _ => self.fail_closed(),
+        }
+    }
+
+    pub(crate) fn collect_raw_input(&mut self, value: &Value, keys: &[&str]) {
+        if self.failed_closed {
+            return;
+        }
+        match value {
+            Value::Null => {}
+            Value::Object(_) => self.collect_keys(value, keys),
+            Value::String(text) if text.trim().is_empty() => {}
+            Value::String(text) => match serde_json::from_str::<Value>(text) {
+                Ok(parsed @ Value::Object(_)) => self.collect_keys(&parsed, keys),
+                Ok(_) | Err(_) => self.fail_closed(),
+            },
+            _ => self.fail_closed(),
+        }
+    }
+
+    fn collect_value(&mut self, value: &Value, keys: &[&str], depth: usize) {
+        if self.failed_closed {
+            return;
+        }
+        self.visited += 1;
+        if depth > MAX_PATH_DEPTH || self.visited > MAX_PATH_NODES {
+            self.fail_closed();
+            return;
+        }
+        match value {
+            Value::Null => {}
+            Value::String(path) if !path.trim().is_empty() && path.len() <= MAX_PATH_BYTES => {
+                if self.paths.len() >= MAX_APPROVAL_PATHS {
+                    self.fail_closed();
+                    return;
+                }
+                self.paths.push(path.into());
+            }
             Value::Array(values) => {
-                for value in values {
-                    collect(value, keys, paths);
+                for entry in values {
+                    self.collect_value(entry, keys, depth + 1);
+                    if self.failed_closed {
+                        return;
+                    }
                 }
             }
             Value::Object(map) if keys.iter().any(|key| map.contains_key(*key)) => {
                 for key in keys {
-                    if let Some(value) = map.get(*key) {
-                        collect(value, keys, paths);
+                    if let Some(entry) = map.get(*key) {
+                        self.collect_value(entry, keys, depth + 1);
+                        if self.failed_closed {
+                            return;
+                        }
                     }
                 }
             }
-            _ => paths.push(PathBuf::new()),
+            _ => self.fail_closed(),
         }
     }
-    let mut paths = Vec::new();
-    for key in keys {
-        collect(&value[*key], keys, &mut paths);
+
+    pub(crate) fn finish(self) -> Vec<PathBuf> {
+        self.paths
     }
-    paths
 }
 
 fn canonical_target(path: &Path) -> Option<PathBuf> {

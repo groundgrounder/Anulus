@@ -256,15 +256,6 @@ fn subagent_input(update: &Value) -> Value {
     input
 }
 
-fn bounded_optional_text(value: Option<&str>, limit: usize) -> Option<String> {
-    let value = value?.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let end = value.floor_char_boundary(value.len().min(limit));
-    (end > 0).then(|| value[..end].to_owned())
-}
-
 fn capture(value: &Value, out: &mut Vec<StructuredContent>) {
     if let Some(content) = value
         .get("structuredContent")
@@ -308,96 +299,63 @@ pub(super) fn finished(result: &Value) -> RuntimeResult<Finish> {
 }
 
 pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
-    match method {
-        "session/request_permission" => {
-            let tool = &params["toolCall"];
-            let choices = params["options"]
-                .as_array()?
-                .iter()
-                .filter_map(|option| {
-                    let id = option["optionId"].as_str()?;
-                    let kind = match option["kind"].as_str()? {
-                        "allow_once" => ApprovalOptionKind::AllowOnce,
-                        "allow_always" => ApprovalOptionKind::AllowAlways,
-                        "reject_once" => ApprovalOptionKind::RejectOnce,
-                        "reject_always" => ApprovalOptionKind::RejectAlways,
-                        _ => return None,
-                    };
-                    Some(Choice::new(id, option["name"].as_str().unwrap_or(id), kind))
-                })
-                .collect();
-            Some(Approval {
-                route: ApprovalRoute::AcpPermission,
-                title: string(&tool["title"]),
-                item: string(&tool["toolCallId"]),
-                tool_kind: string(&tool["kind"]),
-                paths: tool["locations"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|location| path_fields(location, &["path"]))
-                    .chain(path_fields(
-                        &tool["rawInput"],
-                        &[
-                            "path",
-                            "file_path",
-                            "filePath",
-                            "target_file",
-                            "TargetFile",
-                            "AbsolutePath",
-                            "destination",
-                            "source",
-                            "files",
-                            "paths",
-                        ],
-                    ))
-                    .collect(),
-                choices,
-            })
-        }
-        "elicitation/create" => form(params),
-        _ => None,
-    }
-}
-
-fn form(params: &Value) -> Option<Approval> {
-    let schema = &params["requestedSchema"];
-    let properties = schema["properties"].as_object()?;
-    if params.get("mode").is_some_and(|mode| mode != "form") || properties.len() != 1 {
+    if method != "session/request_permission" {
         return None;
     }
-    let values = properties.get("value")?["enum"].as_array()?;
-    if values.len() > user_input::MAX_OPTIONS {
+    let tool = &params["toolCall"];
+    let options = params["options"].as_array()?;
+    if options.len() > MAX_APPROVAL_OPTIONS {
         return None;
     }
-    let choices: Vec<_> = values
+    let choices = options
         .iter()
-        .map(|value| {
-            let value = user_input::text(value)?;
-            let normalized = value.trim().to_ascii_lowercase().replace([' ', '-'], "_");
-            let kind = match normalized.as_str() {
-                "approve" | "allow" | "accept" | "approve_once" | "allow_once" | "accept_once"
-                | "once" => ApprovalOptionKind::AllowOnce,
-                "always" | "approve_always" | "allow_always" | "accept_always" | "always_allow"
-                | "always_approve" => ApprovalOptionKind::AllowAlways,
-                "deny" | "reject" | "decline" | "deny_once" | "reject_once" => {
-                    ApprovalOptionKind::RejectOnce
-                }
-                "deny_always" | "reject_always" | "always_deny" => ApprovalOptionKind::RejectAlways,
+        .filter_map(|option| {
+            let id = option["optionId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= MAX_APPROVAL_TEXT)?;
+            let kind = match option["kind"].as_str()? {
+                "allow_once" => ApprovalOptionKind::AllowOnce,
+                "allow_always" => ApprovalOptionKind::AllowAlways,
+                "reject_once" => ApprovalOptionKind::RejectOnce,
+                "reject_always" => ApprovalOptionKind::RejectAlways,
                 _ => return None,
             };
-            Some(Choice::new(&value, &value, kind))
+            let label = super::bounded_optional_text(option["name"].as_str(), MAX_APPROVAL_TEXT)
+                .unwrap_or_else(|| id.to_owned());
+            Some(Choice::new(id, &label, kind))
         })
-        .collect::<Option<_>>()?;
-    if !choices.iter().any(allowed) || !choices.iter().any(|choice| !allowed(choice)) {
-        return None;
+        .collect();
+    let mut paths = PathCollector::new();
+    match tool.get("locations") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(locations)) => {
+            for location in locations {
+                paths.collect_keys(location, &["path"]);
+            }
+        }
+        Some(_) => paths.fail_closed(),
     }
+    paths.collect_raw_input(
+        &tool["rawInput"],
+        &[
+            "path",
+            "file_path",
+            "filePath",
+            "target_file",
+            "TargetFile",
+            "AbsolutePath",
+            "destination",
+            "source",
+            "files",
+            "paths",
+        ],
+    );
     Some(Approval {
-        route: ApprovalRoute::AcpForm,
-        title: user_input::text(&params["message"]),
-        item: None,
-        tool_kind: None,
-        paths: Vec::new(),
+        route: ApprovalRoute::AcpPermission,
+        title: super::bounded_optional_text(tool["title"].as_str(), MAX_APPROVAL_TEXT),
+        item: string(&tool["toolCallId"]).filter(|id| id.len() <= MAX_APPROVAL_TEXT),
+        tool_kind: super::bounded_optional_text(tool["kind"].as_str(), 128),
+        paths: paths.finish(),
         choices,
     })
 }

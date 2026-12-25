@@ -2059,28 +2059,47 @@ fn form(peer: &Peer, id: i32, choices: Value) {
 }
 
 #[test]
-fn acp_approval_forms_preserve_approval_choices_and_route_other_enums_to_user_input() {
+fn acp_elicitation_forms_always_route_to_user_input_even_in_auto_approve() {
     let (session, peer) = acp();
+    session
+        .set_permission_mode(PermissionMode::AutoApprove)
+        .unwrap();
     let turn = started(&session, "form");
     let prompt = peer.call("session/prompt");
-    for (id, choice, expected) in [
-        (
-            0,
-            ApprovalDecision::Select(0),
-            json!({"action":"accept","content":{"value":"Approve"}}),
-        ),
-        (1, ApprovalDecision::Deny, json!({"action":"decline"})),
-    ] {
-        form(&peer, id, json!(["Approve", "Approve Always", "Deny"]));
-        let request = approval(&session, turn);
-        session.decide(request.id, choice).unwrap();
-        let reply = peer.outbound.recv_timeout(WAIT).unwrap();
-        assert_eq!(reply["id"], id);
-        assert_eq!(reply["result"], expected);
-        assert!(
-            matches!(next(&session), AgentEvent::ApprovalResolved { id,.. } if id == request.id)
-        );
-    }
+    form(&peer, 0, json!(["Approve", "Approve Always", "Deny"]));
+    let request = user_input(&session, turn);
+    assert_eq!(request.fields.len(), 1);
+    assert_eq!(request.fields[0].id, "value");
+    assert_eq!(request.fields[0].kind, UserInputFieldKind::SingleSelect);
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(40))
+            .is_err()
+    );
+    session
+        .respond_user_input(
+            request.id,
+            UserInputResponse::Submit(vec![answer("value", &["Approve"])]),
+        )
+        .unwrap();
+    let reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(reply["id"], 0);
+    assert_eq!(
+        reply["result"],
+        json!({"action":"accept","content":{"value":"Approve"}})
+    );
+    user_input_resolved(&session, request.id, UserInputDisposition::Submitted);
+
+    form(&peer, 1, json!(["Approve", "Approve Always", "Deny"]));
+    let request = user_input(&session, turn);
+    session
+        .respond_user_input(request.id, UserInputResponse::Decline)
+        .unwrap();
+    let reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"], json!({"action":"decline"}));
+    user_input_resolved(&session, request.id, UserInputDisposition::Declined);
+
     form(&peer, 2, json!(["Green", "Blue"]));
     let request = user_input(&session, turn);
     assert_eq!(request.fields[0].kind, UserInputFieldKind::SingleSelect);
@@ -2455,7 +2474,7 @@ fn codex_user_input_routes_tool_answers_and_mcp_form_by_thread_and_turn() {
 }
 
 #[test]
-fn close_and_timeout_decline_pending_acp_forms() {
+fn close_cancels_pending_acp_elicitation_forms_without_approval_expiry() {
     let (engine, peer) = mock(ACP);
     let clock = ManualClock::new();
     let timeouts = Timeouts {
@@ -2472,41 +2491,21 @@ fn close_and_timeout_decline_pending_acp_forms() {
     let turn = started(&session, "forms");
     peer.call("session/prompt");
     form(&peer, 4, json!(["Approve", "Deny"]));
-    let request = approval(&session, turn);
+    let request = user_input(&session, turn);
     clock.advance();
-    assert_eq!(
-        peer.outbound.recv_timeout(WAIT).unwrap()["result"],
-        json!({"action":"decline"})
+    assert!(
+        peer.outbound
+            .recv_timeout(Duration::from_millis(40))
+            .is_err()
     );
-    assert_eq!(
-        next(&session),
-        AgentEvent::ApprovalResolved {
-            id: request.id,
-            disposition: ApprovalDisposition::Expired
-        }
-    );
-    assert_eq!(
-        session
-            .decide(request.id, ApprovalDecision::AllowOnce)
-            .unwrap_err()
-            .code,
-        ErrorCode::ApprovalExpired
-    );
-    form(&peer, 5, json!(["Approve", "Deny"]));
-    let request = approval(&session, turn);
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
     session.close().unwrap();
     assert_eq!(
-        peer.outbound.recv_timeout(WAIT).unwrap()["result"],
-        json!({"action":"decline"})
+        peer.outbound.recv_timeout(WAIT).unwrap(),
+        json!({"jsonrpc":"2.0","id":4,"result":{"action":"cancel"}})
     );
     peer.call("session/close");
-    assert_eq!(
-        next(&session),
-        AgentEvent::ApprovalResolved {
-            id: request.id,
-            disposition: ApprovalDisposition::Cancelled
-        }
-    );
+    user_input_resolved(&session, request.id, UserInputDisposition::Cancelled);
     assert!(matches!(
         next(&session),
         AgentEvent::TurnFinished {
@@ -4593,6 +4592,264 @@ fn acp_diff_stops_when_the_next_utf8_character_does_not_fit() {
     assert!(
         matches!(next(&session), AgentEvent::ToolUpdated(tool) if tool.content == [prefix.as_str()])
     );
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_string_raw_input_enforces_read_only_paths_and_fails_closed_on_invalid_or_over_budget() {
+    use std::{fs, path::PathBuf};
+
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let temp =
+        TestDir(std::env::temp_dir().join(format!("anulus-str-rawinput-{}", std::process::id())));
+    let checkout = temp.0.join("checkout");
+    let reports = temp.0.join("reports");
+    fs::create_dir_all(&checkout).unwrap();
+    fs::create_dir(&reports).unwrap();
+    fs::write(reports.join("existing.md"), "# Report").unwrap();
+
+    let (mock, peer) = mock(ACP);
+    let mut cfg = config(Adapter::Acp);
+    cfg.cwd = checkout;
+    cfg.access_scope = AccessScope::ReadOnly;
+    cfg.permission_mode = PermissionMode::AutoApprove;
+    cfg.writable_roots = vec![reports];
+    let session = runtime([mock]).start(cfg).unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let turn = started(&session, "string rawInput checks");
+    let prompt = peer.call("session/prompt");
+
+    let mut deep = json!("../reports/existing.md");
+    for _ in 0..20 {
+        deep = json!([deep]);
+    }
+    let too_many_paths: Vec<String> = (0..257)
+        .map(|i| format!("../reports/file-{i}.md"))
+        .collect();
+
+    let cases = [
+        (
+            "outside-path-in-json-string-with-allowed-location",
+            json!({
+                "kind":"edit",
+                "locations":[{"path":"../reports/existing.md"}],
+                "rawInput": json!({"file_path":"src.rs"}).to_string(),
+            }),
+            false,
+        ),
+        (
+            "invalid-non-empty-string-raw-input-fails-closed",
+            json!({
+                "kind":"edit",
+                "locations":[{"path":"../reports/existing.md"}],
+                "rawInput": "{not valid json",
+            }),
+            false,
+        ),
+        (
+            "non-object-json-string-raw-input-fails-closed",
+            json!({
+                "kind":"edit",
+                "locations":[{"path":"../reports/existing.md"}],
+                "rawInput": "\"../reports/existing.md\"",
+            }),
+            false,
+        ),
+        (
+            "too-many-paths-fails-closed",
+            json!({
+                "kind":"edit",
+                "rawInput": json!({"paths": too_many_paths}).to_string(),
+            }),
+            false,
+        ),
+        (
+            "excessive-nesting-depth-fails-closed",
+            json!({
+                "kind":"edit",
+                "rawInput": {"paths": deep},
+            }),
+            false,
+        ),
+        (
+            "valid-in-root-json-string-raw-input-allowed",
+            json!({
+                "kind":"edit",
+                "rawInput": json!({"file_path":"../reports/new.md"}).to_string(),
+            }),
+            true,
+        ),
+        (
+            "valid-in-root-location-with-empty-string-raw-input-allowed",
+            json!({
+                "kind":"edit",
+                "locations":[{"path":"../reports/existing.md"}],
+                "rawInput": "   ",
+            }),
+            true,
+        ),
+    ];
+
+    for (index, (label, mut tool, allowed)) in cases.into_iter().enumerate() {
+        let id = format!("str-case-{index}");
+        tool["toolCallId"] = json!("edit-call");
+        peer.frame(json!({
+            "jsonrpc":"2.0","method":"session/request_permission","id":id,"params":{
+                "sessionId":"acp-engine","toolCall":tool,"options":[
+                    {"optionId":"allow","kind":"allow_once"},
+                    {"optionId":"deny","kind":"reject_once"}
+                ]
+            }
+        }));
+        if allowed {
+            let AgentEvent::ApprovalRequested(request) = next(&session) else {
+                panic!("expected ApprovalRequested for {label}");
+            };
+            assert_eq!(
+                next(&session),
+                AgentEvent::ApprovalResolved {
+                    id: request.id,
+                    disposition: ApprovalDisposition::Allowed
+                }
+            );
+        }
+        let response = peer.outbound.recv_timeout(WAIT).unwrap();
+        assert_eq!(response["id"], id, "{label}");
+        assert_eq!(
+            response["result"]["outcome"]["optionId"],
+            if allowed { "allow" } else { "deny" },
+            "{label}"
+        );
+        assert!(session.events().try_recv().is_err(), "{label}");
+    }
+
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn inbound_approval_budgets_reject_oversized_ids_and_options_and_allow_reusing_completed_ids() {
+    let (session, peer) = acp();
+    let turn = started(&session, "approval budgets and id reuse");
+    let prompt = peer.call("session/prompt");
+
+    // 1. Oversized wire ID (> 4096 bytes) on an approval request is immediately declined.
+    let huge_id = "x".repeat(4097);
+    peer.approval(json!(huge_id), "tool-huge");
+    let response = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(response["id"], huge_id);
+    assert_eq!(
+        response["result"],
+        json!({"outcome":{"outcome":"cancelled"}})
+    );
+    assert!(session.events().try_recv().is_err());
+
+    // 2. Excessive approval option count (> 64) is immediately declined.
+    let too_many_options: Vec<_> = (0..65)
+        .map(|i| json!({"optionId":format!("opt-{i}"),"kind":"allow_once","name":"Allow"}))
+        .collect();
+    peer.frame(json!({
+        "jsonrpc":"2.0","method":"session/request_permission","id":"too-many-opts","params":{
+            "sessionId":"acp-engine",
+            "toolCall":{"toolCallId":"tool-opts","title":"Big"},
+            "options":too_many_options
+        }
+    }));
+    let response = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(response["id"], "too-many-opts");
+    assert_eq!(
+        response["result"],
+        json!({"outcome":{"outcome":"cancelled"}})
+    );
+    assert!(session.events().try_recv().is_err());
+
+    // 3. Long approval title and option label are bounded to 4096 bytes,
+    //    duplicate pending ID is ignored, and reusing the same ID after completion works.
+    let long_title = "t".repeat(5000);
+    let long_label = "l".repeat(5000);
+    let send_reused_approval = |tool_id: &str| {
+        peer.frame(json!({
+            "jsonrpc":"2.0","method":"session/request_permission","id":"reused-id","params":{
+                "sessionId":"acp-engine",
+                "toolCall":{"toolCallId":tool_id,"title":long_title},
+                "options":[
+                    {"optionId":"allow","kind":"allow_once","name":long_label},
+                    {"optionId":"deny","kind":"reject_once","name":"Deny"}
+                ]
+            }
+        }));
+    };
+    send_reused_approval("tool-first");
+    let first = approval(&session, turn);
+    assert_eq!(first.title.as_deref().map(str::len), Some(4096));
+    assert_eq!(first.options[0].label.len(), 4096);
+    // Duplicate while still pending must be ignored.
+    send_reused_approval("tool-duplicate-pending");
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err()
+    );
+    session
+        .decide(first.id, ApprovalDecision::AllowOnce)
+        .unwrap();
+    let reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(reply["id"], "reused-id");
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: first.id,
+            disposition: ApprovalDisposition::Allowed
+        }
+    );
+
+    // Reusing the same JSON-RPC request ID after completion must succeed.
+    send_reused_approval("tool-second");
+    let second = approval(&session, turn);
+    assert_ne!(second.id, first.id);
+    session.decide(second.id, ApprovalDecision::Deny).unwrap();
+    let reply = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(reply["id"], "reused-id");
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: second.id,
+            disposition: ApprovalDisposition::Denied
+        }
+    );
+
+    // Same for user input: reusing a completed wire ID must succeed.
+    let schema = json!({"properties":{"q":{"type":"string"}}});
+    acp_input(&peer, "reused-id", schema.clone());
+    let first_input = user_input(&session, turn);
+    session
+        .respond_user_input(
+            first_input.id,
+            UserInputResponse::Submit(vec![answer("q", &["one"])]),
+        )
+        .unwrap();
+    assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "reused-id");
+    user_input_resolved(&session, first_input.id, UserInputDisposition::Submitted);
+
+    acp_input(&peer, "reused-id", schema);
+    let second_input = user_input(&session, turn);
+    assert_ne!(second_input.id, first_input.id);
+    session
+        .respond_user_input(second_input.id, UserInputResponse::Decline)
+        .unwrap();
+    assert_eq!(peer.outbound.recv_timeout(WAIT).unwrap()["id"], "reused-id");
+    user_input_resolved(&session, second_input.id, UserInputDisposition::Declined);
+
     peer.acp_finish(&prompt, "end_turn", None);
     finished(&session, turn, TurnStatus::Completed);
     peer.close_acp(&session);

@@ -315,6 +315,12 @@ pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
     ) {
         return None;
     }
+    if params["availableDecisions"]
+        .as_array()
+        .is_some_and(|values| values.len() > MAX_APPROVAL_OPTIONS)
+    {
+        return None;
+    }
     let mut choices = Vec::new();
     for (id, label, kind) in [
         ("accept", "Allow once", ApprovalOptionKind::AllowOnce),
@@ -333,15 +339,25 @@ pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
             choices.push(Choice::new(id, label, kind));
         }
     }
+    let mut paths = PathCollector::new();
+    match params.get("changes") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for change in items {
+                paths.collect_keys(change, &["path"]);
+            }
+        }
+        Some(_) => paths.fail_closed(),
+    }
+    paths.collect_keys(params, &["grantRoot", "path", "filePath"]);
     Some(Approval {
         route: ApprovalRoute::Codex,
-        title: string(&params["reason"]).or_else(|| string(&params["command"])),
-        item: string(&params["itemId"]),
+        title: super::bounded_optional_text(params["reason"].as_str(), MAX_APPROVAL_TEXT).or_else(
+            || super::bounded_optional_text(params["command"].as_str(), MAX_APPROVAL_TEXT),
+        ),
+        item: string(&params["itemId"]).filter(|id| id.len() <= MAX_APPROVAL_TEXT),
         tool_kind: (method == "item/fileChange/requestApproval").then(|| "edit".into()),
-        paths: changes(params)
-            .flat_map(|change| path_fields(change, &["path"]))
-            .chain(path_fields(params, &["grantRoot", "path", "filePath"]))
-            .collect(),
+        paths: paths.finish(),
         choices,
     })
 }
