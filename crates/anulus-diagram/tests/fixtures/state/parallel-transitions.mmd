@@ -1,0 +1,13 @@
+stateDiagram-v2
+  state "草稿" as Draft
+  state "审核中" as Review
+  state "已发布" as Published
+  state "已归档" as Archived
+  [*] --> Draft
+  Draft --> Review : 提交审核材料
+  Review --> Draft : 退回修改意见
+  Review --> Published : 审核通过并排期
+  Review --> Review : 补充说明
+  Published --> Archived : 到期自动归档
+  Published --> Draft : 撤回重新编辑
+  Archived --> [*]

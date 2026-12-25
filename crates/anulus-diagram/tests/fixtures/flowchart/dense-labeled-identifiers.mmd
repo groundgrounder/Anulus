@@ -1,0 +1,13 @@
+flowchart TB
+  S[OfflineSampleBufferSource] -->|分片索引| P[批处理调度器]
+  S -->|加载配置| C[checkpoint_shard_manifest_registry]
+  P -->|每条记录发请求| W[推理执行节点]
+  P -->|传输运行参数| W
+  P -->|派发批次| D[OfflineFeatureStreamManager]
+  C -->|传输权重参数| D
+  C -->|请求状态| W
+  W -->|汇总特征| A[StreamMetricsAggregatorService]
+  D -->|写入指标| A
+  D -->|状态回传| P
+  A -->|校验重试| W
+  A -->|持久化输出| O([流水线完成])

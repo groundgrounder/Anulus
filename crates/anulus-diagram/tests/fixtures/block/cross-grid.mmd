@@ -1,0 +1,18 @@
+block-beta
+  columns 4
+  src["数据源"] space parse["解析"] check["校验"]
+  block:mid:4
+    columns 3
+    clean["清洗"] merge["合并"] enrich["补全"]
+  end
+  store["归档"] space report["报表"] alert["告警"]
+  src --> parse
+  parse -- "结构化" --> check
+  src --> clean
+  check -- "通过" --> merge
+  clean --> merge
+  merge --> enrich
+  enrich -- "完成" --> report
+  merge --> store
+  check -- "异常" --> alert
+  parse --> enrich

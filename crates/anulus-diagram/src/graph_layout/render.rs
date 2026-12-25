@@ -10,6 +10,8 @@ pub(super) struct LayoutState {
     pub rank_count: usize,
     pub height: f64,
     pub column_paths: Option<Vec<Vec<Point>>>,
+    /// ELK Layered 管线给出的完整正交路径与骑线标签；节点未被 previous 移动时直接使用。
+    pub layered_routes: Option<crate::graph_router::Routes>,
     pub retained_nodes: usize,
     pub stability_reason: String,
 }
@@ -31,6 +33,7 @@ pub(super) fn assemble_scene(
         rank_count,
         height,
         column_paths,
+        layered_routes,
         retained_nodes,
         stability_reason,
     } = state;
@@ -46,7 +49,11 @@ pub(super) fn assemble_scene(
                 .map(|label| fonts.measure(label.trim_end(), EDGE_LABEL_SIZE, 400).width)
         })
         .collect::<Vec<_>>();
-    let routed = if let Some(paths) = column_paths {
+    let is_column_tree = column_paths.is_some();
+    let is_spline = !is_column_tree;
+    let routed = if let Some(routes) = layered_routes {
+        routes
+    } else if let Some(paths) = column_paths {
         crate::graph_router::Routes {
             paths,
             labels: vec![None; graph.edges.len()],
@@ -59,7 +66,7 @@ pub(super) fn assemble_scene(
             Direction::LeftToRight | Direction::RightToLeft
         )
         .then_some(groups.as_slice());
-        crate::graph_router::route(
+        let mut routes = crate::graph_router::route(
             graph,
             &boxes
                 .iter()
@@ -76,16 +83,123 @@ pub(super) fn assemble_scene(
             height,
             &label_widths,
             options.previous.as_ref().filter(|_| retained_nodes > 0),
-        )?
+        )?;
+        // 将多带折行子图与容器骨架图中的折线统一拟合为避障平滑样条（保留 2 点直连直线）。
+        let top_card_y = boxes
+            .iter()
+            .map(|node| node.rect.y)
+            .fold(f64::INFINITY, f64::min);
+        let mut smoothed = routes.paths.clone();
+        for (idx, edge) in graph.edges.iter().enumerate() {
+            if !edge.visible || smoothed[idx].len() <= 2 {
+                continue;
+            }
+            let obstacles: Vec<Rect> = boxes
+                .iter()
+                .enumerate()
+                .filter(|&(n, _)| n != edge.from && n != edge.to)
+                .map(|(_, b)| b.rect)
+                .collect();
+            let avoid_paths: Vec<Vec<Point>> = smoothed
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| j != idx && graph.edges[j].visible)
+                .map(|(_, p)| p.clone())
+                .collect();
+            let avoid_labels: Vec<Rect> = routes
+                .labels
+                .iter()
+                .enumerate()
+                .filter_map(|(j, rect)| (j != idx).then_some(*rect).flatten())
+                .collect();
+            let orig_min_y = smoothed[idx]
+                .iter()
+                .map(|p| p.y)
+                .fold(f64::INFINITY, f64::min);
+            let min_y = if top_card_y.is_finite() && orig_min_y >= top_card_y - 0.5 {
+                Some(top_card_y - 0.25)
+            } else {
+                None
+            };
+            smoothed[idx] = elk::corridor::smooth_corridor_spline(
+                &smoothed[idx],
+                &elk::corridor::CorridorSmoothOptions {
+                    obstacles: &obstacles,
+                    canvas: (options.width, height),
+                    min_y,
+                    avoid_paths: &avoid_paths,
+                    avoid_labels: &avoid_labels,
+                    clearance: 2.0,
+                },
+            );
+        }
+        routes.paths = smoothed;
+        if routes.labels.iter().any(Option::is_some) {
+            let cards: Vec<Rect> = boxes.iter().map(|b| b.rect).collect();
+            let label_sizes: Vec<Option<(f64, f64)>> = label_widths
+                .iter()
+                .map(|w| w.map(|width| (width, EDGE_LABEL_HEIGHT)))
+                .collect();
+            let start_markers: Vec<bool> = graph
+                .edges
+                .iter()
+                .map(|e| e.connector.start != crate::Marker::None)
+                .collect();
+            let end_markers: Vec<bool> = graph
+                .edges
+                .iter()
+                .map(|e| e.connector.end != crate::Marker::None)
+                .collect();
+            let cross = if matches!(
+                graph.direction,
+                Direction::TopToBottom | Direction::BottomToTop
+            ) {
+                Point { x: 1.0, y: 0.0 }
+            } else {
+                Point { x: 0.0, y: 1.0 }
+            };
+            let bow_hints = vec![0.0; graph.edges.len()];
+            let loop_apexes = vec![None; graph.edges.len()];
+            routes.labels = elk::corridor::verify_or_replace_spline_labels(
+                routes.labels,
+                &elk::corridor::GeneralLabelInput {
+                    paths: &routes.paths,
+                    external_paths: &[],
+                    label_sizes: &label_sizes,
+                    pads: &crate::graph_router::label::FLOWCHART_PADS,
+                    obstacles: &cards,
+                    cards: &cards,
+                    existing_labels: &[],
+                    start_markers: &start_markers,
+                    end_markers: &end_markers,
+                    symbol_clearance: 0.0,
+                    bow_hints: &bow_hints,
+                    loop_apexes: &loop_apexes,
+                    cross,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: options.width,
+                        height,
+                    },
+                },
+            );
+        }
+        routes
     };
     let edge_paths = routed.paths;
+    let corner_radius = if is_spline {
+        0.0
+    } else {
+        theme::EDGE_CORNER_RADIUS
+    };
     for (edge, points) in graph.edges.iter().zip(&edge_paths) {
         if !edge.visible {
             continue;
         }
         primitives.push(Primitive::GraphPath {
             edge_id: edge.id,
-            corner_radius: theme::EDGE_CORNER_RADIUS,
+            corner_radius,
             points: points.clone(),
             source_range: edge.source_range.clone(),
             label_range: edge.label_range.clone(),
@@ -106,7 +220,11 @@ pub(super) fn assemble_scene(
             let measured = fonts.measure(label, EDGE_LABEL_SIZE, 400);
             let rect =
                 routed.labels[index].ok_or_else(|| LayoutError("Missing edge label".into()))?;
-            theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            if is_spline {
+                theme.push_edge_label_halo(&mut primitives, edge.id, rect);
+            } else {
+                theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            }
             let mut x = rect.x + (rect.width - measured.width) / 2.0;
             for run in measured.runs {
                 primitives.push(Primitive::Text(TextSpan {

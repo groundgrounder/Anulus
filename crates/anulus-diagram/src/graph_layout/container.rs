@@ -117,6 +117,7 @@ pub(super) fn layout_container_graph(
     options: &LayoutOptions,
     fonts: &mut dyn FontMetrics,
 ) -> Result<GraphScene, LayoutError> {
+    let started = Instant::now();
     if !options.width.is_finite() || options.width < 120.0 {
         return Err(LayoutError(
             "Width must be a finite value of at least 120px".into(),
@@ -309,7 +310,7 @@ pub(super) fn layout_container_graph(
     )?;
 
     Ok(compose_container_scene(
-        graph, options, fonts, contents, outer, &depths, pad,
+        graph, options, fonts, contents, outer, &depths, pad, started,
     ))
 }
 
@@ -322,6 +323,7 @@ fn compose_container_scene(
     outer: GraphScene,
     depths: &[usize],
     pad: f64,
+    started: Instant,
 ) -> GraphScene {
     let theme = DiagramTheme::new(options.theme);
     let node_by_id: HashMap<&str, usize> = graph
@@ -609,7 +611,7 @@ fn compose_container_scene(
             .iter()
             .zip(&measured)
             .map(|(edge, measured)| {
-                RouteEdge::simple(
+                let mut route = RouteEdge::simple(
                     route_index[&edge.from],
                     route_index[&edge.to],
                     PortRule::Auto,
@@ -617,12 +619,15 @@ fn compose_container_scene(
                     measured
                         .as_ref()
                         .map(|measured| (measured.width, EDGE_LABEL_HEIGHT)),
-                )
+                );
+                route.start_marker = edge.connector.start != crate::Marker::None;
+                route.end_marker = edge.connector.end != crate::Marker::None;
+                route
             })
             .collect();
         let mut soft = container_title_rects.clone();
         soft.extend(existing_labels.iter().copied());
-        let routed = route_geometric(&GeometricRequest {
+        let mut routed = route_geometric(&GeometricRequest {
             canvas: (options.width, outer.scene.height),
             nodes: &route_nodes,
             soft: &soft,
@@ -635,11 +640,129 @@ fn compose_container_scene(
             center_vertical: false,
         });
 
-        // 先绘制全部跨边界连线，再绘制避让标签胶囊。
+        // 将跨容器边界折线平滑拟合为无 90° 死角的风格 3 样条（避让非端点卡片、非祖先容器与标题栏）。
+        let contains_rect_loose = |outer_r: Rect, inner_r: Rect| {
+            inner_r.x >= outer_r.x - 0.5
+                && inner_r.y >= outer_r.y - 0.5
+                && inner_r.x + inner_r.width <= outer_r.x + outer_r.width + 0.5
+                && inner_r.y + inner_r.height <= outer_r.y + outer_r.height + 0.5
+        };
+        let mut smoothed = routed.paths.clone();
+        for (idx, edge) in cross_edges.iter().enumerate() {
+            if smoothed[idx].len() <= 2 {
+                continue;
+            }
+            let from_idx = route_index[&edge.from];
+            let to_idx = route_index[&edge.to];
+            let from_rect = route_nodes[from_idx].rect;
+            let to_rect = route_nodes[to_idx].rect;
+            let mut obstacles: Vec<Rect> = route_nodes
+                .iter()
+                .enumerate()
+                .filter(|&(n, rn)| {
+                    if n == from_idx || n == to_idx {
+                        return false;
+                    }
+                    if rn.container
+                        && (contains_rect_loose(rn.rect, from_rect)
+                            || contains_rect_loose(rn.rect, to_rect))
+                    {
+                        return false;
+                    }
+                    true
+                })
+                .map(|(_, rn)| rn.rect)
+                .collect();
+            obstacles.extend(container_title_rects.iter().copied());
+            let mut avoid_paths = existing_paths.clone();
+            for (j, p) in smoothed.iter().enumerate() {
+                if j != idx {
+                    avoid_paths.push(p.clone());
+                }
+            }
+            let mut avoid_labels = existing_labels.clone();
+            for (j, lbl) in routed.labels.iter().enumerate() {
+                if j != idx
+                    && let Some(r) = lbl
+                {
+                    avoid_labels.push(*r);
+                }
+            }
+            smoothed[idx] = elk::corridor::smooth_corridor_spline(
+                &smoothed[idx],
+                &elk::corridor::CorridorSmoothOptions {
+                    obstacles: &obstacles,
+                    canvas: (options.width, outer.scene.height),
+                    min_y: None,
+                    avoid_paths: &avoid_paths,
+                    avoid_labels: &avoid_labels,
+                    clearance: 2.0,
+                },
+            );
+        }
+        routed.paths = smoothed;
+
+        if routed.labels.iter().any(Option::is_some) {
+            let ordinary_cards: Vec<Rect> = route_nodes
+                .iter()
+                .filter(|rn| !rn.container)
+                .map(|rn| rn.rect)
+                .collect();
+            let mut label_obstacles = ordinary_cards.clone();
+            label_obstacles.extend(container_title_rects.iter().copied());
+            let label_sizes: Vec<Option<(f64, f64)>> = measured
+                .iter()
+                .map(|m| m.as_ref().map(|m| (m.width, EDGE_LABEL_HEIGHT)))
+                .collect();
+            let start_markers: Vec<bool> = cross_edges
+                .iter()
+                .map(|e| e.connector.start != crate::Marker::None)
+                .collect();
+            let end_markers: Vec<bool> = cross_edges
+                .iter()
+                .map(|e| e.connector.end != crate::Marker::None)
+                .collect();
+            let cross_axis = if matches!(
+                graph.direction,
+                Direction::TopToBottom | Direction::BottomToTop
+            ) {
+                Point { x: 1.0, y: 0.0 }
+            } else {
+                Point { x: 0.0, y: 1.0 }
+            };
+            let bow_hints = vec![0.0; cross_edges.len()];
+            let loop_apexes = vec![None; cross_edges.len()];
+            routed.labels = elk::corridor::verify_or_replace_spline_labels(
+                routed.labels,
+                &elk::corridor::GeneralLabelInput {
+                    paths: &routed.paths,
+                    external_paths: &existing_paths,
+                    label_sizes: &label_sizes,
+                    pads: &crate::graph_router::label::FLOWCHART_PADS,
+                    obstacles: &label_obstacles,
+                    cards: &ordinary_cards,
+                    existing_labels: &existing_labels,
+                    start_markers: &start_markers,
+                    end_markers: &end_markers,
+                    symbol_clearance: 0.0,
+                    bow_hints: &bow_hints,
+                    loop_apexes: &loop_apexes,
+                    cross: cross_axis,
+                    bounds: Rect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: options.width,
+                        height: outer.scene.height,
+                    },
+                },
+            );
+        }
+
+        // 先绘制全部跨边界样条连线，再绘制轻盈无外框光晕标签。
         for (edge, points) in cross_edges.iter().zip(&routed.paths) {
             primitives.push(Primitive::GraphPath {
                 edge_id: edge.id,
-                corner_radius: theme::EDGE_CORNER_RADIUS,
+                corner_radius: 0.0,
                 points: points.clone(),
                 source_range: edge.source_range.clone(),
                 label_range: edge.label_range.clone(),
@@ -659,7 +782,7 @@ fn compose_container_scene(
                 continue;
             };
             let rect = *rect;
-            theme.push_edge_label_pill(&mut primitives, edge.id, rect);
+            theme.push_edge_label_halo(&mut primitives, edge.id, rect);
             let mut x = rect.x + (rect.width - measured.width).max(0.0) / 2.0;
             for run in measured.runs {
                 if x + run.width > options.width - 2.0 {
@@ -745,7 +868,7 @@ fn compose_container_scene(
             horizontal_overflow,
             node_overlaps,
             fonts: fonts.used_fonts(),
-            layout_ms: outer.scene.metrics.layout_ms,
+            layout_ms: started.elapsed().as_secs_f64() * 1000.0,
             root_hue: None,
             branch_hues: Vec::new(),
             diagram_kind: "flowchart".into(),

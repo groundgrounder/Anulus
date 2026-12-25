@@ -1,0 +1,21 @@
+C4Container
+  title 在线图书馆容器视图
+  Person(reader, "读者", "检索与借阅图书")
+  Person(staff, "馆员", "维护馆藏与审核")
+  System_Boundary(library, "图书馆平台") {
+    Container(web, "网页前端", "TypeScript", "浏览、检索与借阅入口")
+    Container(api, "业务服务", "Rust", "借阅规则与库存校验")
+    Container(search, "检索服务", "Rust", "全文索引与排序")
+    ContainerDb(db, "馆藏数据库", "SQLite", "图书、读者与借阅记录")
+  }
+  System_Ext(mail, "邮件网关", "发送到期提醒")
+  System_Ext(pay, "支付网关", "处理逾期费用")
+  Rel(reader, web, "访问", "HTTPS")
+  Rel(staff, web, "管理馆藏", "HTTPS")
+  Rel(web, api, "调用接口", "JSON")
+  Rel(web, search, "检索请求", "JSON")
+  Rel(api, db, "读写记录", "SQL")
+  Rel(search, db, "同步索引")
+  Rel(api, mail, "发送提醒", "SMTP")
+  Rel(api, pay, "发起扣费", "HTTPS")
+  BiRel(staff, api, "审核借阅")

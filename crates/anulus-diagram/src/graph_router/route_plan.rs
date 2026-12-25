@@ -82,20 +82,40 @@ pub(super) fn plan_edges(
             a_positive = from.x < to.x;
             b_positive = !a_positive;
         }
-        // 回边从靠近目标的竖直边出发，再沿目标朝向源节点的侧面汇入。这样
-        // 不会与同节点的主链端口共用一条竖线，也不会为绕行额外挪动中心端。
+        // 回边从靠近目标的竖直边出发；若与目标跨越多层或水平错开则沿目标朝向源节点的侧面汇入
+        // （保持 research.mmd 等经典长回环外侧走线）；若紧邻上一层且水平投影重叠则直接从底缘汇入，
+        // 避免窄宽下强扭侧入造成折返小环。
         let backward =
             vertical && ((positive && to.y < from.y - 1.0) || (!positive && to.y > from.y + 1.0));
+        let (y_top, y_bot) = if from.y < to.y {
+            (from.y + from.height, to.y)
+        } else {
+            (to.y + to.height, from.y)
+        };
+        let skips_row = nodes.iter().enumerate().any(|(k, (other, _))| {
+            k != edge.from
+                && k != edge.to
+                && other.y >= y_top - 1.0
+                && other.y + other.height <= y_bot + 1.0
+        });
+        let x_overlap = from.x < to.x + to.width - 2.0 && to.x < from.x + from.width - 2.0;
+        let adjacent_direct_back = backward && !skips_row && x_overlap;
         if backward {
             a_vertical = true;
             a_positive = !positive;
-            b_vertical = false;
-            b_positive = from.x + from.width / 2.0 > to.x + to.width / 2.0;
+            if adjacent_direct_back {
+                b_vertical = true;
+                b_positive = positive;
+            } else {
+                b_vertical = false;
+                b_positive = from.x + from.width / 2.0 > to.x + to.width / 2.0;
+            }
         }
         let long_edge = !backward
             && nodes.len() <= 48
             && vertical
             && accepted[index]
+            && skips_row
             && (to.y - from.y).abs() > from.height + to.height + 60.0;
         if long_edge {
             // 连续的长边交替走左右外侧。相邻跳边的区间只在节点层边界相接，
@@ -105,32 +125,48 @@ pub(super) fn plan_edges(
             let side = source_side
                 .or(target_side)
                 .unwrap_or(long_edge_slot % 2 == 1);
-            a_vertical = false;
-            b_vertical = false;
-            a_positive = side;
-            b_positive = side;
+            let from_prefers_vertical =
+                matches!(nodes[edge.from].1, Shape::Diamond | Shape::Stadium)
+                    && from.width >= from.height * 1.3;
+            let to_prefers_vertical = matches!(nodes[edge.to].1, Shape::Diamond | Shape::Stadium)
+                && to.width >= to.height * 1.3;
+            if !from_prefers_vertical {
+                a_vertical = false;
+                a_positive = side;
+            }
+            if !to_prefers_vertical {
+                b_vertical = false;
+                b_positive = side;
+            }
             long_node_side[edge.from] = Some(side);
             long_node_side[edge.to] = Some(side);
             long_edge_slot += 1;
         }
         if long_edge {
-            if graph
-                .edges
-                .iter()
-                .filter(|other| other.from == edge.from)
-                .count()
-                >= 3
+            let from_prefers_vertical =
+                matches!(nodes[edge.from].1, Shape::Diamond | Shape::Stadium)
+                    && from.width >= from.height * 1.3;
+            let to_prefers_vertical = matches!(nodes[edge.to].1, Shape::Diamond | Shape::Stadium)
+                && to.width >= to.height * 1.3;
+            if !from_prefers_vertical
+                && graph
+                    .edges
+                    .iter()
+                    .filter(|other| other.from == edge.from)
+                    .count()
+                    >= 3
             {
                 // 跨带扇出沿左侧，跨带汇合沿右侧，避免来回边共用一条总线。
                 a_vertical = false;
                 a_positive = false;
             }
-            if graph
-                .edges
-                .iter()
-                .filter(|other| other.to == edge.to)
-                .count()
-                >= 3
+            if !to_prefers_vertical
+                && graph
+                    .edges
+                    .iter()
+                    .filter(|other| other.to == edge.to)
+                    .count()
+                    >= 3
             {
                 b_vertical = false;
                 b_positive = true;
@@ -169,16 +205,21 @@ pub(super) fn plan_edges(
         if backward {
             a_vertical = true;
             a_positive = !positive;
-            b_vertical = false;
-            b_positive = from.x + from.width / 2.0 > to.x + to.width / 2.0;
+            if adjacent_direct_back {
+                b_vertical = true;
+                b_positive = positive;
+            } else {
+                b_vertical = false;
+                b_positive = from.x + from.width / 2.0 > to.x + to.width / 2.0;
+            }
         }
-        // 重复边不合并成一条线。不同目标的同源前缀和同目的后缀允许共用端口。
+        // 重复边不合并成一条线。TB/BT 纵向相邻或跨层重复边保持自然端口方向，
+        // 交由分离端口间距、动态层距与网格多泳道并行分道，避免强踢侧边引发翻越顶层的大回环。
         let peers = peer_counts[index];
         let slot = peer_slots[index];
-        // LR 容器内的重复边由 band 决定方向，端口间距与网格通道负责分离；
-        // 其余图仍改走独立外侧通道，标签不挤在相距数像素的共同前后缀上。
         let band_directed = lr_bands.is_some() && accepted[index];
-        if peers > 1 && slot > 0 && !band_directed {
+        let vertical_parallel = vertical && (from.y - to.y).abs() >= 1.0;
+        if peers > 1 && slot > 0 && !band_directed && !vertical_parallel {
             a_vertical = !vertical;
             b_vertical = !vertical;
             a_positive = slot % 2 == 1;
@@ -205,32 +246,27 @@ pub(super) fn compute_ends(
     let edge_sides = &plan.sides;
     let peer_counts = &plan.peer_counts;
     let peer_slots = &plan.peer_slots;
-    let mut port_groups = BTreeMap::<(usize, bool, bool, bool), Vec<usize>>::new();
-    // 独立端口模式下同侧出边与入边共用一组偏移，避免回边从入边端口原路折返而叠线。
-    let group_key = |node: usize, outgoing: bool, vertical: bool, positive: bool| {
-        (node, outgoing && !distinct_ports, vertical, positive)
-    };
+    // 同侧出边与入边始终共用同一组端口偏移，避免同面双向/回边端口重合引发折返打结。
+    let mut port_groups = BTreeMap::<(usize, bool, bool), Vec<(usize, bool)>>::new();
     for (index, edge) in graph.edges.iter().enumerate() {
         let side = edge_sides[index];
         port_groups
-            .entry(group_key(edge.from, true, side.0, side.1))
+            .entry((edge.from, side.0, side.1))
             .or_default()
-            .push(index);
+            .push((index, true));
         port_groups
-            .entry(group_key(edge.to, false, side.2, side.3))
+            .entry((edge.to, side.2, side.3))
             .or_default()
-            .push(index);
+            .push((index, false));
     }
-    for (&(node, outgoing, is_vertical, _), incident) in &mut port_groups {
+    for (&(node, is_vertical, _), incident) in &mut port_groups {
+        let own = nodes[node].0;
+        let own_cx = own.x + own.width / 2.0;
+        let own_cy = own.y + own.height / 2.0;
         incident.sort_by(|a, b| {
-            let other = |index: usize| {
+            let other = |(index, outgoing): (usize, bool)| {
                 let edge = &graph.edges[index];
-                // 合并组里按“另一端”排序：出边看目标，入边看源。
-                if edge.from == node && (outgoing || distinct_ports) && edge.to != node {
-                    nodes[edge.to].0
-                } else if edge.to == node && !outgoing && edge.from != node {
-                    nodes[edge.from].0
-                } else if outgoing {
+                if outgoing {
                     nodes[edge.to].0
                 } else {
                     nodes[edge.from].0
@@ -238,16 +274,34 @@ pub(super) fn compute_ends(
             };
             let first = other(*a);
             let second = other(*b);
-            let coordinate = |rect: Rect| {
-                if is_vertical {
-                    rect.x + rect.width / 2.0
-                } else {
-                    rect.y + rect.height / 2.0
-                }
+            let (ka, kb) = if is_vertical {
+                (first.x + first.width / 2.0, second.x + second.width / 2.0)
+            } else {
+                (first.y + first.height / 2.0, second.y + second.height / 2.0)
             };
-            coordinate(first)
-                .total_cmp(&coordinate(second))
-                .then(a.cmp(b))
+            if (ka - kb).abs() > 1.0 {
+                return ka.total_cmp(&kb);
+            }
+            let (da, db, dir) = if is_vertical {
+                (
+                    (first.y + first.height / 2.0 - own_cy).abs(),
+                    (second.y + second.height / 2.0 - own_cy).abs(),
+                    ka - own_cx,
+                )
+            } else {
+                (
+                    (first.x + first.width / 2.0 - own_cx).abs(),
+                    (second.x + second.width / 2.0 - own_cx).abs(),
+                    ka - own_cy,
+                )
+            };
+            if dir < -1.0 {
+                da.total_cmp(&db).then(a.cmp(b))
+            } else if dir > 1.0 {
+                db.total_cmp(&da).then(a.cmp(b))
+            } else {
+                ka.total_cmp(&kb).then(a.cmp(b))
+            }
         });
     }
     let port_delta = |edge_index: usize, outgoing: bool, is_vertical: bool, is_positive: bool| {
@@ -256,54 +310,60 @@ pub(super) fn compute_ends(
         } else {
             graph.edges[edge_index].to
         };
-        let incident = &port_groups[&group_key(node_index, outgoing, is_vertical, is_positive)];
+        let incident = &port_groups[&(node_index, is_vertical, is_positive)];
+        let count = incident.len();
+        if count <= 1 {
+            return 0.0;
+        }
+        let has_mixed_dir = incident.iter().any(|(_, out)| *out != outgoing);
+        let any_labeled = incident
+            .iter()
+            .any(|(index, _)| graph.edges[*index].label.is_some());
         // LR 容器的汇点即使有三条以上无标签入边，也必须保留可分辨的端口。
         let lr_container_sink = lr_bands.is_some()
             && graph.direction == Direction::LeftToRight
             && !outgoing
-            && incident
-                .iter()
-                .all(|index| graph.edges[*index].label.is_none());
-        // LR 容器内同一对节点的重复边共用 band 方向，必须各自占用端口；
-        // 不同目标的同源前缀和同目的后缀仍允许共用。
-        let repeated = lr_bands.is_some()
-            && incident.iter().any(|index| {
-                incident.iter().any(|other| {
-                    other != index
-                        && graph.edges[*index].from == graph.edges[*other].from
-                        && graph.edges[*index].to == graph.edges[*other].to
-                })
-            });
+            && !any_labeled;
+        // 同一对节点间的平行同向或双向边必须各自占用独立端口。
+        let repeated = incident.iter().any(|(index, _)| {
+            incident.iter().any(|(other, _)| {
+                other != index
+                    && ((graph.edges[*index].from == graph.edges[*other].from
+                        && graph.edges[*index].to == graph.edges[*other].to)
+                        || (graph.edges[*index].from == graph.edges[*other].to
+                            && graph.edges[*index].to == graph.edges[*other].from))
+            })
+        });
+        let (rect, shape) = nodes[node_index];
+        let span = if lr_bands.is_some() {
+            (if is_vertical { rect.width } else { rect.height }) * PORT_SPAN_RATIO
+        } else {
+            super::safe_port_half_span(shape, rect, is_vertical)
+        };
+        let uniform = 2.0 * span / (count - 1) as f64;
         if !distinct_ports
             && !lr_container_sink
             && !repeated
-            && (nodes.len() > 48
-                || (incident.len() > 2
-                    && incident
-                        .iter()
-                        .all(|index| graph.edges[*index].label.is_none())))
+            && !has_mixed_dir
+            && !any_labeled
+            && (nodes.len() > 48 || count > 6 || uniform < 4.0)
         {
             return 0.0;
         }
         let position = incident
             .iter()
-            .position(|index| *index == edge_index)
+            .position(|&(index, out)| index == edge_index && out == outgoing)
             .unwrap_or(0);
-        let count = incident.len();
-        let rect = nodes[node_index].0;
-        // 固定 12px 间距经 ±22% 夹紧后不足 6px 时，按节点同侧可用范围均匀压缩。
-        // 布局已按入边数扩展汇点高度，因此任意数量的无标签入口仍保持至少 6px。
-        let unlabeled = incident
-            .iter()
-            .all(|index| graph.edges[*index].label.is_none());
-        let span = (if is_vertical { rect.width } else { rect.height }) * PORT_SPAN_RATIO;
-        let spacing = if distinct_ports && count > 1 {
-            (2.0 * span / (count - 1) as f64).min(port_gap)
-        } else if !unlabeled || count < 2 || span >= MIN_PORT_GAP * (count as f64 - 2.0) {
+        let desired_gap = if distinct_ports {
+            port_gap
+        } else if lr_bands.is_some() {
             12.0
+        } else if any_labeled && is_vertical {
+            port_gap.max(22.0)
         } else {
-            (2.0 * span / (count - 1) as f64).min(12.0)
+            port_gap
         };
+        let spacing = uniform.min(desired_gap);
         (position as f64 - (count - 1) as f64 / 2.0) * spacing
     };
     let mut ends = Vec::with_capacity(graph.edges.len());
@@ -315,24 +375,23 @@ pub(super) fn compute_ends(
         let slot = peer_slots[index];
         // LR 容器内的重复边共用 band 方向，端口已经分离，外侧短段不能越过目标端口。
         let band_directed = lr_bands.is_some() && accepted[index];
+        let kicked_parallel = peers > 1 && slot > 0 && !band_directed && !a_vertical && !b_vertical;
         let endpoint =
             |node_index: usize, rect: Rect, shape, is_vertical, is_positive, delta: f64| {
-                let clearance = if peers > 1 && slot > 0 && !band_directed {
+                let clearance = if kicked_parallel {
                     28.0 + slot as f64 * 4.0
                 } else {
                     CLEARANCE
                 };
-                let fixed = if is_vertical {
-                    rect.x
-                        + rect.width / 2.0
-                        + delta.clamp(-rect.width * PORT_SPAN_RATIO, rect.width * PORT_SPAN_RATIO)
+                let max_span = if lr_bands.is_some() {
+                    (if is_vertical { rect.width } else { rect.height }) * PORT_SPAN_RATIO
                 } else {
-                    rect.y
-                        + rect.height / 2.0
-                        + delta.clamp(
-                            -rect.height * PORT_SPAN_RATIO,
-                            rect.height * PORT_SPAN_RATIO,
-                        )
+                    super::safe_port_half_span(shape, rect, is_vertical)
+                };
+                let fixed = if is_vertical {
+                    rect.x + rect.width / 2.0 + delta.clamp(-max_span, max_span)
+                } else {
+                    rect.y + rect.height / 2.0 + delta.clamp(-max_span, max_span)
                 };
                 let port = crate::shape::port(shape, rect, is_vertical, fixed, is_positive);
                 // 平行边的外侧短段不能跨过邻近节点；其余路径仍由网格分配独立通道。
@@ -418,33 +477,116 @@ pub(super) fn compute_ends(
             ),
         ));
     }
-    // 同列向右汇入时，长边须包住所有同向短边。将源短段延伸到
-    // 最内侧通道之外，避免等长的居中折线抢占后续边唯一的通道。
+    // 同列向右多汇入或多扇出时，外侧长边须包住所有同向内侧短边。按嵌套深度
+    // 将源短段错开到不越过对端短段的平行车道，避免等长折线抢占后续边唯一通道。
     if lr_bands.is_some() {
-        for (index, edge) in graph.edges.iter().enumerate() {
-            if edge_sides[index] != (false, true, false, false) || !accepted[index] {
-                continue;
+        let same_column = |a: Rect, b: Rect| a.x < b.x + b.width && b.x < a.x + a.width;
+        let orig_stubs: Vec<(f64, f64)> = ends
+            .iter()
+            .map(|((_, stub), (_, end))| (stub.x, end.x))
+            .collect();
+        let right_edges: Vec<usize> = (0..graph.edges.len())
+            .filter(|&i| edge_sides[i] == (false, true, false, false) && accepted[i])
+            .collect();
+        let nesting_depth = |index: usize,
+                             peers: &[(usize, bool)],
+                             outgoing_group: bool|
+         -> usize {
+            let ((source, _), (target, _)) = ends[index];
+            let dir = target.y - source.y;
+            if dir.abs() < 0.001 {
+                return 0;
             }
-            let ((source, stub), (target, end)) = ends[index];
-            let inner = port_groups[&group_key(edge.to, false, false, false)]
+            let src_rect = nodes[graph.edges[index].from].0;
+            let dst_rect = nodes[graph.edges[index].to].0;
+            let candidates: Vec<usize> = peers
                 .iter()
-                .filter(|&&i| {
+                .filter(|&&(_, out)| out == outgoing_group)
+                .map(|&(i, _)| i)
+                .filter(|&i| {
+                    if edge_sides[i] != (false, true, false, false) || !accepted[i] {
+                        return false;
+                    }
                     let ((a, _), (b, _)) = ends[i];
-                    (a.x - source.x).abs() < 0.001
-                        && (a.y - source.y) * (target.y - a.y) > 0.0
-                        && (b.y - target.y) * (target.y - source.y) > 0.0
-                        && (b.y - a.y) * (target.y - source.y) > 0.0
+                    let same_col = if outgoing_group {
+                        same_column(dst_rect, nodes[graph.edges[i].to].0)
+                    } else {
+                        same_column(src_rect, nodes[graph.edges[i].from].0)
+                    };
+                    same_col && (b.y - a.y) * dir > 0.0
                 })
-                .count();
-            let lane = stub.x + inner as f64 * super::grid::CLOSE_GAP;
+                .collect();
+            fn depth_of(
+                cur: usize,
+                dir: f64,
+                ends: &[Ends],
+                candidates: &[usize],
+                outgoing_group: bool,
+                memo: &mut BTreeMap<usize, usize>,
+                visiting: &mut Vec<usize>,
+            ) -> usize {
+                if let Some(&d) = memo.get(&cur) {
+                    return d;
+                }
+                if visiting.contains(&cur) {
+                    return 0;
+                }
+                visiting.push(cur);
+                let ((cs, _), (ct, _)) = ends[cur];
+                let sign = dir.signum();
+                let mut best = 0usize;
+                for &i in candidates {
+                    if i == cur {
+                        continue;
+                    }
+                    let ((a, _), (b, _)) = ends[i];
+                    let overlap = if outgoing_group {
+                        (ct.y - a.y) * sign > -super::grid::CLOSE_GAP
+                    } else {
+                        (ct.y - a.y) * dir > 0.0
+                    };
+                    if (a.y - cs.y) * dir > 0.0 && overlap && (b.y - ct.y) * dir > 0.0 {
+                        best = best.max(
+                            1 + depth_of(i, dir, ends, candidates, outgoing_group, memo, visiting),
+                        );
+                    }
+                }
+                visiting.pop();
+                memo.insert(cur, best);
+                best
+            }
+            let mut memo = BTreeMap::new();
+            let mut visiting = Vec::new();
+            depth_of(
+                index,
+                dir,
+                &ends,
+                &candidates,
+                outgoing_group,
+                &mut memo,
+                &mut visiting,
+            )
+        };
+        let mut stub_updates = Vec::new();
+        for index in right_edges {
+            let edge = &graph.edges[index];
+            let ((_, stub), _) = ends[index];
+            let (orig_stub_x, orig_end_x) = orig_stubs[index];
+            let sink_depth = nesting_depth(index, &port_groups[&(edge.to, false, false)], false);
+            let source_depth = nesting_depth(index, &port_groups[&(edge.from, false, true)], true);
+            let inner = sink_depth.max(source_depth);
+            let lane = orig_stub_x + inner as f64 * super::grid::CLOSE_GAP;
             if inner > 0
-                && lane <= end.x + 0.001
+                && lane <= orig_end_x + 0.001
                 && nodes.iter().enumerate().all(|(i, (r, _))| {
                     i == edge.from || !segment_intersects(stub, Point { x: lane, y: stub.y }, *r)
                 })
             {
-                ends[index].0.1.x = lane;
+                stub_updates.push((index, lane));
             }
+        }
+        for (index, lane) in stub_updates {
+            ends[index].0.1.x = lane;
         }
     }
     ends

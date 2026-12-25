@@ -26,6 +26,134 @@ pub(crate) fn min_port_side(ports: usize) -> f64 {
     ports.saturating_sub(1) as f64 * (MIN_PORT_GAP + PORT_GAP_MARGIN) / (2.0 * PORT_SPAN_RATIO)
 }
 
+/// 节点在指定轴向（`vertical = true` 表示顶/底水平边，`false` 表示左/右竖直边）上
+/// 避开圆角与斜边端点后的安全端口半幅（以边中点为原点）。
+pub(crate) fn safe_port_half_span(shape: Shape, rect: Rect, vertical: bool) -> f64 {
+    let len = if vertical { rect.width } else { rect.height };
+    if len <= 4.0 {
+        return 0.0;
+    }
+    let raw = match shape {
+        Shape::Rectangle | Shape::Rounded | Shape::Container => {
+            let radius = 10.0_f64.min(rect.height / 2.0).min(rect.width / 2.0);
+            (len / 2.0 - radius - 1.5).max(0.0).min(len * 0.36)
+        }
+        Shape::Stadium => {
+            let radius = rect.height.min(rect.width) / 2.0;
+            if vertical {
+                (rect.width / 2.0 - radius - 2.0)
+                    .max(0.0)
+                    .min(rect.width * 0.36)
+            } else {
+                (rect.height * 0.22).min((rect.height / 2.0 - 4.0).max(0.0))
+            }
+        }
+        Shape::Diamond => len * 0.22,
+        Shape::Hexagon => {
+            if vertical {
+                (rect.width * 0.34 - 3.0).max(0.0).min(rect.width * 0.32)
+            } else {
+                rect.height * 0.22
+            }
+        }
+        Shape::Trapezoid
+        | Shape::TrapezoidReverse
+        | Shape::Parallelogram
+        | Shape::ParallelogramReverse
+        | Shape::Asymmetric => {
+            if vertical {
+                (rect.width * 0.34 - 3.0).max(0.0).min(rect.width * 0.32)
+            } else {
+                rect.height * 0.24
+            }
+        }
+        Shape::Circle | Shape::DoubleCircle | Shape::Cloud => len * 0.24,
+        Shape::Document => {
+            let cr = 6.0_f64.min(rect.width * 0.18).min(rect.height * 0.18);
+            if vertical {
+                (rect.width / 2.0 - cr - 2.0)
+                    .max(0.0)
+                    .min(rect.width * 0.34)
+            } else {
+                (rect.height / 2.0 - cr - 4.0)
+                    .max(0.0)
+                    .min(rect.height * 0.26)
+            }
+        }
+        Shape::Delay => {
+            let rr = (rect.height / 2.0).min(rect.width * 0.45);
+            if vertical {
+                (rect.width / 2.0 - rr - 2.0)
+                    .max(0.0)
+                    .min(rect.width * 0.32)
+            } else {
+                rect.height * 0.24
+            }
+        }
+        Shape::NotchedRectangle => {
+            let cut = (rect.height * 0.30)
+                .clamp(8.0, 15.0)
+                .min(rect.width * 0.28)
+                .min(rect.height * 0.45);
+            if vertical {
+                (rect.width / 2.0 - cut - 2.0)
+                    .max(0.0)
+                    .min(rect.width * 0.34)
+            } else {
+                (rect.height / 2.0 - cut - 2.0)
+                    .max(0.0)
+                    .min(rect.height * 0.30)
+            }
+        }
+        Shape::ManualInput => {
+            if vertical {
+                (rect.width * 0.34 - 2.0).max(0.0)
+            } else {
+                rect.height * 0.24
+            }
+        }
+        Shape::Cylinder => {
+            let cap = (rect.height * 0.18).min(10.0);
+            if vertical {
+                rect.width * 0.30
+            } else {
+                (rect.height / 2.0 - cap - 2.0)
+                    .max(0.0)
+                    .min(rect.height * 0.30)
+            }
+        }
+        Shape::Comment => {
+            let radius = 8.0_f64.min(rect.height / 2.0).min(rect.width / 2.0);
+            (len / 2.0 - radius - 2.0).max(0.0).min(len * 0.34)
+        }
+        Shape::Subroutine => {
+            if vertical {
+                (rect.width / 2.0 - 9.0).max(0.0).min(rect.width * 0.34)
+            } else {
+                rect.height * 0.34
+            }
+        }
+        Shape::Text => len * 0.34,
+    };
+    raw.min((len / 2.0 - 2.0).max(0.0))
+}
+
+/// TB/BT 顶/底边容纳 `ports` 个清晰分离端口所需的最短节点宽度（考虑形状圆角/斜边）。
+pub(crate) fn min_port_width_for_shape(shape: Shape, ports: usize, height: f64) -> f64 {
+    if ports <= 1 {
+        return 0.0;
+    }
+    let half_span = (ports - 1) as f64 * (MIN_PORT_GAP + PORT_GAP_MARGIN) / 2.0;
+    match shape {
+        Shape::Rectangle | Shape::Rounded | Shape::Container => {
+            (2.0 * (half_span + 11.5)).max(half_span / 0.36 * 2.0)
+        }
+        Shape::Stadium => (2.0 * (half_span + height / 2.0 + 2.0)).max(half_span / 0.36 * 2.0),
+        Shape::Diamond => half_span / 0.22 * 2.0,
+        _ => half_span / 0.28 * 2.0,
+    }
+}
+
 pub(crate) struct Routes {
     pub paths: Vec<Vec<Point>>,
     pub labels: Vec<Option<Rect>>,
@@ -153,6 +281,8 @@ fn route_structured(
                 y_bounds: None,
                 seed: seeds[index].clone(),
                 seed_label: seed_labels[index],
+                start_marker: edge.connector.start != crate::Marker::None,
+                end_marker: edge.connector.end != crate::Marker::None,
             }
         })
         .collect();
@@ -297,6 +427,8 @@ pub(crate) fn route(
                 y_bounds: y_bounds[index],
                 seed: seeds[index].clone(),
                 seed_label: None,
+                start_marker: edge.connector.start != crate::Marker::None,
+                end_marker: edge.connector.end != crate::Marker::None,
             }
         })
         .collect();
@@ -346,6 +478,46 @@ fn retained_paths(
                 .clone();
             if points.len() < 2 {
                 return None;
+            }
+            let is_orthogonal = points.windows(2).all(|pair| {
+                (pair[0].x - pair[1].x).abs() <= 0.001 || (pair[0].y - pair[1].y).abs() <= 0.001
+            });
+            if !is_orthogonal {
+                let unchanged = [edge.from, edge.to].into_iter().all(|node| {
+                    previous
+                        .nodes
+                        .iter()
+                        .find(|n| n.node_id == graph.nodes[node].id)
+                        .is_some_and(|old| {
+                            let rect = nodes[node].0;
+                            (rect.x - old.rect.x).abs() < 0.01
+                                && (rect.y - old.rect.y).abs() < 0.01
+                                && (rect.width - old.rect.width).abs() < 0.01
+                                && (rect.height - old.rect.height).abs() < 0.01
+                        })
+                });
+                if !unchanged {
+                    return None;
+                }
+                if points.iter().any(|p| {
+                    !p.x.is_finite()
+                        || !p.y.is_finite()
+                        || p.x < 1.0
+                        || p.x > width - 1.0
+                        || p.y < 1.0
+                        || p.y > height - 1.0
+                }) {
+                    return None;
+                }
+                for (i, pair) in points.windows(2).enumerate() {
+                    if nodes.iter().enumerate().any(|(n, (rect, _))| {
+                        !(i == 0 && n == edge.from || i == points.len() - 2 && n == edge.to)
+                            && segment_intersects(pair[0], pair[1], *rect)
+                    }) {
+                        return None;
+                    }
+                }
+                return Some(points);
             }
             for (node, at, adjacent) in [
                 (edge.from, 0, 1),

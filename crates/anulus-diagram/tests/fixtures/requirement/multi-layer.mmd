@@ -1,0 +1,43 @@
+requirementDiagram
+  requirement access {
+    id: 1
+    text: 读者可在三秒内检索到图书
+    risk: high
+    verifymethod: test
+  }
+  functionalRequirement borrow {
+    id: 1.1
+    text: 借阅流程不超过三步
+    risk: medium
+    verifymethod: demonstration
+  }
+  performanceRequirement latency {
+    id: 1.2
+    text: 检索接口响应低于三百毫秒
+    risk: medium
+    verifymethod: test
+  }
+  interfaceRequirement notify {
+    id: 1.3
+    text: 到期前一日发送提醒
+    risk: low
+    verifymethod: inspection
+  }
+  element portal {
+    type: 网页前端
+  }
+  element engine {
+    type: 检索服务
+  }
+  element bench {
+    type: 压测脚本
+  }
+  portal - satisfies -> access
+  portal - satisfies -> borrow
+  engine - satisfies -> latency
+  latency - derives -> access
+  borrow - refines -> access
+  bench - verifies -> latency
+  notify - traces -> borrow
+  engine - contains -> notify
+  bench - verifies -> access

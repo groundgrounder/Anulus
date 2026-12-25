@@ -1,0 +1,24 @@
+classDiagram
+  class Library {
+    +name: String
+    +open() void
+  }
+  class Book {
+    +isbn: String
+  }
+  class EBook {
+    +format: String
+  }
+  class Member {
+    +id: u64
+  }
+  class Loan {
+    +due: Date
+  }
+  Library "1" *-- "many" Book : 收藏馆藏
+  Library "1" o-- "many" Member : 注册会员
+  Member "1" --> "0..*" Loan : 发起借阅
+  Loan "many" --> "1" Book : 关联图书
+  Book <|-- EBook : 电子版本
+  Member ..> Book : 预约提醒
+  Loan --> Loan : 续借

@@ -194,7 +194,12 @@ fn all_twenty_two_diagram_types_share_canvas_and_edge_design_tokens() {
                     .collect();
                 assert!(!paths.is_empty(), "{kind}: missing GraphPath");
                 for (r, w, c, line) in paths {
-                    assert_eq!(r, EDGE_CORNER_RADIUS, "{kind} corner_radius");
+                    let expected_r = if matches!(kind, "flowchart" | "state") {
+                        0.0
+                    } else {
+                        EDGE_CORNER_RADIUS
+                    };
+                    assert_eq!(r, expected_r, "{kind} corner_radius");
                     let expected_w = if line == EdgeLine::Thick {
                         EDGE_WIDTH_THICK
                     } else {
@@ -202,6 +207,57 @@ fn all_twenty_two_diagram_types_share_canvas_and_edge_design_tokens() {
                     };
                     assert_eq!(w, expected_w, "{kind} edge width");
                     assert_eq!(c, dt.edge, "{kind} edge color");
+                }
+                if kind == "state" {
+                    let halo_labels: Vec<_> = scene
+                        .primitives
+                        .iter()
+                        .filter_map(|p| match p {
+                            Primitive::LabelBackground { rect, color, .. } => Some((*rect, *color)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!halo_labels.is_empty(), "{kind}: missing edge label");
+                    for (rect, color) in halo_labels {
+                        assert_eq!(color, Color::TRANSPARENT, "{kind} label hit rect");
+                        assert!(
+                            scene.primitives.iter().any(|p| matches!(
+                                p,
+                                Primitive::RoundedRect { rect: r, color: c, .. }
+                                    if *r == rect && dt.edge_label_text.contrast_ratio(*c) >= 5.5
+                            )),
+                            "{kind} {theme_mode:?}: spline label must draw high-contrast halo"
+                        );
+                        assert!(
+                            !scene.primitives.iter().any(|p| matches!(
+                                p,
+                                Primitive::RoundedRect { rect: r, color: c, .. }
+                                    if *r == rect && *c == dt.edge_label_border
+                            )),
+                            "{kind} {theme_mode:?}: spline label must not draw bordered pill"
+                        );
+                    }
+                } else if matches!(kind, "class" | "er") {
+                    let orth_labels: Vec<_> = scene
+                        .primitives
+                        .iter()
+                        .filter_map(|p| match p {
+                            Primitive::LabelBackground { rect, color, .. } => Some((*rect, *color)),
+                            _ => None,
+                        })
+                        .collect();
+                    assert!(!orth_labels.is_empty(), "{kind}: missing edge label");
+                    for (rect, color) in orth_labels {
+                        assert_eq!(color, Color::TRANSPARENT, "{kind} label hit rect");
+                        assert!(
+                            scene.primitives.iter().any(|p| matches!(
+                                p,
+                                Primitive::RoundedRect { rect: r, color: c, .. }
+                                    if *r == rect && *c == dt.edge_label_border
+                            )),
+                            "{kind} {theme_mode:?}: orthogonal label must keep edge_label_border pill"
+                        );
+                    }
                 }
             }
         }
@@ -318,7 +374,7 @@ fn flowchart_semantic_shapes_and_classdef_harmonization_work_in_both_themes() {
             assert!(custom_text.contrast_ratio(custom_fill) >= 4.5);
         }
 
-        // 边标签胶囊使用圆角描边 + 柔和底色，并保留透明 LabelBackground 供点击命中。
+        // 无容器流程图样条边标签使用无外框圆角光晕底，并保留透明 LabelBackground 供点击命中。
         let label_bgs: Vec<_> = scene
             .primitives
             .iter()
@@ -331,6 +387,11 @@ fn flowchart_semantic_shapes_and_classdef_harmonization_work_in_both_themes() {
         for (rect, color) in label_bgs {
             assert_eq!(color, Color::TRANSPARENT);
             assert!(scene.primitives.iter().any(|p| matches!(
+                p,
+                Primitive::RoundedRect { rect: r, color: c, .. }
+                    if *r == rect && dt.edge_label_text.contrast_ratio(*c) >= 5.5
+            )));
+            assert!(!scene.primitives.iter().any(|p| matches!(
                 p,
                 Primitive::RoundedRect { rect: r, color: c, .. }
                     if *r == rect && *c == dt.edge_label_border

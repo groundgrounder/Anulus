@@ -356,6 +356,7 @@ impl Layout<'_> {
             } else {
                 below + NOTE_GAP
             };
+            let group_len = group.len();
             for (index, note, text, width) in group {
                 let inset = if beside { 0.0 } else { NOTE_GAP / 2.0 };
                 let x = if left_side {
@@ -375,26 +376,22 @@ impl Layout<'_> {
                     rect.x
                 };
                 let end_y = rect.y + rect.height / 2.0;
+                let note_start_y = if beside && group_len == 1 {
+                    end_y.clamp(cell.rect.y + 8.0, cell.rect.y + cell.rect.height - 8.0)
+                } else {
+                    start_y
+                };
                 let points = if beside {
-                    let channel = (start_x + end_x) / 2.0;
                     vec![
                         Point {
                             x: start_x,
-                            y: start_y,
-                        },
-                        Point {
-                            x: channel,
-                            y: start_y,
-                        },
-                        Point {
-                            x: channel,
-                            y: end_y,
+                            y: note_start_y,
                         },
                         Point { x: end_x, y: end_y },
                     ]
                 } else {
                     let channel = if left_side { 4.0 } else { layer.width - 4.0 };
-                    vec![
+                    let raw = vec![
                         Point {
                             x: start_x,
                             y: start_y,
@@ -408,7 +405,18 @@ impl Layout<'_> {
                             y: end_y,
                         },
                         Point { x: end_x, y: end_y },
-                    ]
+                    ];
+                    crate::graph_layout::elk::corridor::smooth_corridor_spline(
+                        &raw,
+                        &crate::graph_layout::elk::corridor::CorridorSmoothOptions {
+                            obstacles: &[cell.rect, rect],
+                            canvas: (layer.width, layer.height),
+                            min_y: None,
+                            avoid_paths: &[],
+                            avoid_labels: &[],
+                            clearance: 1.5,
+                        },
+                    )
                 };
                 self.path(
                     &mut layer,

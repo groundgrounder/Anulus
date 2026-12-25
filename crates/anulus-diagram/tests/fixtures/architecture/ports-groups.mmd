@@ -1,0 +1,23 @@
+architecture-beta
+  title 数据处理平台
+  group edge(cloud)[接入层]
+  group core(server)[处理层]
+  group store(database)[存储层]
+  service gateway(internet)[入口网关] in edge
+  service auth(server)[认证服务] in edge
+  service queue(server)[消息队列] in core
+  service worker(server)[计算节点] in core
+  service cache(disk)[缓存] in core
+  service db(database)[主数据库] in store
+  service backup(disk)[备份存储] in store
+  junction hub in core
+  gateway:R --> L:auth
+  gateway:B --> T:queue
+  auth:B --> T:hub
+  queue:R --> L:worker
+  hub:R --> L:cache
+  worker:B --> T:db
+  cache:B --> T:backup
+  db:R --> L:backup
+  queue:B --> T:db
+  edge{group}:B --> T:core{group}

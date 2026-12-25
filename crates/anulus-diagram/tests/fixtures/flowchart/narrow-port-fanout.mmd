@@ -1,0 +1,14 @@
+flowchart TB
+  Root([pipeline/batch-scheduler:sync]) --> A[分片甲]
+  Root --> B[分片乙]
+  Root --> C[分片丙]
+  Root --> D[分片丁]
+  Root --> E[分片戊]
+  A --> Merge{汇总校验网关}
+  B --> Merge
+  C --> Merge
+  D --> Merge
+  E --> Merge
+  Merge -->|通过| Done([归档完成])
+  Merge -->|重试| Retry[unbreakablelowercasetokenvalue]
+  Retry --> Root

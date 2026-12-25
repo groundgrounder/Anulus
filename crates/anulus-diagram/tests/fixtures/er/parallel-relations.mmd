@@ -1,0 +1,26 @@
+erDiagram
+  READER["读者"] {
+    bigint id PK
+    varchar name
+  }
+  BOOK["图书"] {
+    bigint id PK
+    varchar isbn UK
+  }
+  LOAN["借阅"] {
+    bigint id PK
+    bigint reader_id FK
+    bigint book_id FK
+  }
+  STAFF["馆员"] {
+    bigint id PK
+  }
+  CARD["借书证"] {
+    bigint id PK
+  }
+  READER ||--o{ LOAN : 发起借阅
+  BOOK ||--o{ LOAN : 被借出
+  READER }o--o{ BOOK : 收藏
+  READER ||--o| CARD : 持有
+  LOAN }o--|| STAFF : 经办
+  STAFF ||--o{ STAFF : 带教

@@ -794,6 +794,33 @@ impl DiagramTheme {
         });
     }
 
+    /// 绘制与画布底色柔和融合的无外框圆角光晕边标签（保留透明 `LabelBackground` 以兼容点击命中）。
+    ///
+    /// 供流程图样条曲线边使用：干净打断底下经过的样条线段，不绘制描边外框，
+    /// 浅色/深色主题下 `edge_label_text` 对光晕底对比度均远超 5.5。
+    pub fn push_edge_label_halo(self, primitives: &mut Vec<Primitive>, edge_id: usize, rect: Rect) {
+        if !rect.x.is_finite()
+            || !rect.y.is_finite()
+            || !rect.width.is_finite()
+            || !rect.height.is_finite()
+            || rect.width <= 0.0
+            || rect.height <= 0.0
+        {
+            return;
+        }
+        let radius = 6.0_f64.min(rect.width / 2.0).min(rect.height / 2.0);
+        primitives.push(Primitive::RoundedRect {
+            rect,
+            radius,
+            color: self.canvas_bg,
+        });
+        primitives.push(Primitive::LabelBackground {
+            edge_id,
+            rect,
+            color: Color::TRANSPARENT,
+        });
+    }
+
     /// 绘制圆角胶囊微徽章（用于 ER PK/FK/UK 与 Sequence Fragment 角标）。
     pub fn push_badge(primitives: &mut Vec<Primitive>, rect: Rect, radius: f64, style: BadgeStyle) {
         let radius = radius.min(rect.width / 2.0).min(rect.height / 2.0);
