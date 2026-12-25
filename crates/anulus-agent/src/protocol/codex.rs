@@ -95,6 +95,11 @@ pub(super) fn open(protocol: &Protocol, resume: Option<&EngineSessionId>) -> (&'
         protocol.access_scope == AccessScope::ReadOnly && protocol.writable_roots.is_empty();
     let sandbox = if pure_read_only {
         "read-only"
+    } else if protocol.access_scope == AccessScope::ReadOnly {
+        match protocol.codex_sandbox.as_deref() {
+            Some("read-only") => "read-only",
+            _ => "workspace-write",
+        }
     } else {
         protocol
             .codex_sandbox

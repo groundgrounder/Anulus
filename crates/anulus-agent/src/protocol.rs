@@ -42,6 +42,9 @@ pub(crate) enum Update {
         item: String,
         tool: ToolFields,
     },
+    ClearTool {
+        item: String,
+    },
     Plan {
         explanation: Option<String>,
         entries: Vec<PlanEntry>,

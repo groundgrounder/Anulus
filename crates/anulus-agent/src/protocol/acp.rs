@@ -68,19 +68,21 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
                 .collect()
         }
         Some("tool_call" | "tool_call_update") => string(&update["toolCallId"])
-            .and_then(|item| match step_tool_outcome(update) {
-                StepToolOutcome::Tool => Some(tool_update(item, update)),
-                StepToolOutcome::Silent => None,
+            .map(|item| match step_tool_outcome(update) {
+                StepToolOutcome::Tool => vec![tool_update(item, update)],
+                StepToolOutcome::Silent => vec![Update::ClearTool { item }],
                 StepToolOutcome::Plan {
                     explanation,
                     entries,
-                } => Some(Update::Plan {
-                    explanation,
-                    entries,
-                }),
+                } => vec![
+                    Update::ClearTool { item },
+                    Update::Plan {
+                        explanation,
+                        entries,
+                    },
+                ],
             })
-            .into_iter()
-            .collect(),
+            .unwrap_or_default(),
         Some("usage_update") => {
             let scope = usage_scope(&update["scope"], UsageScope::Unspecified);
             usage(update, scope)

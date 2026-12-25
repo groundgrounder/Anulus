@@ -4854,3 +4854,234 @@ fn inbound_approval_budgets_reject_oversized_ids_and_options_and_allow_reusing_c
     finished(&session, turn, TurnStatus::Completed);
     peer.close_acp(&session);
 }
+
+#[test]
+fn codex_read_only_clamps_danger_full_access_and_never_policy_with_writable_roots() {
+    for mode in [PermissionMode::AutoApprove, PermissionMode::Interactive] {
+        for (configured_sandbox, expected_sandbox, expects_roots) in [
+            (Some("danger-full-access"), "workspace-write", true),
+            (Some("workspace-write"), "workspace-write", true),
+            (Some("read-only"), "read-only", false),
+            (None, "workspace-write", true),
+        ] {
+            let (engine, peer) = mock(Handshake::Codex);
+            let mut cfg = config(Adapter::Codex);
+            cfg.access_scope = AccessScope::ReadOnly;
+            cfg.permission_mode = mode;
+            cfg.writable_roots = vec![cfg.cwd.join("reports"), cfg.cwd.join("evidence")];
+            cfg.codex_sandbox = configured_sandbox.map(str::to_owned);
+            cfg.codex_approval_policy = Some("never".into());
+            let roots = json!(cfg.writable_roots);
+            assert_eq!(cfg.effective_codex_approval_policy(), "on-request");
+            let session = runtime([engine]).start(cfg).unwrap();
+            let open = peer.init(Adapter::Codex, "thread/start");
+            let params = &open["params"];
+            assert_eq!(params["sandbox"], expected_sandbox);
+            assert_eq!(params["approvalPolicy"], "on-request");
+            assert_eq!(
+                params["config"]["sandbox_workspace_write"]["writable_roots"],
+                if expects_roots { roots } else { Value::Null }
+            );
+            ready(&session);
+            session.close().unwrap();
+        }
+    }
+}
+
+#[test]
+fn codex_cancel_before_turn_id_arms_cancel_grace_and_interrupts_when_id_arrives() {
+    // Case A: turn/start never returns a turnId; cancel grace still expires after timeouts.cancel.
+    {
+        let (engine, peer) = mock(Handshake::Codex);
+        let clock = ManualClock::new();
+        let session = runtime([engine])
+            .with_clock(clock.clone())
+            .with_timeouts(Timeouts {
+                cancel: Duration::from_secs(5),
+                first_response: Duration::from_secs(300),
+                ..Timeouts::default()
+            })
+            .start(config(Adapter::Codex))
+            .unwrap();
+        peer.init(Adapter::Codex, "thread/start");
+        ready(&session);
+        let turn = started(&session, "hang before turn id");
+        let _prompt = peer.call("turn/start");
+
+        session.cancel(turn).unwrap();
+        assert_eq!(session.state(), SessionState::Cancelling);
+        assert!(peer.outbound.try_recv().is_err());
+
+        clock.advance_by(5);
+        assert!(matches!(
+            next(&session),
+            AgentEvent::TurnFinished {
+                turn: actual,
+                status: TurnStatus::Failed,
+                ..
+            } if actual == turn
+        ));
+        assert!(matches!(
+            next(&session),
+            AgentEvent::Error(error)
+                if error.code == ErrorCode::Timeout && error.stage == "cancel"
+        ));
+        assert!(matches!(next(&session), AgentEvent::Exited(exit) if !exit.requested));
+    }
+
+    // Case B: turnId arrives before cancel grace expires; turn/interrupt is sent immediately.
+    {
+        let (engine, peer) = mock(Handshake::Codex);
+        let clock = ManualClock::new();
+        let session = runtime([engine])
+            .with_clock(clock.clone())
+            .with_timeouts(Timeouts {
+                cancel: Duration::from_secs(5),
+                first_response: Duration::from_secs(300),
+                ..Timeouts::default()
+            })
+            .start(config(Adapter::Codex))
+            .unwrap();
+        peer.init(Adapter::Codex, "thread/start");
+        ready(&session);
+        let turn = started(&session, "late turn id");
+        let prompt = peer.call("turn/start");
+
+        session.cancel(turn).unwrap();
+        assert_eq!(session.state(), SessionState::Cancelling);
+        clock.advance_by(1);
+        peer.codex_ack(&prompt, "late-turn");
+        let interrupt = peer.call("turn/interrupt");
+        assert_eq!(interrupt["params"]["turnId"], "late-turn");
+        peer.codex_finish("late-turn", "interrupted");
+        finished(&session, turn, TurnStatus::Cancelled);
+        assert_eq!(session.state(), SessionState::Ready);
+    }
+}
+
+#[test]
+fn codex_model_discovery_falls_back_invalid_startup_thought_level() {
+    for (default_effort, expected) in [(Some("low"), Some("low")), (None, None)] {
+        let (mut engine, peer) = mock(Handshake::Codex);
+        engine.opening = Some((
+            "thread/start",
+            json!({"thread":{"id":"codex-engine"},"model":"first"}),
+            vec![],
+        ));
+        let mut cfg = config(Adapter::Codex);
+        cfg.thought_level = Some("unsupported-effort".into());
+        let session = runtime([engine]).start(cfg).unwrap();
+        peer.init(Adapter::Codex, "thread/start");
+        ready(&session);
+        assert_eq!(
+            session.controls().current_thought_level_id.as_deref(),
+            Some("unsupported-effort")
+        );
+
+        let list = peer.call("model/list");
+        let mut model_entry = json!({
+            "id":"first",
+            "model":"first",
+            "supportedReasoningEfforts":[
+                {"reasoningEffort":"low"},
+                {"reasoningEffort":"high"}
+            ]
+        });
+        if let Some(default_effort) = default_effort {
+            model_entry["defaultReasoningEffort"] = json!(default_effort);
+        }
+        peer.frame(json!({"id":list["id"],"result":{"data":[model_entry]}}));
+        let controls = control_update(&session);
+        assert_eq!(controls.current_thought_level_id.as_deref(), expected);
+
+        let turn = started(&session, "after fallback");
+        let prompt = peer.call("turn/start");
+        assert_eq!(
+            prompt["params"].get("effort").and_then(Value::as_str),
+            expected
+        );
+        peer.codex_ack(&prompt, "fallback-turn");
+        peer.codex_finish("fallback-turn", "completed");
+        finished(&session, turn, TurnStatus::Completed);
+    }
+}
+
+#[test]
+fn acp_step_tool_reclassification_clears_active_tool_for_turn_idle() {
+    for with_steps in [true, false] {
+        let (engine, peer) = mock(ACP);
+        let clock = ManualClock::new();
+        let session = runtime([engine])
+            .with_clock(clock.clone())
+            .with_timeouts(Timeouts {
+                turn_idle: Some(Duration::from_secs(10)),
+                turn: None,
+                ..Timeouts::default()
+            })
+            .start(config(Adapter::Acp))
+            .unwrap();
+        peer.init(Adapter::Acp, "session/new");
+        ready(&session);
+        let turn = started(&session, "streaming step tool");
+        let prompt = peer.call("session/prompt");
+
+        // Initial frame arrives without a title, so it is tracked as an active tool.
+        peer.update(
+            "acp-engine",
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "step-call",
+                "status": "in_progress"
+            }),
+        );
+        assert!(matches!(next(&session), AgentEvent::ToolUpdated(_)));
+
+        // While tracked as an active tool, turn_idle stays paused.
+        clock.advance_by(20);
+        peer.frame(
+            json!({"jsonrpc":"2.0","id":"while-active","method":"fixture/barrier","params":{}}),
+        );
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+            "while-active"
+        );
+        assert!(
+            session
+                .events()
+                .recv_timeout(Duration::from_millis(30))
+                .is_err()
+        );
+
+        // Follow-up frame identifies the call as update_steps (Plan or Silent) and clears active tool.
+        let mut follow_up = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "step-call",
+            "title": "Run update_steps",
+            "status": "completed"
+        });
+        if with_steps {
+            follow_up["rawInput"] = json!({"steps":[{"title":"Inspect","status":"completed"}]});
+        }
+        peer.update("acp-engine", follow_up);
+        if with_steps {
+            assert!(matches!(next(&session), AgentEvent::PlanUpdated { .. }));
+        } else {
+            peer.frame(
+                json!({"jsonrpc":"2.0","id":"after-silent","method":"fixture/barrier","params":{}}),
+            );
+            assert_eq!(
+                peer.outbound.recv_timeout(WAIT).unwrap()["id"],
+                "after-silent"
+            );
+        }
+
+        // Now turn_idle must resume and fire after 10 seconds of silence.
+        clock.advance_by(10);
+        peer.call("session/cancel");
+        clock.advance_by(1);
+        peer.acp_finish(&prompt, "cancelled", None);
+        expect_turn_timeout(&session, turn, "turn_idle");
+        assert_eq!(session.state(), SessionState::Ready);
+        peer.close_acp(&session);
+    }
+}

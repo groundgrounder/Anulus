@@ -398,12 +398,12 @@ pub(crate) fn codex_thought_levels(controls: &mut SessionControls, model_changed
         .iter()
         .find(|model| Some(&model.id) == controls.current_model_id.as_ref());
     controls.thought_levels = model.map_or_else(Vec::new, |model| model.thought_levels.clone());
+    let unsupported = !controls
+        .thought_levels
+        .iter()
+        .any(|level| Some(&level.id) == controls.current_thought_level_id.as_ref());
     if controls.current_thought_level_id.is_none()
-        || (model_changed
-            && !controls
-                .thought_levels
-                .iter()
-                .any(|level| Some(&level.id) == controls.current_thought_level_id.as_ref()))
+        || (unsupported && (model_changed || !controls.thought_levels.is_empty()))
     {
         controls.current_thought_level_id = model
             .and_then(|model| model.default_thought_level_id.as_ref())

@@ -1217,7 +1217,19 @@ impl Worker {
                 )
                 .map(|()| self.cancel_sent_at(sent_at))
             }
-            Adapter::Codex => self.interrupt(),
+            Adapter::Codex => {
+                let sent_at = self.clock.now();
+                let result = self.interrupt();
+                if result.is_ok()
+                    && self
+                        .active
+                        .as_ref()
+                        .is_some_and(|active| active.cancelling.is_none())
+                {
+                    self.cancel_sent_at(sent_at);
+                }
+                result
+            }
         };
         rejected.and(interrupted)
     }
@@ -1936,6 +1948,11 @@ impl Worker {
                     subagent: tool.subagent,
                 };
                 self.events.emit(AgentEvent::ToolUpdated(update));
+            }
+            Update::ClearTool { item } => {
+                if let Some(entry) = self.active.as_mut().unwrap().items.get_mut(&item) {
+                    entry.is_tool = false;
+                }
             }
             Update::Plan {
                 explanation,

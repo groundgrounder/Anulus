@@ -90,12 +90,17 @@ impl SessionConfig {
             .codex_approval_policy
             .as_deref()
             .unwrap_or("on-request");
-        if self.access_scope == AccessScope::ReadOnly && self.writable_roots.is_empty() {
-            return match self.permission_mode {
-                PermissionMode::AutoApprove => "never",
-                PermissionMode::Interactive if policy == "never" => "on-request",
-                PermissionMode::Interactive => policy,
-            };
+        if self.access_scope == AccessScope::ReadOnly {
+            if self.writable_roots.is_empty() {
+                return match self.permission_mode {
+                    PermissionMode::AutoApprove => "never",
+                    PermissionMode::Interactive if policy == "never" => "on-request",
+                    PermissionMode::Interactive => policy,
+                };
+            }
+            if matches!(policy, "never" | "on-failure") {
+                return "on-request";
+            }
         }
         policy
     }
