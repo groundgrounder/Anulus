@@ -1,4 +1,5 @@
 /* Surfaces and integrated split-pane framing */
+
 .workspaces-pane {
   background-color: @sidebar_bg_color;
   color: @sidebar_fg_color;
@@ -9,16 +10,6 @@
   background-color: @sidebar_bg_color;
   color: @sidebar_fg_color;
   border-left: 1px solid alpha(currentColor, 0.06);
-}
-
-.chat-pane,
-.session-stage,
-.chat-session-view,
-.source-page,
-.source-view,
-.source-view text {
-  background-color: @view_bg_color;
-  color: @view_fg_color;
 }
 
 .file-image-page,
@@ -37,12 +28,11 @@
 .file-info-card {
   padding: 24px;
   border: 1px solid alpha(currentColor, 0.09);
-  border-radius: 14px;
+  border-radius: 12px;
   background-color: @view_bg_color;
 }
 
-/* Unified single-row HeaderBar across all three panes */
-headerbar.pane-header {
+/* Unified single-row pane header across all three panes */ .pane-header {
   min-height: 46px;
   padding: 0 6px;
   background-color: transparent;
@@ -50,33 +40,33 @@ headerbar.pane-header {
   border-bottom: 1px solid alpha(currentColor, 0.06);
 }
 
-headerbar.pane-header button,
-headerbar.pane-header togglebutton {
-  border-radius: 7px;
+.pane-header button,
+.pane-header togglebutton {
+  border-radius: 6px;
   transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
 }
 
-headerbar.compact-header {
+.compact-header {
   padding: 0 4px;
 }
 
-headerbar.compact-header button,
-headerbar.compact-header togglebutton {
+.compact-header button,
+.compact-header togglebutton {
   min-width: 28px;
   min-height: 28px;
   padding: 2px;
 }
 
-headerbar.compact-header windowtitle {
+.compact-header windowtitle {
   margin-left: 2px;
   margin-right: 2px;
 }
 
-headerbar.pane-header windowcontrols {
+.pane-header windowcontrols {
   border-spacing: 3px;
 }
 
-headerbar.pane-header windowcontrols > button {
+.pane-header windowcontrols > button {
   min-width: 24px;
   min-height: 24px;
   padding: 0;
@@ -88,13 +78,7 @@ button.header-action {
   font-size: 0.92em;
 }
 
-button.stop-action:hover {
-  background-color: alpha(@destructive_color, 0.14);
-  color: @destructive_color;
-}
-
-/* Pane resize dividers (silent until hovered or dragged) */
-.resize-handle {
+/* Pane resize dividers (silent until hovered or dragged) */ .resize-handle {
   background-color: transparent;
 }
 
@@ -109,8 +93,7 @@ button.stop-action:hover {
   background-color: alpha(@accent_bg_color, 0.55);
 }
 
-/* Left sidebar: workspace tree hierarchy */
-.workspace-tree,
+/* Left sidebar: workspace tree hierarchy */ .workspace-tree,
 .file-list {
   padding: 8px 8px 10px;
 }
@@ -139,23 +122,28 @@ button.stop-action:hover {
 .workspace-root,
 .session-row,
 .file-entry {
-  border-radius: 7px;
+  border-radius: 6px;
   padding: 5px 8px;
   min-height: 30px;
   transition: background-color 120ms ease, color 120ms ease;
-}
-
-.workspace-root:hover,
-.file-entry:hover {
-  background-color: alpha(currentColor, 0.055);
 }
 
 .session-row:hover {
   background-color: alpha(@sidebar_fg_color, 0.075);
 }
 
-.session-row:focus-visible {
-  outline: 2px solid alpha(@accent_color, 0.65);
+.session-row:focus-visible,
+.workspace-disclosure.workspace-disclosure-interactive:focus-visible,
+.markdown-diagram-canvas:focus-visible,
+button.chat-gov-toggle:focus-visible,
+button.chat-subagent-toggle:focus-visible,
+button.chat-plan-toggle:focus-visible,
+button.chat-trace-toggle:focus-visible,
+button.chat-step-toggle:focus-visible,
+button.stats-run-row-btn:focus-visible,
+button.stats-family-row-btn:focus-visible,
+checkbutton.chat-user-input-option:focus-visible {
+  outline: 2px solid alpha(@accent_color, 0.72);
   outline-offset: -2px;
 }
 
@@ -173,10 +161,6 @@ button.stop-action:hover {
   opacity: 0.54;
 }
 
-.tree-icon-file {
-  opacity: 0.64;
-}
-
 .file-root-bar {
   padding: 5px 12px;
   background-color: alpha(currentColor, 0.025);
@@ -187,27 +171,6 @@ button.stop-action:hover {
   font-size: 0.80em;
 }
 
-popover.file-context-popover > contents {
-  padding: 5px;
-  border-radius: 10px;
-  border: 1px solid alpha(currentColor, 0.12);
-}
-
-.file-ctx-body {
-  min-width: 196px;
-}
-
-button.file-ctx-item {
-  border-radius: 7px;
-  min-height: 28px;
-  padding: 4px 10px;
-  font-size: 0.88em;
-}
-
-button.file-ctx-item:hover {
-  background-color: alpha(currentColor, 0.06);
-}
-
 .workspace-disclosure {
   min-width: 16px;
   min-height: 20px;
@@ -215,12 +178,6 @@ button.file-ctx-item:hover {
   border-radius: 6px;
   opacity: 0.62;
   transition: opacity 120ms ease, background-color 120ms ease;
-}
-
-.workspace-disclosure.workspace-disclosure-interactive:hover,
-.workspace-disclosure.workspace-disclosure-interactive:focus-visible {
-  opacity: 1.0;
-  background-color: alpha(currentColor, 0.07);
 }
 
 .workspace-disclosure-arrow {
@@ -233,7 +190,7 @@ button.file-ctx-item:hover {
   min-width: 22px;
   min-height: 22px;
   padding: 2px;
-  border-radius: 7px;
+  border-radius: 6px;
   opacity: 0.0;
   transition: opacity 120ms ease, background-color 120ms ease;
 }
@@ -243,25 +200,6 @@ button.file-ctx-item:hover {
 .workspace-head:focus-within button.workspace-add-btn,
 .workspace-head:focus-within button.workspace-history-btn {
   opacity: 0.85;
-}
-
-.workspace-head button.workspace-add-btn:hover,
-.workspace-head button.workspace-add-btn:focus-visible,
-.workspace-head button.workspace-history-btn:hover,
-.workspace-head button.workspace-history-btn:focus-visible {
-  opacity: 1.0;
-  background-color: alpha(currentColor, 0.07);
-}
-
-/* Workspace history popover */
-popover.history-popover > contents {
-  padding: 6px;
-  border-radius: 12px;
-  border: 1px solid alpha(currentColor, 0.12);
-}
-
-.history-pop-body {
-  padding: 2px;
 }
 
 .history-pop-empty {
@@ -274,15 +212,6 @@ button.history-pop-item {
   border-radius: 8px;
   padding: 6px 8px;
   min-height: 36px;
-}
-
-button.history-pop-item:hover {
-  background-color: alpha(currentColor, 0.06);
-}
-
-.history-pop-title {
-  font-size: 0.90em;
-  font-weight: 500;
 }
 
 .history-pop-sub {
@@ -303,7 +232,7 @@ button.history-pop-item:hover {
   margin-top: 1px;
   min-height: 28px;
   padding: 4px 8px;
-  border-radius: 7px;
+  border-radius: 6px;
 }
 
 .workspace-sessions {
@@ -373,8 +302,7 @@ button.history-pop-item:hover {
   opacity: 0.58;
 }
 
-/* Micro-pill session status badges */
-.status-pill {
+/* Micro-pill session status badges */ .status-pill {
   padding: 1px 6px;
   border-radius: 999px;
   background-color: alpha(currentColor, 0.07);
@@ -450,14 +378,13 @@ button.history-pop-item:hover {
   opacity: 0.78;
 }
 
-/* Warning / dispatch / receipt / sign-off / conflict rounded info cards */
-.governance-notices {
+/* Warning / dispatch / receipt / sign-off / conflict rounded info cards */ .governance-notices {
   margin-bottom: 6px;
 }
 
 .notice,
 .conflict-card {
-  border-radius: 10px;
+  border-radius: 12px;
   background-color: alpha(@warning_color, 0.12);
   border: 1px solid alpha(@warning_color, 0.35);
 }
@@ -497,12 +424,11 @@ button.history-pop-item:hover {
 button.compact-btn {
   min-height: 28px;
   padding: 3px 11px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 0.90em;
 }
 
-/* Right pane file browser */
-button.file-entry {
+/* Right pane file browser */ button.file-entry {
   min-height: 24px;
   padding: 4px 8px;
   font-weight: normal;
@@ -527,39 +453,27 @@ button.file-entry {
   font-size: 0.94em;
 }
 
-/* Dialogs and KPI summary cards */
-.dialog-page {
+/* Dialogs */ .dialog-page {
   padding: 16px 20px 22px;
-}
-
-.summary-card {
-  background-color: @card_bg_color;
-  border: 1px solid alpha(currentColor, 0.08);
-  border-radius: 10px;
-  padding: 12px 14px;
 }
 
 .kpi-value {
   font-feature-settings: "tnum";
 }
 
-/* Shared read-only Markdown and Mermaid rendering surfaces */
-.markdown-preview-host {
+.chat-pane,
+.session-stage,
+.chat-session-view,
+.source-page,
+.source-view,
+.source-view text,
+/* Shared read-only Markdown and Mermaid rendering surfaces */ .markdown-preview-host {
   background-color: @view_bg_color;
   color: @view_fg_color;
 }
 
 .markdown-document {
   padding: 18px 20px 28px;
-}
-
-.markdown-compact {
-  padding: 0;
-}
-
-.markdown-rich-block {
-  background-color: transparent;
-  color: @view_fg_color;
 }
 
 .markdown-rich-label {
@@ -572,9 +486,16 @@ button.file-entry {
 }
 
 .markdown-rich-heading {
-  /* Use opaque alpha so Pango heading_fg renders at exact light/dark contrast. */
-  color: #000000;
+  color: @view_fg_color;
   line-height: 1.28;
+}
+
+.markdown-task-icon {
+  margin-top: 4px;
+}
+
+.markdown-task-icon.checked {
+  color: @success_color;
 }
 
 .markdown-quote {
@@ -585,7 +506,7 @@ button.file-entry {
 .markdown-frontmatter {
   background-color: alpha(currentColor, 0.045);
   border: 1px solid alpha(currentColor, 0.10);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 10px 12px;
 }
 
@@ -595,19 +516,11 @@ button.file-entry {
   opacity: 0.68;
 }
 
-.markdown-frontmatter-value {
-  font-size: 0.90em;
-}
-
 .markdown-callout {
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 10px 12px;
   border: 1px solid alpha(currentColor, 0.14);
   border-left-width: 3px;
-}
-
-.markdown-callout-head {
-  margin-bottom: 2px;
 }
 
 .markdown-callout-title {
@@ -665,15 +578,10 @@ button.file-entry {
   border-left-color: @destructive_color;
 }
 
-.markdown-callout-caution .markdown-callout-icon,
-.markdown-callout-caution .markdown-callout-title {
-  color: @destructive_color;
-}
-
 .markdown-code-card {
   background-color: alpha(currentColor, 0.045);
   border: 1px solid alpha(currentColor, 0.11);
-  border-radius: 10px;
+  border-radius: 12px;
 }
 
 .markdown-code-header {
@@ -724,7 +632,7 @@ button.markdown-code-copy-btn.copied {
 
 .markdown-table-wrap {
   border: 1px solid alpha(currentColor, 0.12);
-  border-radius: 10px;
+  border-radius: 12px;
   background-color: alpha(currentColor, 0.02);
 }
 
@@ -760,13 +668,8 @@ button.markdown-code-copy-btn.copied {
 .markdown-diagram-fallback {
   background-color: alpha(@warning_color, 0.10);
   border: 1px solid alpha(@warning_color, 0.34);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 10px 12px;
-}
-
-.markdown-diagram-error-text {
-  font-size: 0.90em;
-  font-weight: 600;
 }
 
 .markdown-rule {
@@ -774,8 +677,7 @@ button.markdown-code-copy-btn.copied {
   background-color: alpha(currentColor, 0.12);
 }
 
-/* Native middle-pane structured chat surface */
-.chat-messages {
+/* Native middle-pane structured chat surface */ .chat-messages {
   padding: 16px 20px 20px;
 }
 
@@ -786,11 +688,12 @@ button.markdown-code-copy-btn.copied {
 .chat-error-banner {
   margin: 8px 16px 0;
   padding: 8px 12px;
-  border-radius: 10px;
+  border-radius: 8px;
   background-color: alpha(@destructive_color, 0.11);
   border: 1px solid alpha(@destructive_color, 0.34);
 }
 
+.markdown-frontmatter-value,
 .chat-error-text {
   font-size: 0.90em;
 }
@@ -800,23 +703,6 @@ button.chat-dismiss-btn {
   min-height: 24px;
   padding: 2px;
   border-radius: 6px;
-}
-
-.chat-waiting-strip {
-  margin: 8px 16px 0;
-  padding: 8px 12px;
-  border-radius: 10px;
-  background-color: alpha(@warning_color, 0.12);
-  border: 1px solid alpha(@warning_color, 0.34);
-}
-
-.chat-waiting-text {
-  font-size: 0.90em;
-}
-
-/* User message bubble (right-aligned, soft rounded) */
-.chat-user-row {
-  margin-top: 2px;
 }
 
 .chat-user-bubble {
@@ -830,17 +716,15 @@ button.chat-dismiss-btn {
   line-height: 1.48;
 }
 
-/* Governance event cards (dispatch, receipt, batch summary, clarification reply) */
-.chat-gov-card {
+/* Governance event cards (dispatch,
+receipt,
+batch summary,
+clarification reply) */ .chat-gov-card {
   background-color: alpha(currentColor, 0.04);
   border: 1px solid alpha(currentColor, 0.11);
   border-left-width: 3px;
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 8px 12px;
-}
-
-.chat-gov-dispatch {
-  border-left-color: @accent_color;
 }
 
 .chat-gov-receipt {
@@ -853,17 +737,13 @@ button.chat-dismiss-btn {
   border-color: alpha(@warning_color, 0.28);
 }
 
+.chat-gov-dispatch,
 .chat-gov-reply {
   border-left-color: @accent_color;
 }
 
 .chat-gov-icon {
   opacity: 0.80;
-}
-
-.chat-gov-title {
-  font-weight: 600;
-  font-size: 0.90em;
 }
 
 .chat-gov-meta {
@@ -880,11 +760,6 @@ button.chat-gov-toggle {
   opacity: 0.72;
 }
 
-button.chat-gov-toggle:hover {
-  opacity: 1.0;
-  background-color: alpha(currentColor, 0.06);
-}
-
 .chat-gov-body {
   font-family: monospace;
   font-size: 0.85em;
@@ -894,8 +769,7 @@ button.chat-gov-toggle:hover {
   border-top: 1px solid alpha(currentColor, 0.08);
 }
 
-/* Borderless assistant reply */
-.chat-assistant-turn {
+/* Borderless assistant reply */ .chat-assistant-turn {
   background-color: transparent;
   padding: 2px 0;
 }
@@ -909,16 +783,15 @@ button.chat-gov-toggle:hover {
   line-height: 1.54;
 }
 
-/* Collapsible trace group, thought rows, tool rows, subagent cards, plan bar */
-.chat-truncated-strip {
+/* Collapsible trace group,
+thought rows,
+tool rows,
+subagent cards,
+plan bar */ .chat-truncated-strip {
   padding: 5px 10px;
   border-radius: 8px;
   background-color: alpha(currentColor, 0.045);
   border: 1px solid alpha(currentColor, 0.09);
-}
-
-.chat-truncated-icon {
-  opacity: 0.62;
 }
 
 .chat-truncated-text {
@@ -944,6 +817,7 @@ button.chat-gov-toggle:hover {
   margin-left: 6px;
 }
 
+.chat-truncated-icon,
 .chat-tool-status.neutral {
   opacity: 0.62;
 }
@@ -952,35 +826,16 @@ button.chat-gov-toggle:hover {
   color: @accent_color;
 }
 
-.chat-tool-status.error {
-  color: @destructive_color;
-}
-
 .chat-subagent-card {
   background-color: alpha(currentColor, 0.038);
   border: 1px solid alpha(currentColor, 0.12);
-  border-radius: 10px;
+  border-radius: 12px;
   padding: 6px 9px;
-}
-
-button.chat-subagent-toggle {
-  min-height: 26px;
-  padding: 2px 4px;
-  border-radius: 7px;
-}
-
-button.chat-subagent-toggle:hover {
-  background-color: alpha(currentColor, 0.05);
 }
 
 .chat-subagent-icon {
   color: @accent_color;
   opacity: 0.85;
-}
-
-.chat-subagent-title {
-  font-size: 0.88em;
-  font-weight: 600;
 }
 
 .chat-subagent-tag {
@@ -1012,29 +867,21 @@ button.chat-subagent-toggle:hover {
 .chat-plan-bar {
   margin: 0 16px 6px;
   padding: 5px 8px;
-  border-radius: 10px;
+  border-radius: 12px;
   background-color: alpha(currentColor, 0.036);
   border: 1px solid alpha(currentColor, 0.11);
 }
 
+button.chat-subagent-toggle,
 button.chat-plan-toggle {
   min-height: 26px;
   padding: 2px 4px;
-  border-radius: 7px;
-}
-
-button.chat-plan-toggle:hover {
-  background-color: alpha(currentColor, 0.05);
+  border-radius: 6px;
 }
 
 .chat-plan-icon {
   color: @accent_color;
   opacity: 0.84;
-}
-
-.chat-plan-title {
-  font-size: 0.84em;
-  font-weight: 600;
 }
 
 .chat-plan-count {
@@ -1062,10 +909,6 @@ button.chat-plan-toggle:hover {
   padding: 2px 4px;
 }
 
-.chat-plan-step {
-  padding: 2px 4px;
-}
-
 .chat-plan-step-icon.plan-pending,
 .chat-plan-step-icon.plan-skipped {
   opacity: 0.56;
@@ -1079,16 +922,14 @@ button.chat-plan-toggle:hover {
   color: @success_color;
 }
 
-.chat-plan-step-icon.plan-failed {
-  color: @destructive_color;
-}
-
 .chat-plan-step-text {
   font-size: 0.85em;
   line-height: 1.36;
   opacity: 0.84;
 }
 
+.tree-icon-file,
+.markdown-task-icon.unchecked,
 .chat-plan-step-text.completed {
   opacity: 0.64;
 }
@@ -1144,10 +985,6 @@ button.chat-step-toggle:hover {
   background-color: @success_color;
 }
 
-.chat-tool-dot.failed {
-  background-color: @destructive_color;
-}
-
 .chat-tool-title {
   font-family: monospace;
   font-size: 0.85em;
@@ -1169,8 +1006,7 @@ button.chat-step-toggle:hover {
   padding: 8px 10px;
 }
 
-/* Minimal inline hairline approval row */
-.chat-approval-row {
+/* Minimal inline hairline approval row */ .chat-approval-row {
   background-color: transparent;
   border: none;
   border-left: 2px solid @accent_color;
@@ -1195,7 +1031,7 @@ button.chat-approval-icon-btn {
   min-width: 28px;
   min-height: 28px;
   padding: 2px;
-  border-radius: 7px;
+  border-radius: 6px;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
@@ -1212,19 +1048,13 @@ button.chat-approval-deny:hover {
 button.chat-approval-always {
   min-height: 28px;
   padding: 2px 8px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 0.84em;
   opacity: 0.80;
 }
 
-button.chat-approval-always:hover {
-  opacity: 1.0;
-  background-color: alpha(currentColor, 0.06);
-}
-
-/* Native inline user-input card (Adwaita hairline surface) */
-.chat-user-input-card {
-  border-radius: 10px;
+/* Native inline user-input card (Adwaita hairline surface) */ .chat-user-input-card {
+  border-radius: 12px;
   border: 1px solid alpha(currentColor, 0.14);
   background-color: alpha(currentColor, 0.035);
   padding: 10px 13px;
@@ -1236,15 +1066,6 @@ button.chat-approval-always:hover {
   background-color: transparent;
   padding: 2px 0;
   opacity: 0.68;
-}
-
-.chat-user-input-resolved {
-  min-height: 22px;
-}
-
-.chat-user-input-resolved-title,
-.chat-user-input-resolved-summary {
-  font-size: 0.88em;
 }
 
 .chat-user-input-resolved-sep {
@@ -1305,65 +1126,23 @@ button.chat-approval-always:hover {
   line-height: 1.35;
 }
 
-button.chat-user-input-option {
+checkbutton.chat-user-input-option {
   padding: 4px 8px;
-  border-radius: 7px;
+  border-radius: 6px;
   border: 1px solid transparent;
   background-color: transparent;
   transition: background-color 120ms ease, border-color 120ms ease;
 }
 
-button.chat-user-input-option:hover {
+button.chat-subagent-toggle:hover,
+button.chat-plan-toggle:hover,
+checkbutton.chat-user-input-option:hover {
   background-color: alpha(currentColor, 0.05);
 }
 
-button.chat-user-input-option.selected {
+checkbutton.chat-user-input-option:checked {
   background-color: alpha(@accent_bg_color, 0.12);
   border-color: alpha(@accent_color, 0.36);
-}
-
-.chat-user-input-indicator {
-  border: 1.5px solid alpha(currentColor, 0.34);
-  background-color: transparent;
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-
-.chat-user-input-indicator.single {
-  border-radius: 999px;
-}
-
-.chat-user-input-indicator.multi {
-  border-radius: 4px;
-}
-
-.chat-user-input-indicator.selected {
-  border-color: @accent_color;
-  background-color: alpha(@accent_color, 0.14);
-}
-
-.chat-user-input-indicator-mark {
-  min-width: 0;
-  min-height: 0;
-  background-color: transparent;
-}
-
-.chat-user-input-indicator.single.selected .chat-user-input-indicator-mark {
-  min-width: 6px;
-  min-height: 6px;
-  border-radius: 999px;
-  background-color: @accent_color;
-}
-
-.chat-user-input-indicator.multi.selected {
-  background-color: @accent_color;
-  border-color: @accent_color;
-}
-
-.chat-user-input-indicator.multi.selected .chat-user-input-indicator-mark {
-  min-width: 6px;
-  min-height: 6px;
-  border-radius: 1.5px;
-  background-color: @accent_fg_color;
 }
 
 .chat-user-input-option-label {
@@ -1395,11 +1174,13 @@ button.chat-user-input-bool-btn {
 
 .chat-user-input-form-error {
   padding: 6px 9px;
-  border-radius: 7px;
+  border-radius: 8px;
   background-color: alpha(@destructive_color, 0.10);
   border: 1px solid alpha(@destructive_color, 0.24);
 }
 
+/* User message bubble (right-aligned,
+soft rounded) */ .chat-user-row,
 .chat-user-input-actions {
   margin-top: 2px;
 }
@@ -1412,8 +1193,7 @@ button.chat-user-input-bool-btn {
   min-width: 64px;
 }
 
-/* Assistant reply footer */
-.chat-reply-footer {
+/* Assistant reply footer */ .chat-reply-footer {
   margin-top: 2px;
   min-height: 24px;
 }
@@ -1432,20 +1212,14 @@ button.chat-copy-btn {
   transition: opacity 120ms ease, background-color 120ms ease;
 }
 
-button.chat-copy-btn:hover {
-  opacity: 1.0;
-  background-color: alpha(currentColor, 0.07);
-}
-
-/* Queued messages strip and exited status bar */
-.chat-queued-panel {
+/* Queued messages strip and exited status bar */ .chat-queued-panel {
   padding: 2px 16px 4px;
 }
 
 .chat-queued-list {
   background-color: alpha(currentColor, 0.035);
   border: 1px solid alpha(currentColor, 0.10);
-  border-radius: 10px;
+  border-radius: 8px;
   padding: 4px 8px;
 }
 
@@ -1477,11 +1251,6 @@ button.chat-queued-withdraw-btn {
   transition: opacity 120ms ease, background-color 120ms ease;
 }
 
-button.chat-queued-withdraw-btn:hover {
-  opacity: 1.0;
-  background-color: alpha(currentColor, 0.07);
-}
-
 .chat-queued-bar {
   padding: 2px 10px 2px;
 }
@@ -1498,7 +1267,7 @@ button.chat-queued-withdraw-btn:hover {
 .chat-exited-bar {
   margin: 4px 16px 6px;
   padding: 7px 12px;
-  border-radius: 10px;
+  border-radius: 8px;
   background-color: alpha(currentColor, 0.05);
   border: 1px solid alpha(currentColor, 0.10);
 }
@@ -1516,8 +1285,7 @@ button.chat-retry-btn {
   font-weight: 600;
 }
 
-/* Upgraded Linux libadwaita bottom composer card */
-.chat-composer {
+/* Upgraded Linux libadwaita bottom composer card */ .chat-composer {
   padding: 4px 16px 12px;
   background-color: transparent;
 }
@@ -1525,7 +1293,7 @@ button.chat-retry-btn {
 .chat-composer-card {
   background-color: @card_bg_color;
   border: 1px solid alpha(currentColor, 0.08);
-  border-radius: 13px;
+  border-radius: 12px;
   padding: 7px 10px 6px 12px;
   transition: border-color 140ms ease, background-color 140ms ease;
 }
@@ -1542,8 +1310,7 @@ button.chat-retry-btn {
   min-height: 24px;
 }
 
-/* Override libadwaita default 40px vertical scrollbar slider so single-line inputs stay compact. */
-.chat-input-scroll scrollbar.vertical {
+/* Override libadwaita default 40px vertical scrollbar slider so single-line inputs stay compact. */ .chat-input-scroll scrollbar.vertical {
   min-height: 0;
 }
 
@@ -1551,6 +1318,7 @@ button.chat-retry-btn {
   min-height: 14px;
 }
 
+.markdown-rich-block,
 .chat-input-view,
 .chat-input-view text {
   background-color: transparent;
@@ -1579,6 +1347,8 @@ menubutton.chat-perm-btn > button {
   transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
 
+button.chat-gov-toggle:hover,
+button.chat-approval-always:hover,
 menubutton.chat-mt-btn > button:hover,
 menubutton.chat-perm-btn > button:hover {
   opacity: 1.0;
@@ -1610,12 +1380,14 @@ menubutton.chat-perm-btn.perm-readonly > button {
   opacity: 0.86;
 }
 
+/* Workspace history popover */ popover.history-popover > contents,
 popover.chat-control-popover > contents {
   padding: 6px;
   border-radius: 12px;
   border: 1px solid alpha(currentColor, 0.12);
 }
 
+.history-pop-body,
 .chat-pop-body {
   padding: 2px;
 }
@@ -1628,12 +1400,13 @@ popover.chat-control-popover > contents {
 }
 
 button.chat-pop-item {
-  border-radius: 7px;
+  border-radius: 6px;
   min-height: 28px;
   padding: 4px 8px;
   font-size: 0.88em;
 }
 
+button.history-pop-item:hover,
 button.chat-pop-item:hover {
   background-color: alpha(currentColor, 0.06);
 }
@@ -1678,13 +1451,7 @@ popover.chat-control-popover .chat-pop-search {
   padding: 10px 8px;
 }
 
-button.chat-send-btn {
-  min-width: 28px;
-  min-height: 28px;
-  padding: 0;
-  border-radius: 999px;
-}
-
+button.chat-send-btn,
 button.chat-stop-btn {
   min-width: 28px;
   min-height: 28px;
@@ -1692,19 +1459,14 @@ button.chat-stop-btn {
   border-radius: 999px;
 }
 
-/* Humanized dual-page Settings dialog */
-.settings-footer {
+/* Humanized dual-page Settings dialog */ .settings-footer {
   padding: 10px 16px;
-}
-
-.settings-footer-status {
-  font-size: 0.88em;
 }
 
 menubutton.settings-add-btn > button {
   min-height: 28px;
   padding: 2px 10px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 0.90em;
   font-weight: 600;
 }
@@ -1717,36 +1479,11 @@ row.settings-engine-row.settings-engine-selected:hover {
   background-color: alpha(@accent_bg_color, 0.18);
 }
 
-.settings-radio-dot {
-  min-width: 16px;
-  min-height: 16px;
-  border-radius: 999px;
-  border: 1.5px solid alpha(currentColor, 0.34);
-  background-color: transparent;
-  transition: border-color 120ms ease, background-color 120ms ease;
-}
-
-.settings-radio-dot.selected {
-  border-color: @accent_bg_color;
-  background-color: @accent_bg_color;
-}
-
-.settings-radio-inner {
-  min-width: 6px;
-  min-height: 6px;
-  border-radius: 999px;
-  background-color: transparent;
-}
-
-.settings-radio-dot.selected .settings-radio-inner {
-  background-color: @accent_fg_color;
-}
-
 button.settings-remove-btn {
   min-width: 28px;
   min-height: 28px;
   padding: 2px;
-  border-radius: 7px;
+  border-radius: 6px;
   opacity: 0.68;
   transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
 }
@@ -1761,7 +1498,7 @@ button.settings-quick-add-btn,
 button.settings-browse-btn {
   min-height: 28px;
   padding: 2px 12px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 0.90em;
   font-weight: 600;
 }
@@ -1769,10 +1506,6 @@ button.settings-browse-btn {
 row.settings-mono-entry text {
   font-family: monospace;
   font-size: 0.92em;
-}
-
-row.settings-probe-list-row {
-  padding: 0;
 }
 
 .settings-probe-row {
@@ -1791,55 +1524,20 @@ row.settings-probe-list-row {
   opacity: 0.96;
 }
 
-.settings-probe-label {
-  font-family: monospace;
-}
-
 .settings-env-box {
   padding: 10px 14px 12px;
 }
 
+.chat-subagent-title,
 .settings-env-heading {
   font-size: 0.88em;
   font-weight: 600;
-}
-
-.settings-env-hint {
-  font-size: 0.80em;
 }
 
 .settings-env-scroll {
   border-radius: 8px;
   border: 1px solid alpha(currentColor, 0.14);
   background-color: @view_bg_color;
-}
-
-/* 4-Tab Settings Navigation, External Change Banner, Workspaces & Routing */
-.settings-nav-pane {
-  background-color: @sidebar_bg_color;
-}
-
-.settings-nav-sidebar {
-  background-color: transparent;
-  padding: 8px 6px;
-}
-
-.settings-nav-row-box {
-  padding: 4px 6px;
-}
-
-.settings-external-banner {
-  padding: 9px 14px;
-  background-color: alpha(@warning_color, 0.13);
-  border-bottom: 1px solid alpha(@warning_color, 0.34);
-}
-
-.settings-external-banner-text {
-  font-size: 0.88em;
-}
-
-.settings-ws-card {
-  padding: 0;
 }
 
 .settings-ws-header {
@@ -1866,13 +1564,14 @@ entry.settings-mono-input {
 }
 
 .settings-routing-page {
-  padding: 14px 16px;
+  padding: 4px 0;
 }
 
 .settings-route-master {
   padding-right: 4px;
 }
 
+.chat-plan-step,
 .settings-route-section-head {
   padding: 2px 4px;
 }
@@ -1889,18 +1588,13 @@ button.settings-route-icon-btn {
   padding-bottom: 12px;
 }
 
+.settings-probe-label,
 .settings-route-title {
   font-family: monospace;
 }
 
 row.settings-route-row.settings-engine-selected {
   background-color: alpha(@accent_bg_color, 0.13);
-}
-
-/* Tool Connection Test & Available Models Catalog Card & Routing Quick Pickers */
-.settings-conn-card,
-.settings-catalog-card {
-  padding: 0;
 }
 
 .settings-conn-header {
@@ -1924,6 +1618,7 @@ row.settings-route-row.settings-engine-selected {
   background-color: alpha(@warning_color, 0.11);
 }
 
+.history-pop-title,
 .settings-conn-server {
   font-weight: 500;
   font-size: 0.90em;
@@ -1935,9 +1630,11 @@ row.settings-route-row.settings-engine-selected {
 
 button.settings-catalog-toggle {
   padding: 4px 8px;
-  border-radius: 7px;
+  border-radius: 6px;
 }
 
+.workspace-root:hover,
+.file-entry:hover,
 button.settings-catalog-toggle:hover {
   background-color: alpha(currentColor, 0.055);
 }
@@ -1947,14 +1644,10 @@ button.settings-catalog-toggle:hover {
   font-size: 0.94em;
 }
 
-.settings-catalog-summary {
-  font-size: 0.84em;
-}
-
 button.settings-catalog-probe-btn {
   min-height: 28px;
   padding: 2px 10px;
-  border-radius: 7px;
+  border-radius: 6px;
   font-size: 0.86em;
   font-weight: 600;
 }
@@ -1982,10 +1675,6 @@ button.settings-catalog-probe-btn {
   font-size: 0.82em;
 }
 
-.settings-catalog-model-name.settings-catalog-model-id {
-  font-size: 0.88em;
-}
-
 .settings-catalog-empty {
   padding: 10px 14px;
   font-size: 0.86em;
@@ -2009,6 +1698,10 @@ button.settings-catalog-probe-btn {
   padding: 2px 0;
 }
 
+.chat-user-input-resolved-title,
+.chat-user-input-resolved-summary,
+.settings-footer-status,
+.settings-catalog-model-name.settings-catalog-model-id,
 .settings-route-desc-label {
   font-size: 0.88em;
 }
@@ -2021,13 +1714,20 @@ menubutton.settings-route-picker-btn > button {
   opacity: 0.76;
 }
 
+.workspace-disclosure.workspace-disclosure-interactive:hover,
+.workspace-disclosure.workspace-disclosure-interactive:focus-visible,
+.workspace-head button.workspace-add-btn:hover,
+.workspace-head button.workspace-add-btn:focus-visible,
+.workspace-head button.workspace-history-btn:hover,
+.workspace-head button.workspace-history-btn:focus-visible,
+button.chat-copy-btn:hover,
+button.chat-queued-withdraw-btn:hover,
 menubutton.settings-route-picker-btn > button:hover {
   opacity: 1.0;
   background-color: alpha(currentColor, 0.07);
 }
 
-/* Independent Five-Module Statistics Dashboard */
-.stats-nav-pane {
+/* Independent Five-Module Statistics Dashboard */ .stats-nav-pane {
   background-color: @sidebar_bg_color;
 }
 
@@ -2113,39 +1813,42 @@ button.stats-filter-item {
   color: @warning_color;
 }
 
+.markdown-callout-caution .markdown-callout-icon,
+.markdown-callout-caution .markdown-callout-title,
+.chat-tool-status.error,
+.chat-plan-step-icon.plan-failed,
 .stats-kpi-danger {
   color: @destructive_color;
-}
-
-.stats-export-error-banner {
-  padding: 8px 16px;
-  background-color: alpha(@destructive_color, 0.11);
-  border-bottom: 1px solid alpha(@destructive_color, 0.32);
-  font-size: 0.88em;
 }
 
 .stats-chart-card {
   padding: 14px;
 }
 
+.markdown-diagram-error-text,
+.chat-gov-title,
 .stats-chart-title {
   font-size: 0.90em;
   font-weight: 600;
 }
 
+.chat-user-input-resolved,
 .stats-legend-row {
   min-height: 22px;
 }
 
+.settings-catalog-summary,
 .stats-legend-label {
   font-size: 0.84em;
 }
 
+.chat-plan-title,
 .stats-legend-value {
   font-size: 0.84em;
   font-weight: 600;
 }
 
+.settings-env-hint,
 .stats-legend-share {
   font-size: 0.80em;
 }
@@ -2160,6 +1863,7 @@ button.stats-filter-item {
   font-size: 0.88em;
 }
 
+.markdown-callout-head,
 .stats-runs-toolbar {
   margin-bottom: 2px;
 }
@@ -2167,19 +1871,6 @@ button.stats-filter-item {
 .stats-runs-search {
   min-height: 28px;
   font-size: 0.88em;
-}
-
-button.stats-run-row-btn {
-  padding: 0;
-  margin: 0;
-  border-width: 0;
-  border-radius: 0;
-  min-width: 0;
-  min-height: 0;
-}
-
-button.stats-run-row-btn:hover {
-  background-color: alpha(currentColor, 0.045);
 }
 
 .stats-run-detail {
@@ -2224,6 +1915,11 @@ button.stats-run-row-btn:hover {
   opacity: 0.84;
 }
 
+.markdown-compact,
+row.settings-probe-list-row,
+/* Settings Workspaces & Routing */ .settings-ws-card,
+/* Tool Connection Test & Available Models Catalog Card & Routing Quick Pickers */ .settings-conn-card,
+.settings-catalog-card,
 .stats-table {
   padding: 0;
 }
@@ -2246,6 +1942,7 @@ button.stats-run-row-btn:hover {
   background-color: alpha(currentColor, 0.022);
 }
 
+button.stats-run-row-btn,
 button.stats-family-row-btn {
   padding: 0;
   margin: 0;
@@ -2255,6 +1952,7 @@ button.stats-family-row-btn {
   min-height: 0;
 }
 
+button.stats-run-row-btn:hover,
 button.stats-family-row-btn:hover {
   background-color: alpha(currentColor, 0.045);
 }
@@ -2310,12 +2008,13 @@ progressbar.stats-share-bar.ok progress {
   background-color: @warning_color;
 }
 
+.chat-tool-dot.failed,
 .stats-event-dot.danger {
   background-color: @destructive_color;
 }
 
 .stats-event-dot.teal {
-  background-color: #2190a4;
+  background-color: mix(@accent_color, @success_color, 0.5);
 }
 
 .stats-event-dot.neutral {
@@ -2332,8 +2031,7 @@ progressbar.stats-share-bar.ok progress {
   font-size: 0.88em;
 }
 
-/* First-launch setup and configuration error controls */
-.setup-form {
+/* First-launch setup and configuration error controls */ .setup-form {
   padding: 4px 12px 12px;
 }
 

@@ -17,7 +17,9 @@ use self::{
 use crate::{
     i18n::text,
     location,
+    palette::ThemeMode,
     syntax::{self, Token},
+    ui,
 };
 use anulus_diagram::{DiagramEngine, DiagramError, Scene, Theme};
 use gtk4::{gio, glib, pango, prelude::*};
@@ -235,18 +237,22 @@ pub struct MarkdownSurface {
 
 impl MarkdownSurface {
     pub fn apply_theme(&self, dark: bool) {
-        let palette = MarkdownPalette::for_theme(dark);
+        self.apply_theme_mode(ThemeMode::new(dark, ThemeMode::current().high_contrast));
+    }
+
+    pub fn apply_theme_mode(&self, mode: ThemeMode) {
+        let palette = MarkdownPalette::for_mode(mode);
         for view in &self.rich_views {
             view.apply_palette(&palette);
         }
         for card in &self.code_cards {
-            card.apply_theme(dark);
+            card.apply_theme_mode(mode);
         }
         for table in &self.tables {
             table.apply_palette(&palette);
         }
         for diagram in &self.diagrams {
-            diagram.apply_theme(dark);
+            diagram.apply_theme_mode(mode);
         }
     }
 
@@ -338,25 +344,19 @@ pub fn mount_prepared(
                 rich_views.push(view);
             }
             ParsedBlock::Callout(callout) => {
-                let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                card.add_css_class("markdown-callout");
+                let card = ui::vbox(6, &["markdown-callout"]);
                 card.add_css_class(callout.kind.css_class());
                 card.set_vexpand(false);
 
-                let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                head.add_css_class("markdown-callout-head");
+                let head = ui::hbox(6, &["markdown-callout-head"]);
                 let icon = gtk4::Image::from_icon_name(callout.kind.icon_name());
                 icon.add_css_class("markdown-callout-icon");
                 let title_text = callout
                     .custom_title
                     .as_deref()
                     .unwrap_or_else(|| text(callout.kind.title_key()));
-                let title = gtk4::Label::new(Some(title_text));
-                title.add_css_class("markdown-callout-title");
-                title.set_xalign(0.0);
-                title.set_hexpand(true);
-                title.set_wrap(true);
-                title.set_wrap_mode(pango::WrapMode::WordChar);
+                let title =
+                    ui::wrapping_label_styled(Some(title_text), &["markdown-callout-title"]);
                 head.append(&icon);
                 head.append(&title);
                 card.append(&head);
@@ -439,8 +439,7 @@ fn diagram_target_width(style: RenderStyle, content_width: f64) -> f64 {
 }
 
 fn build_frontmatter_card(entries: &[(String, String)]) -> gtk4::Box {
-    let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-    card.add_css_class("markdown-frontmatter");
+    let card = ui::vbox(4, &["markdown-frontmatter"]);
     card.set_vexpand(false);
     let grid = gtk4::Grid::new();
     grid.set_column_spacing(12);
@@ -451,12 +450,7 @@ fn build_frontmatter_card(entries: &[(String, String)]) -> gtk4::Box {
         key_label.set_xalign(0.0);
         key_label.set_valign(gtk4::Align::Start);
 
-        let value_label = gtk4::Label::new(Some(value));
-        value_label.add_css_class("markdown-frontmatter-value");
-        value_label.set_xalign(0.0);
-        value_label.set_hexpand(true);
-        value_label.set_wrap(true);
-        value_label.set_wrap_mode(pango::WrapMode::WordChar);
+        let value_label = ui::wrapping_label_styled(Some(value), &["markdown-frontmatter-value"]);
         crate::selection::enable_exclusive_selection(&value_label);
 
         grid.attach(&key_label, 0, row as i32, 1, 1);
@@ -567,6 +561,14 @@ impl RichTextView {
                 bottom_margin = 0;
             }
 
+            let (task_marker, para_text, para_spans, para_links) =
+                match extract_task_prefix(&para_text, &para_spans, &para_links) {
+                    Some((marker, stripped, shifted_spans, shifted_links)) => {
+                        (Some(marker), stripped, shifted_spans, shifted_links)
+                    }
+                    None => (None, para_text, para_spans, para_links),
+                };
+
             let markup = paragraph_to_pango_markup(
                 &para_text,
                 &para_spans,
@@ -581,6 +583,7 @@ impl RichTextView {
             label.set_markup(&markup);
             label.set_wrap(true);
             label.set_wrap_mode(pango::WrapMode::WordChar);
+            label.set_width_chars(1);
             label.set_xalign(0.0);
             label.set_yalign(0.0);
             label.set_hexpand(true);
@@ -600,14 +603,34 @@ impl RichTextView {
                 });
             }
 
+            let row_widget: gtk4::Widget = if let Some(checked) = task_marker {
+                let task_row = ui::hbox(6, &["markdown-task-row"]);
+                task_row.set_hexpand(true);
+                task_row.set_vexpand(false);
+                let icon_name = if checked {
+                    "checkbox-checked-symbolic"
+                } else {
+                    "checkbox-symbolic"
+                };
+                let icon = gtk4::Image::from_icon_name(icon_name);
+                icon.set_pixel_size(14);
+                icon.set_valign(gtk4::Align::Start);
+                icon.add_css_class("markdown-task-icon");
+                icon.add_css_class(if checked { "checked" } else { "unchecked" });
+                task_row.append(&icon);
+                task_row.append(&label);
+                task_row.upcast()
+            } else {
+                label.clone().upcast()
+            };
+
             if meta.is_quote {
                 let quote_indent = meta.indent_level.saturating_sub(1);
                 let reuse = active_quote
                     .as_ref()
                     .is_some_and(|(level, _)| *level == quote_indent);
                 if !reuse {
-                    let quote_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-                    quote_box.add_css_class("markdown-quote");
+                    let quote_box = ui::vbox(0, &["markdown-quote"]);
                     quote_box.set_hexpand(true);
                     quote_box.set_vexpand(false);
                     quote_box.set_margin_start(i32::from(quote_indent) * 16);
@@ -621,23 +644,23 @@ impl RichTextView {
                     if is_last {
                         quote_box.set_margin_bottom(0);
                     }
-                    label.set_margin_start(0);
-                    label.set_margin_end(0);
-                    label.set_margin_top(if quote_box.first_child().is_none() {
+                    row_widget.set_margin_start(0);
+                    row_widget.set_margin_end(0);
+                    row_widget.set_margin_top(if quote_box.first_child().is_none() {
                         0
                     } else {
                         top_margin
                     });
-                    label.set_margin_bottom(if is_last { 0 } else { 4 });
-                    quote_box.append(&label);
+                    row_widget.set_margin_bottom(if is_last { 0 } else { 4 });
+                    quote_box.append(&row_widget);
                 }
             } else {
                 active_quote = None;
-                label.set_margin_start(i32::from(meta.indent_level) * 16);
-                label.set_margin_end(0);
-                label.set_margin_top(top_margin);
-                label.set_margin_bottom(bottom_margin);
-                widget.append(&label);
+                row_widget.set_margin_start(i32::from(meta.indent_level) * 16);
+                row_widget.set_margin_end(0);
+                row_widget.set_margin_top(top_margin);
+                row_widget.set_margin_bottom(bottom_margin);
+                widget.append(&row_widget);
             }
 
             paragraphs.push(RichParagraph {
@@ -695,6 +718,41 @@ impl RichTextView {
     pub fn labels(&self) -> Vec<&gtk4::Label> {
         self.paragraphs.iter().map(|para| &para.label).collect()
     }
+}
+
+fn extract_task_prefix(
+    text: &str,
+    spans: &[InlineSpan],
+    links: &[LinkSpan],
+) -> Option<(bool, String, Vec<InlineSpan>, Vec<LinkSpan>)> {
+    let checked = if text.starts_with("☑ ") {
+        true
+    } else if text.starts_with("☐ ") {
+        false
+    } else {
+        return None;
+    };
+    let shift = 2usize; // glyph + space in chars
+    let stripped: String = text.chars().skip(shift).collect();
+    let shifted_spans = spans
+        .iter()
+        .filter(|span| span.end > shift)
+        .map(|span| InlineSpan {
+            start: span.start.saturating_sub(shift),
+            end: span.end - shift,
+            kind: span.kind,
+        })
+        .collect();
+    let shifted_links = links
+        .iter()
+        .filter(|link| link.end > shift)
+        .map(|link| LinkSpan {
+            start: link.start.saturating_sub(shift),
+            end: link.end - shift,
+            destination: link.destination.clone(),
+        })
+        .collect();
+    Some((checked, stripped, shifted_spans, shifted_links))
 }
 
 fn paragraph_vertical_margins(meta: &ParagraphMeta, style: RenderStyle) -> (i32, i32) {

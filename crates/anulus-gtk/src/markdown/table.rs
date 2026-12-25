@@ -1,8 +1,9 @@
 use super::{
-    MarkdownCallbacks, dispatch_link, install_vertical_scroll_passthrough,
+    MarkdownCallbacks, dispatch_link,
     parser::{InlineStyleKind, TableAlignment, TableCell, TableData},
     theme::MarkdownPalette,
 };
+use crate::ui;
 use gtk4::{glib, prelude::*};
 use std::{
     cell::{Cell, RefCell},
@@ -74,8 +75,7 @@ impl TableInner {
                     self.base_dir.clone(),
                     &self.callbacks,
                 );
-                let wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-                wrap.add_css_class("markdown-table-cell");
+                let wrap = ui::hbox(0, &["markdown-table-cell"]);
                 if col + 1 == col_count {
                     wrap.add_css_class("markdown-table-last-col");
                 }
@@ -183,9 +183,7 @@ impl TableBlock {
                 .copied()
                 .unwrap_or(TableAlignment::Left);
             let label = build_cell_label(cell, align, true, &palette, base_dir.clone(), callbacks);
-            let wrap = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
-            wrap.add_css_class("markdown-table-cell");
-            wrap.add_css_class("markdown-table-header");
+            let wrap = ui::hbox(0, &["markdown-table-cell", "markdown-table-header"]);
             if col + 1 == header_count {
                 wrap.add_css_class("markdown-table-last-col");
             }
@@ -198,16 +196,7 @@ impl TableBlock {
             cells.push((label, cell.clone(), true));
         }
 
-        let scroller = gtk4::ScrolledWindow::builder()
-            .child(&grid)
-            .hscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_width(false)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .build();
-        scroller.add_css_class("markdown-table-wrap");
-        install_vertical_scroll_passthrough(&scroller);
+        let scroller = ui::h_scroll_with_vertical_passthrough(&grid, Some("markdown-table-wrap"));
 
         let inner = Rc::new(TableInner {
             scroller: scroller.clone(),

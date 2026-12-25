@@ -1,0 +1,65 @@
+/* High-contrast overlay layer attached dynamically when StyleManager::is_high_contrast() is true. */
+
+.workspaces-pane { border-right: 1px solid @borders; }
+.files-pane { border-left: 1px solid @borders; }
+.pane-header { border-bottom: 1px solid @borders; }
+
+.resize-handle:hover .resize-line,
+.resize-handle.dragging .resize-line {
+  background-color: @accent_bg_color;
+}
+
+.workspace-sessions,
+.batch-children,
+.folder-children,
+.chat-trace-group,
+.markdown-quote {
+  border-left-color: @borders;
+}
+
+.session-row.selected-session {
+  background-color: alpha(@sidebar_fg_color, 0.22);
+  box-shadow: inset 0 0 0 1px @borders;
+}
+
+.status-pill,
+.child-sessions-badge,
+.chat-subagent-tag,
+.settings-thought-pill,
+.stats-profile-badge,
+.kpi-badge-neutral {
+  border: 1px solid @borders;
+}
+
+.status-pill.attention, .notice, .conflict-card, .markdown-callout,
+.markdown-frontmatter, .markdown-code-card, .markdown-code-header,
+.markdown-table-wrap, .markdown-table-cell, .markdown-table-header,
+.markdown-diagram-fallback, .chat-error-banner, .chat-gov-card, .chat-gov-body,
+.chat-subagent-card, .chat-subagent-body, .chat-plan-bar, .chat-plan-body,
+.chat-user-input-card, .chat-user-bubble, .chat-composer-card, .chat-queued-list,
+.chat-exited-bar, .chat-tool-scroll, .file-image-frame, .file-info-card,
+.settings-env-scroll, .stats-kpi-item + .stats-kpi-item,
+popover.history-popover > contents, popover.chat-control-popover > contents {
+  border-color: @borders;
+}
+
+.chat-composer-card:focus-within { border-color: @accent_color; }
+
+.markdown-rule, .chat-user-input-sep, .chat-pop-sep {
+  background-color: @borders;
+}
+
+.session-row:focus-visible,
+.workspace-disclosure.workspace-disclosure-interactive:focus-visible,
+.markdown-diagram-canvas:focus-visible,
+button.chat-gov-toggle:focus-visible,
+button.chat-subagent-toggle:focus-visible,
+button.chat-plan-toggle:focus-visible,
+button.chat-trace-toggle:focus-visible,
+button.chat-step-toggle:focus-visible,
+button.stats-run-row-btn:focus-visible,
+button.stats-family-row-btn:focus-visible,
+checkbutton.chat-user-input-option:focus-visible {
+  outline: 2px solid @accent_color;
+  outline-offset: -2px;
+}

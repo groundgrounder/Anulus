@@ -1,10 +1,12 @@
-use super::{install_vertical_scroll_passthrough, parser::CodeBlockData, theme::MarkdownPalette};
+use super::{parser::CodeBlockData, theme::MarkdownPalette};
 use crate::{
     i18n::{Key, text},
+    palette::ThemeMode,
     syntax::Token,
+    ui,
 };
-use gtk4::{gdk, glib, prelude::*};
-use std::{cell::RefCell, fmt::Write, rc::Rc, time::Duration};
+use gtk4::{glib, prelude::*};
+use std::fmt::Write;
 
 pub struct CodeBlockCard {
     pub widget: gtk4::Box,
@@ -15,13 +17,11 @@ pub struct CodeBlockCard {
 
 impl CodeBlockCard {
     pub fn new(data: &CodeBlockData, mut spans: Vec<(Token, usize, usize)>, dark: bool) -> Self {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        widget.add_css_class("markdown-code-card");
+        let widget = ui::vbox(0, &["markdown-code-card"]);
         widget.set_hexpand(true);
         widget.set_vexpand(false);
 
-        let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
-        header.add_css_class("markdown-code-header");
+        let header = ui::hbox(8, &["markdown-code-header"]);
         let lang_display = data
             .language
             .as_deref()
@@ -35,42 +35,9 @@ impl CodeBlockCard {
         lang_label.set_hexpand(true);
         header.append(&lang_label);
 
-        let copy_btn = gtk4::Button::from_icon_name("edit-copy-symbolic");
-        copy_btn.add_css_class("flat");
-        copy_btn.add_css_class("markdown-code-copy-btn");
-        copy_btn.set_tooltip_text(Some(text(Key::CopyCodeBtn)));
-        copy_btn.update_property(&[gtk4::accessible::Property::Label(text(Key::CopyCodeBtn))]);
         let code_for_copy = data.code.clone();
-        let reset_source: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
-        {
-            let reset_source = reset_source.clone();
-            copy_btn.connect_clicked(move |button| {
-                if let Some(display) = gdk::Display::default() {
-                    display.clipboard().set_text(&code_for_copy);
-                }
-                button.add_css_class("copied");
-                button.set_icon_name("object-select-symbolic");
-                button.set_tooltip_text(Some(text(Key::CopiedMessage)));
-                if let Some(old) = reset_source.borrow_mut().take() {
-                    old.remove();
-                }
-                let weak = button.downgrade();
-                let reset_slot = reset_source.clone();
-                let source = glib::timeout_add_local_once(Duration::from_millis(1600), move || {
-                    reset_slot.borrow_mut().take();
-                    if let Some(btn) = weak.upgrade() {
-                        btn.remove_css_class("copied");
-                        btn.set_icon_name("edit-copy-symbolic");
-                        btn.set_tooltip_text(Some(text(Key::CopyCodeBtn)));
-                    }
-                });
-                *reset_source.borrow_mut() = Some(source);
-            });
-        }
-        copy_btn.connect_destroy(move |_| {
-            if let Some(source) = reset_source.borrow_mut().take() {
-                source.remove();
-            }
+        let copy_btn = ui::copy_button("markdown-code-copy-btn", Key::CopyCodeBtn, move || {
+            Some(code_for_copy.clone())
         });
         header.append(&copy_btn);
         widget.append(&header);
@@ -87,14 +54,7 @@ impl CodeBlockCard {
         code_label.set_vexpand(false);
         code_label.add_css_class("markdown-code-view");
 
-        let scroller = gtk4::ScrolledWindow::builder()
-            .child(&code_label)
-            .hscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .build();
-        install_vertical_scroll_passthrough(&scroller);
+        let scroller = ui::h_scroll_with_vertical_passthrough(&code_label, None);
         widget.append(&scroller);
 
         let card = Self {
@@ -103,12 +63,12 @@ impl CodeBlockCard {
             code: data.code.clone(),
             spans,
         };
-        card.apply_theme(dark);
+        card.apply_theme_mode(ThemeMode::new(dark, ThemeMode::current().high_contrast));
         card
     }
 
-    pub fn apply_theme(&self, dark: bool) {
-        let palette = MarkdownPalette::for_theme(dark);
+    pub fn apply_theme_mode(&self, mode: ThemeMode) {
+        let palette = MarkdownPalette::for_mode(mode);
         let markup = code_to_pango_markup(&self.code, &self.spans, &palette);
         self.code_label.set_markup(&markup);
     }
@@ -153,11 +113,11 @@ fn code_to_pango_markup(
         let segment = &code[char_to_byte[start]..char_to_byte[end]];
         let escaped = glib::markup_escape_text(segment);
         let (color, extra) = match token {
-            Token::Keyword => (palette.syntax_keyword, " weight=\"bold\""),
-            Token::String => (palette.syntax_string, ""),
-            Token::Comment => (palette.syntax_comment, " style=\"italic\""),
-            Token::Number => (palette.syntax_number, ""),
-            Token::Heading => (palette.syntax_heading, " weight=\"bold\""),
+            Token::Keyword => (palette.syntax.keyword, " weight=\"bold\""),
+            Token::String => (palette.syntax.string, ""),
+            Token::Comment => (palette.syntax.comment, " style=\"italic\""),
+            Token::Number => (palette.syntax.number, ""),
+            Token::Heading => (palette.syntax.heading, " weight=\"bold\""),
         };
         let _ = write!(out, "<span foreground=\"{color}\"{extra}>{escaped}</span>");
         cursor = end;

@@ -2,9 +2,11 @@
 //! Linux statistics dashboard. Never uses Cairo toy `show_text`; all labels are
 //! rendered through Pango layouts for crisp CJK/Latin typography and theme parity.
 
-use crate::markdown::diagram::draw_rounded_rect;
+use crate::{
+    markdown::diagram::draw_rounded_rect,
+    palette::{self, ThemeMode},
+};
 use gtk4::{cairo, gdk, glib, graphene, pango, prelude::*, subclass::prelude::*};
-use libadwaita as adw;
 use std::cell::RefCell;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,25 +35,13 @@ impl ChartTone {
         Self::SERIES[index % Self::SERIES.len()]
     }
 
+    pub fn rgba_for_mode(self, mode: ThemeMode) -> (f64, f64, f64, f64) {
+        palette::chart_tone_rgba(self, mode)
+    }
+
+    #[cfg(test)]
     pub fn rgba(self, dark: bool) -> (f64, f64, f64, f64) {
-        match (self, dark) {
-            (Self::Accent, false) => (0.110, 0.443, 0.847, 1.0), // #1c71d8
-            (Self::Accent, true) => (0.384, 0.627, 0.918, 1.0),  // #62a0ea
-            (Self::Success, false) => (0.149, 0.635, 0.412, 1.0), // #26a269
-            (Self::Success, true) => (0.341, 0.890, 0.537, 1.0), // #57e389
-            (Self::Amber, false) => (0.835, 0.545, 0.047, 1.0),  // #d58b0c
-            (Self::Amber, true) => (0.973, 0.690, 0.282, 1.0),   // #f8b048
-            (Self::Danger, false) => (0.753, 0.110, 0.157, 1.0), // #c01c28
-            (Self::Danger, true) => (246.0 / 255.0, 97.0 / 255.0, 81.0 / 255.0, 1.0), // #f66151
-            (Self::Indigo, false) => (0.369, 0.361, 0.902, 1.0), // #5e5ce6
-            (Self::Indigo, true) => (0.490, 0.478, 1.000, 1.0),  // #7d7aff
-            (Self::Purple, false) => (0.569, 0.255, 0.675, 1.0), // #9141ac
-            (Self::Purple, true) => (0.863, 0.541, 0.867, 1.0),  // #dc8add
-            (Self::Teal, false) => (0.102, 0.498, 0.569, 1.0),   // #1a7f91
-            (Self::Teal, true) => (0.286, 0.765, 0.831, 1.0),    // #49c3d4
-            (Self::Muted, false) => (0.467, 0.463, 0.482, 1.0),  // #77767b
-            (Self::Muted, true) => (0.604, 0.600, 0.588, 1.0),   // #9a9996
-        }
+        self.rgba_for_mode(ThemeMode::new(dark, false))
     }
 }
 
@@ -232,7 +222,7 @@ mod imp {
             if !w.is_finite() || !h.is_finite() {
                 return;
             }
-            let dark = adw::StyleManager::default().is_dark();
+            let mode = ThemeMode::current();
             let spec = self.spec.borrow();
             match &*spec {
                 ChartSpec::Empty => {}
@@ -240,20 +230,20 @@ mod imp {
                     let size = LEGEND_DOT_SIZE as f32;
                     let bounds = graphene::Rect::new(0.0, 0.0, size, size);
                     let cr = snapshot.append_cairo(&bounds);
-                    let (r, g, b, a) = tone.rgba(dark);
+                    let (r, g, b, a) = tone.rgba_for_mode(mode);
                     let radius = f64::from(size) / 2.0;
                     cr.set_source_rgba(r, g, b, a);
                     cr.arc(radius, radius, radius, 0.0, std::f64::consts::TAU);
                     let _ = cr.fill();
                 }
                 ChartSpec::Donut { slices, .. } => {
-                    draw_donut(snapshot, w, h, slices, dark);
+                    draw_donut(snapshot, w, h, slices, mode);
                 }
                 ChartSpec::SegmentedBar { slices, .. } => {
-                    draw_segmented_bar(snapshot, w, h, slices, dark);
+                    draw_segmented_bar(snapshot, w, h, slices, mode);
                 }
                 ChartSpec::VerticalBars { data, .. } => {
-                    draw_vertical_bars(&widget, snapshot, w, h, data, dark);
+                    draw_vertical_bars(&widget, snapshot, w, h, data, mode);
                 }
                 ChartSpec::StackedHorizontalBars {
                     rows,
@@ -262,11 +252,11 @@ mod imp {
                     ..
                 } => {
                     draw_stacked_horizontal_bars(
-                        &widget, snapshot, w, h, rows, *x_max, x_ticks, dark,
+                        &widget, snapshot, w, h, rows, *x_max, x_ticks, mode,
                     );
                 }
                 ChartSpec::QuadrantScatter { data, .. } => {
-                    draw_quadrant_scatter(&widget, snapshot, w, h, data, dark);
+                    draw_quadrant_scatter(&widget, snapshot, w, h, data, mode);
                 }
             }
         }
@@ -297,54 +287,6 @@ impl StatsChartCanvas {
             ChartSpec::Donut { slices, .. } => Some(slices.iter().map(|s| s.tone).collect()),
             _ => None,
         }
-    }
-}
-
-fn grid_rgba(dark: bool) -> (f64, f64, f64, f64) {
-    if dark {
-        (1.0, 1.0, 1.0, 0.10)
-    } else {
-        (0.0, 0.0, 0.0, 0.08)
-    }
-}
-
-fn guide_rgba(dark: bool) -> (f64, f64, f64, f64) {
-    if dark {
-        (1.0, 1.0, 1.0, 0.30)
-    } else {
-        (0.0, 0.0, 0.0, 0.25)
-    }
-}
-
-fn track_rgba(dark: bool) -> (f64, f64, f64, f64) {
-    if dark {
-        (1.0, 1.0, 1.0, 0.09)
-    } else {
-        (0.0, 0.0, 0.0, 0.07)
-    }
-}
-
-fn primary_text_rgba(dark: bool) -> gdk::RGBA {
-    if dark {
-        gdk::RGBA::new(1.0, 1.0, 1.0, 0.90)
-    } else {
-        gdk::RGBA::new(0.0, 0.0, 0.0, 0.85)
-    }
-}
-
-fn secondary_text_rgba(dark: bool) -> gdk::RGBA {
-    if dark {
-        gdk::RGBA::new(1.0, 1.0, 1.0, 0.66)
-    } else {
-        gdk::RGBA::new(0.0, 0.0, 0.0, 0.60)
-    }
-}
-
-fn faint_text_rgba(dark: bool) -> gdk::RGBA {
-    if dark {
-        gdk::RGBA::new(1.0, 1.0, 1.0, 0.50)
-    } else {
-        gdk::RGBA::new(0.0, 0.0, 0.0, 0.48)
     }
 }
 
@@ -386,7 +328,8 @@ fn draw_text(snapshot: &gtk4::Snapshot, layout: &pango::Layout, x: f64, y: f64, 
     snapshot.restore();
 }
 
-fn draw_donut(snapshot: &gtk4::Snapshot, w: f64, h: f64, slices: &[DonutSlice], dark: bool) {
+fn draw_donut(snapshot: &gtk4::Snapshot, w: f64, h: f64, slices: &[DonutSlice], mode: ThemeMode) {
+    let chrome = mode.chart_chrome();
     let non_zero: Vec<&DonutSlice> = slices
         .iter()
         .filter(|s| s.share.is_finite() && s.share > 0.0)
@@ -402,7 +345,7 @@ fn draw_donut(snapshot: &gtk4::Snapshot, w: f64, h: f64, slices: &[DonutSlice], 
     let stroke_w = (outer_r - inner_r).max(2.0);
 
     if non_zero.is_empty() {
-        let (r, g, b, a) = track_rgba(dark);
+        let (r, g, b, a) = chrome.track;
         cr.set_source_rgba(r, g, b, a);
         cr.set_line_width(stroke_w);
         cr.arc(cx, cy, mid_r, 0.0, std::f64::consts::TAU);
@@ -436,7 +379,7 @@ fn draw_donut(snapshot: &gtk4::Snapshot, w: f64, h: f64, slices: &[DonutSlice], 
         let inset = (gap_rad / 2.0).min(span * 0.25);
         let a0 = start_angle + inset;
         let a1 = (start_angle + span - inset).max(a0 + 0.01);
-        let (r, g, b, a) = slice.tone.rgba(dark);
+        let (r, g, b, a) = slice.tone.rgba_for_mode(mode);
         cr.set_source_rgba(r, g, b, a);
         cr.new_sub_path();
         cr.arc(cx, cy, mid_r, a0, a1);
@@ -450,8 +393,9 @@ fn draw_segmented_bar(
     w: f64,
     h: f64,
     slices: &[SegmentedSlice],
-    dark: bool,
+    mode: ThemeMode,
 ) {
+    let chrome = mode.chart_chrome();
     let bounds = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
     let cr = snapshot.append_cairo(&bounds);
     let bar_h = h.clamp(8.0, 20.0);
@@ -461,7 +405,7 @@ fn draw_segmented_bar(
     draw_rounded_rect(&cr, 0.0, y, w, bar_h, radius);
     cr.clip();
 
-    let (tr, tg, tb, ta) = track_rgba(dark);
+    let (tr, tg, tb, ta) = chrome.track;
     cr.set_source_rgba(tr, tg, tb, ta);
     cr.rectangle(0.0, y, w, bar_h);
     let _ = cr.fill();
@@ -488,7 +432,7 @@ fn draw_segmented_bar(
                 .min((w - x).max(0.0))
         };
         if seg_w > 0.0 {
-            let (r, g, b, a) = slice.tone.rgba(dark);
+            let (r, g, b, a) = slice.tone.rgba_for_mode(mode);
             cr.set_source_rgba(r, g, b, a);
             cr.rectangle(x, y, seg_w, bar_h);
             let _ = cr.fill();
@@ -503,11 +447,12 @@ fn draw_vertical_bars(
     w: f64,
     h: f64,
     data: &VerticalBarData,
-    dark: bool,
+    mode: ThemeMode,
 ) {
     if data.items.is_empty() {
         return;
     }
+    let chrome = mode.chart_chrome();
     let left_pad = 46.0_f64.min(w * 0.25);
     let right_pad = 10.0;
     let top_pad = 10.0;
@@ -523,7 +468,7 @@ fn draw_vertical_bars(
     let bounds = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
     {
         let cr = snapshot.append_cairo(&bounds);
-        let (gr, gg, gb, ga) = grid_rgba(dark);
+        let (gr, gg, gb, ga) = chrome.grid;
         cr.set_source_rgba(gr, gg, gb, ga);
         cr.set_line_width(1.0);
         for (val, _) in &data.y_ticks {
@@ -552,14 +497,14 @@ fn draw_vertical_bars(
             let bh = (plot_h * ratio).max(2.0);
             let bx = left_pad + (idx as f64 + 0.5) * slot_w - bar_w / 2.0;
             let by = top_pad + plot_h - bh;
-            let (r, g, b, a) = item.tone.rgba(dark);
+            let (r, g, b, a) = item.tone.rgba_for_mode(mode);
             cr.set_source_rgba(r, g, b, a);
             draw_rounded_rect(&cr, bx, by, bar_w, bh, radius);
             let _ = cr.fill();
         }
     }
 
-    let secondary = secondary_text_rgba(dark);
+    let secondary = chrome.secondary_text;
     for (val, label) in &data.y_ticks {
         let ratio = (*val / y_max).clamp(0.0, 1.0);
         let y = top_pad + plot_h * (1.0 - ratio);
@@ -625,11 +570,12 @@ fn draw_stacked_horizontal_bars(
     rows: &[StackedBarRow],
     x_max: f64,
     x_ticks: &[(f64, String)],
-    dark: bool,
+    mode: ThemeMode,
 ) {
     if rows.is_empty() {
         return;
     }
+    let chrome = mode.chart_chrome();
     let left_pad = (w * 0.34).clamp(72.0, 146.0);
     let right_pad = 12.0;
     let top_pad = 8.0;
@@ -647,7 +593,7 @@ fn draw_stacked_horizontal_bars(
     let bounds = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
     {
         let cr = snapshot.append_cairo(&bounds);
-        let (gr, gg, gb, ga) = grid_rgba(dark);
+        let (gr, gg, gb, ga) = chrome.grid;
         cr.set_source_rgba(gr, gg, gb, ga);
         cr.set_line_width(1.0);
         for (val, _) in x_ticks {
@@ -680,7 +626,7 @@ fn draw_stacked_horizontal_bars(
                     continue;
                 }
                 let sw = (seg.value / total_row_val) * total_bar_w;
-                let (r, g, b, a) = seg.tone.rgba(dark);
+                let (r, g, b, a) = seg.tone.rgba_for_mode(mode);
                 cr.set_source_rgba(r, g, b, a);
                 cr.rectangle(cursor_x, by, sw.max(1.0), bar_h);
                 let _ = cr.fill();
@@ -690,8 +636,8 @@ fn draw_stacked_horizontal_bars(
         }
     }
 
-    let primary = primary_text_rgba(dark);
-    let secondary = secondary_text_rgba(dark);
+    let primary = chrome.primary_text;
+    let secondary = chrome.secondary_text;
     for (idx, row) in rows.iter().enumerate() {
         let cy = top_pad + (idx as f64 + 0.5) * row_slot;
         let lbl = make_layout(
@@ -726,8 +672,9 @@ fn draw_quadrant_scatter(
     w: f64,
     h: f64,
     data: &QuadrantScatterData,
-    dark: bool,
+    mode: ThemeMode,
 ) {
+    let chrome = mode.chart_chrome();
     let left_pad = 38.0;
     let right_pad = 12.0;
     let top_pad = 10.0;
@@ -747,7 +694,7 @@ fn draw_quadrant_scatter(
     {
         let cr = snapshot.append_cairo(&bounds);
         // Subtle gridlines
-        let (gr, gg, gb, ga) = grid_rgba(dark);
+        let (gr, gg, gb, ga) = chrome.grid;
         cr.set_source_rgba(gr, gg, gb, ga);
         cr.set_line_width(1.0);
         for (val, _) in &data.y_ticks {
@@ -763,7 +710,7 @@ fn draw_quadrant_scatter(
         let _ = cr.stroke();
 
         // Dashed median reference lines
-        let (dr, dg, db, da) = guide_rgba(dark);
+        let (dr, dg, db, da) = chrome.guide;
         cr.set_source_rgba(dr, dg, db, da);
         cr.set_line_width(1.0);
         cr.set_dash(&[4.0, 4.0], 0.0);
@@ -782,6 +729,8 @@ fn draw_quadrant_scatter(
         cr.set_dash(&[], 0.0);
 
         // Scatter points
+        let fill_alpha = if mode.high_contrast { 0.96 } else { 0.88 };
+        let stroke_w = if mode.high_contrast { 1.75 } else { 1.25 };
         for pt in &data.points {
             if !pt.x.is_finite() || !pt.y.is_finite() {
                 continue;
@@ -789,20 +738,20 @@ fn draw_quadrant_scatter(
             let px = map_x(pt.x);
             let py = map_y(pt.y);
             let radius = 4.5 + pt.weight.clamp(0.0, 1.0) * 5.0;
-            let (r, g, b, a) = pt.tone.rgba(dark);
-            cr.set_source_rgba(r, g, b, a * 0.88);
+            let (r, g, b, a) = pt.tone.rgba_for_mode(mode);
+            cr.set_source_rgba(r, g, b, a * fill_alpha);
             cr.new_sub_path();
             cr.arc(px, py, radius, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
             cr.set_source_rgba(r, g, b, 1.0);
-            cr.set_line_width(1.25);
+            cr.set_line_width(stroke_w);
             cr.new_sub_path();
             cr.arc(px, py, radius, 0.0, std::f64::consts::TAU);
             let _ = cr.stroke();
         }
     }
 
-    let secondary = secondary_text_rgba(dark);
+    let secondary = chrome.secondary_text;
     for (val, label) in &data.y_ticks {
         let y = map_y(*val);
         let layout = make_layout(
@@ -831,7 +780,7 @@ fn draw_quadrant_scatter(
     }
 
     // 4 quadrant labels in corners of plot area
-    let faint = faint_text_rgba(dark);
+    let faint = chrome.faint_text;
     let q_pad = 6.0;
     let [q_tl, q_tr, q_bl, q_br] = &data.quadrant_labels;
 

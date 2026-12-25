@@ -212,11 +212,16 @@ pub fn render_tray_icon_pixmap() -> (i32, i32, Vec<u8>) {
         cr.set_operator(cairo::Operator::Over);
         cr.set_antialias(cairo::Antialias::Best);
 
+        let brand = &crate::palette::TRAY_BRAND_PALETTE;
+        let set_rgba = |cr: &cairo::Context, (r, g, b, a): (f64, f64, f64, f64)| {
+            cr.set_source_rgba(r, g, b, a);
+        };
+
         // Rounded dark slate badge so the icon remains legible on light and dark panels.
         rounded_rect(&cr, 1.5, 1.5, 21.0, 21.0, 5.0);
-        cr.set_source_rgba(0.165, 0.204, 0.275, 0.96);
+        set_rgba(&cr, brand.badge_fill);
         let _ = cr.fill_preserve();
-        cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+        set_rgba(&cr, brand.badge_stroke);
         cr.set_line_width(0.8);
         let _ = cr.stroke();
 
@@ -226,26 +231,26 @@ pub fn render_tray_icon_pixmap() -> (i32, i32, Vec<u8>) {
         // Outer broken ring (opening in upper-right quadrant).
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_width(1.75);
-        cr.set_source_rgba(0.957, 0.945, 0.914, 1.0);
+        set_rgba(&cr, brand.outer_ring);
         cr.new_sub_path();
         cr.arc(cx, cy, 7.2, -0.20 * PI, 1.58 * PI);
         let _ = cr.stroke();
 
         // Amber beacon dot in the outer arc opening.
-        cr.set_source_rgba(0.933, 0.722, 0.369, 1.0);
+        set_rgba(&cr, brand.beacon);
         cr.new_sub_path();
         cr.arc(cx + 5.2, cy - 4.7, 1.35, 0.0, 2.0 * PI);
         let _ = cr.fill();
 
         // Middle broken ring.
         cr.set_line_width(1.55);
-        cr.set_source_rgba(0.659, 0.706, 0.784, 1.0);
+        set_rgba(&cr, brand.middle_ring);
         cr.new_sub_path();
         cr.arc(cx, cy, 4.5, 0.72 * PI, 2.38 * PI);
         let _ = cr.stroke();
 
         // Inner core circle.
-        cr.set_source_rgba(0.957, 0.945, 0.914, 1.0);
+        set_rgba(&cr, brand.inner_core);
         cr.new_sub_path();
         cr.arc(cx, cy, 2.05, 0.0, 2.0 * PI);
         let _ = cr.fill();

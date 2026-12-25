@@ -1,13 +1,14 @@
 use super::{
     MarkdownCallbacks,
     code_card::CodeBlockCard,
-    install_vertical_scroll_passthrough,
     parser::{CodeBlockData, DiagramBlockData},
     theme::MarkdownPalette,
 };
 use crate::{
     i18n::{Key, text},
+    palette::{self, ThemeMode},
     syntax::Token,
+    ui,
 };
 use anulus_diagram::{
     Color, DiagramEngine, DiagramError, EdgeLine, HitRegion, Marker, Point, Primitive, Rect, Scene,
@@ -70,6 +71,7 @@ mod imp {
     pub struct DiagramCanvas {
         pub scene: RefCell<Option<Scene>>,
         pub(super) highlight: RefCell<Option<DiagramHighlight>>,
+        pub(super) theme_mode: Cell<ThemeMode>,
     }
 
     #[glib::object_subclass]
@@ -128,15 +130,16 @@ mod imp {
             let h = (widget.height() as f32).max(scene_h).max(1.0);
             let bounds = graphene::Rect::new(0.0, 0.0, w, h);
 
+            let mode = self.theme_mode.get();
             {
                 let cr = snapshot.append_cairo(&bounds);
                 let highlight = self.highlight.borrow();
-                draw_scene_geometry(&cr, scene, highlight.as_ref());
+                draw_scene_geometry(&cr, scene, highlight.as_ref(), mode);
             }
 
             for primitive in &scene.primitives {
                 if let Primitive::Text(span) = primitive {
-                    draw_scene_text(&widget, snapshot, span);
+                    draw_scene_text(&widget, snapshot, span, mode);
                 }
             }
         }
@@ -151,7 +154,11 @@ glib::wrapper! {
 
 impl DiagramCanvas {
     pub fn new() -> Self {
-        glib::Object::new()
+        let canvas: Self = glib::Object::new();
+        canvas.add_css_class("markdown-diagram-canvas");
+        canvas.set_focusable(true);
+        canvas.set_accessible_role(gtk4::AccessibleRole::Img);
+        canvas
     }
 
     pub fn set_scene(&self, scene: Option<Scene>) {
@@ -159,6 +166,12 @@ impl DiagramCanvas {
         *self.imp().highlight.borrow_mut() = None;
         self.queue_resize();
         self.queue_draw();
+    }
+
+    pub fn set_theme_mode(&self, mode: ThemeMode) {
+        if self.imp().theme_mode.replace(mode) != mode {
+            self.queue_draw();
+        }
     }
 
     fn set_highlight(&self, highlight: Option<DiagramHighlight>) {
@@ -174,6 +187,21 @@ impl DiagramCanvas {
         let scene = self.imp().scene.borrow();
         let hit = scene.as_ref()?.hit_test(Point { x, y })?;
         Some(DiagramHit::from_region(hit))
+    }
+
+    pub fn interactive_hits(&self) -> Vec<DiagramHit> {
+        let scene = self.imp().scene.borrow();
+        scene
+            .as_ref()
+            .map(|scene| {
+                scene
+                    .hit_regions
+                    .iter()
+                    .map(DiagramHit::from_region)
+                    .filter(DiagramHit::is_interactive)
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     #[cfg(test)]
@@ -204,7 +232,8 @@ pub struct DiagramCard {
     callbacks: MarkdownCallbacks,
     collapsed: Rc<RefCell<Vec<String>>>,
     resolved_wikilinks: RefCell<BTreeMap<String, String>>,
-    dark: Rc<Cell<bool>>,
+    theme_mode: Rc<Cell<ThemeMode>>,
+    focused_hit_idx: Cell<Option<usize>>,
     width: Rc<Cell<f64>>,
     render_gen: Rc<Cell<u64>>,
 }
@@ -222,40 +251,29 @@ impl DiagramCard {
         base_dir: Option<PathBuf>,
         callbacks: MarkdownCallbacks,
     ) -> Rc<Self> {
-        let widget = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        widget.add_css_class("markdown-diagram-card");
+        let widget = ui::vbox(0, &["markdown-diagram-card"]);
         widget.set_hexpand(true);
 
         let stack = gtk4::Stack::new();
         stack.set_vhomogeneous(false);
         stack.set_hhomogeneous(false);
 
+        let mode = ThemeMode::new(dark, ThemeMode::current().high_contrast);
         let canvas = DiagramCanvas::new();
+        canvas.set_theme_mode(mode);
         canvas.set_halign(gtk4::Align::Start);
         canvas.set_valign(gtk4::Align::Start);
 
-        let scroller = gtk4::ScrolledWindow::builder()
-            .child(&canvas)
-            .hscrollbar_policy(gtk4::PolicyType::Automatic)
-            .vscrollbar_policy(gtk4::PolicyType::Never)
-            .propagate_natural_height(true)
-            .hexpand(true)
-            .build();
-        scroller.add_css_class("markdown-diagram-scroll");
-        install_vertical_scroll_passthrough(&scroller);
+        let scroller =
+            ui::h_scroll_with_vertical_passthrough(&canvas, Some("markdown-diagram-scroll"));
         stack.add_named(&scroller, Some("canvas"));
 
-        let fallback_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        fallback_box.add_css_class("markdown-diagram-fallback");
+        let fallback_box = ui::vbox(8, &["markdown-diagram-fallback"]);
         let error_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let warn_icon = gtk4::Image::from_icon_name("dialog-warning-symbolic");
         warn_icon.add_css_class("warning-icon");
         warn_icon.set_valign(gtk4::Align::Start);
-        let error_label = gtk4::Label::new(None);
-        error_label.set_wrap(true);
-        error_label.set_xalign(0.0);
-        error_label.set_hexpand(true);
-        error_label.add_css_class("markdown-diagram-error-text");
+        let error_label = ui::wrapping_label_styled(None, &["markdown-diagram-error-text"]);
         error_row.append(&warn_icon);
         error_row.append(&error_label);
         fallback_box.append(&error_row);
@@ -286,7 +304,8 @@ impl DiagramCard {
             callbacks,
             collapsed: Rc::new(RefCell::new(Vec::new())),
             resolved_wikilinks: RefCell::new(resolved_wikilinks),
-            dark: Rc::new(Cell::new(dark)),
+            theme_mode: Rc::new(Cell::new(mode)),
+            focused_hit_idx: Cell::new(None),
             width: Rc::new(Cell::new(content_width.max(120.0))),
             render_gen: Rc::new(Cell::new(0)),
         });
@@ -321,10 +340,52 @@ impl DiagramCard {
         self.collapsed.borrow().iter().any(|item| item == node_id)
     }
 
+    #[cfg(test)]
+    pub fn test_focus_next_interactive(&self) -> Option<String> {
+        self.move_keyboard_focus(1)
+    }
+
+    #[cfg(test)]
+    pub fn test_activate_focused(self: &Rc<Self>) -> bool {
+        self.activate_focused_hit()
+    }
+
+    #[cfg(test)]
+    pub fn test_clear_focus(&self) {
+        self.clear_keyboard_focus();
+    }
+
+    #[cfg(test)]
+    pub fn test_focused_node_id(&self) -> Option<String> {
+        let idx = self.focused_hit_idx.get()?;
+        self.canvas
+            .interactive_hits()
+            .get(idx)
+            .map(|hit| hit.node_id.clone())
+    }
+
     fn apply_result(&self, result: Result<Scene, DiagramError>) {
+        self.focused_hit_idx.set(None);
         match result {
             Ok(scene) => {
+                let interactive_count = scene
+                    .hit_regions
+                    .iter()
+                    .filter(|hit| {
+                        hit.can_collapse
+                            || hit
+                                .link_target
+                                .as_deref()
+                                .is_some_and(|t| !t.trim().is_empty())
+                    })
+                    .count();
                 self.canvas.set_scene(Some(scene));
+                self.canvas.set_accessible_role(if interactive_count > 0 {
+                    gtk4::AccessibleRole::Group
+                } else {
+                    gtk4::AccessibleRole::Img
+                });
+                self.update_accessible_label(None);
                 self.stack.set_visible_child_name("canvas");
             }
             Err(error) => {
@@ -335,39 +396,112 @@ impl DiagramCard {
         }
     }
 
+    fn hit_tooltip(hit: &DiagramHit) -> &'static str {
+        if hit.can_collapse {
+            if hit.collapsed {
+                text(Key::DiagramExpandTooltip)
+            } else {
+                text(Key::DiagramCollapseTooltip)
+            }
+        } else {
+            text(Key::DiagramOpenLinkTooltip)
+        }
+    }
+
+    fn update_accessible_label(&self, active_hit: Option<&DiagramHit>) {
+        if let Some(hit) = active_hit {
+            let label = format!("{} · {}", hit.node_id, Self::hit_tooltip(hit));
+            self.canvas
+                .update_property(&[gtk4::accessible::Property::Label(&label)]);
+        } else {
+            self.canvas
+                .update_property(&[gtk4::accessible::Property::Label(text(
+                    Key::DiagramOpenLinkTooltip,
+                ))]);
+        }
+    }
+
+    fn highlight_hit(&self, hit: &DiagramHit) {
+        let mode = self.theme_mode.get();
+        let palette = MarkdownPalette::for_mode(mode);
+        self.canvas.set_highlight(Some(DiagramHighlight {
+            rect: hit.rect,
+            fill: palette.diagram_hover_fill,
+            border: palette.diagram_hover_border,
+            border_width: if mode.high_contrast { 2.2 } else { 1.5 },
+        }));
+        self.canvas.set_tooltip_text(Some(Self::hit_tooltip(hit)));
+        self.update_accessible_label(Some(hit));
+    }
+
+    fn clear_keyboard_focus(&self) {
+        self.focused_hit_idx.set(None);
+        self.canvas.set_highlight(None);
+        self.canvas.set_tooltip_text(None);
+        self.update_accessible_label(None);
+    }
+
+    fn move_keyboard_focus(&self, delta: isize) -> Option<String> {
+        let hits = self.canvas.interactive_hits();
+        if hits.is_empty() {
+            self.clear_keyboard_focus();
+            return None;
+        }
+        let next_idx = match self.focused_hit_idx.get() {
+            Some(current) => {
+                let len = hits.len() as isize;
+                ((current as isize + delta).rem_euclid(len)) as usize
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    hits.len() - 1
+                }
+            }
+        };
+        self.focused_hit_idx.set(Some(next_idx));
+        let hit = &hits[next_idx];
+        self.highlight_hit(hit);
+        Some(hit.node_id.clone())
+    }
+
+    fn activate_focused_hit(self: &Rc<Self>) -> bool {
+        let hits = self.canvas.interactive_hits();
+        if hits.is_empty() {
+            return false;
+        }
+        let idx = self.focused_hit_idx.get().unwrap_or(0).min(hits.len() - 1);
+        self.focused_hit_idx.set(Some(idx));
+        self.activate_hit(hits[idx].clone());
+        true
+    }
+
+    fn restore_focus_or_clear(&self) {
+        if let Some(idx) = self.focused_hit_idx.get()
+            && let Some(hit) = self.canvas.interactive_hits().get(idx)
+        {
+            self.highlight_hit(hit);
+        } else {
+            self.canvas.set_highlight(None);
+            self.canvas.set_tooltip_text(None);
+            self.update_accessible_label(None);
+        }
+    }
+
     fn update_hover(&self, x: f64, y: f64) {
         if let Some(hit) = self.canvas.hit_test_at(x, y)
             && hit.is_interactive()
         {
-            let palette = MarkdownPalette::for_theme(self.dark.get());
-            self.canvas.set_highlight(Some(DiagramHighlight {
-                rect: hit.rect,
-                fill: palette.diagram_hover_fill,
-                border: palette.diagram_hover_border,
-                border_width: 1.5,
-            }));
+            self.highlight_hit(&hit);
             self.canvas.set_cursor_from_name(Some("pointer"));
-            let tip = if hit.can_collapse {
-                if hit.collapsed {
-                    text(Key::DiagramExpandTooltip)
-                } else {
-                    text(Key::DiagramCollapseTooltip)
-                }
-            } else {
-                text(Key::DiagramOpenLinkTooltip)
-            };
-            self.canvas.set_tooltip_text(Some(tip));
         } else {
-            self.canvas.set_highlight(None);
             self.canvas.set_cursor(None);
-            self.canvas.set_tooltip_text(None);
+            self.restore_focus_or_clear();
         }
     }
 
-    fn handle_click(self: &Rc<Self>, x: f64, y: f64) {
-        let Some(hit) = self.canvas.hit_test_at(x, y) else {
-            return;
-        };
+    fn activate_hit(self: &Rc<Self>, hit: DiagramHit) {
         if hit.can_collapse {
             {
                 let mut collapsed = self.collapsed.borrow_mut();
@@ -385,6 +519,16 @@ impl DiagramCard {
         }
     }
 
+    fn handle_click(self: &Rc<Self>, x: f64, y: f64) {
+        let Some(hit) = self.canvas.hit_test_at(x, y) else {
+            return;
+        };
+        if hit.is_interactive() {
+            self.canvas.grab_focus();
+        }
+        self.activate_hit(hit);
+    }
+
     fn bind_interactions(self: &Rc<Self>) {
         let motion = gtk4::EventControllerMotion::new();
         motion.connect_motion(glib::clone!(
@@ -398,9 +542,8 @@ impl DiagramCard {
             #[weak(rename_to = this)]
             self,
             move |_| {
-                this.canvas.set_highlight(None);
                 this.canvas.set_cursor(None);
-                this.canvas.set_tooltip_text(None);
+                this.restore_focus_or_clear();
             }
         ));
         self.canvas.add_controller(motion);
@@ -414,12 +557,78 @@ impl DiagramCard {
             }
         ));
         self.canvas.add_controller(click);
+
+        let focus = gtk4::EventControllerFocus::new();
+        focus.connect_enter(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                if this.focused_hit_idx.get().is_none() {
+                    this.move_keyboard_focus(1);
+                }
+            }
+        ));
+        focus.connect_leave(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.clear_keyboard_focus();
+            }
+        ));
+        self.canvas.add_controller(focus);
+
+        let keys = gtk4::EventControllerKey::new();
+        keys.connect_key_pressed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            #[upgrade_or]
+            glib::Propagation::Proceed,
+            move |_, key, _, _| match key {
+                gdk::Key::Right | gdk::Key::Down => {
+                    if this.move_keyboard_focus(1).is_some() {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::Key::Left | gdk::Key::Up => {
+                    if this.move_keyboard_focus(-1).is_some() {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter | gdk::Key::space => {
+                    if this.activate_focused_hit() {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                gdk::Key::Escape => {
+                    if this.focused_hit_idx.get().is_some() {
+                        this.clear_keyboard_focus();
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        ));
+        self.canvas.add_controller(keys);
     }
 
-    pub fn apply_theme(self: &Rc<Self>, dark: bool) {
-        let changed = self.dark.replace(dark) != dark;
-        self.fallback_code.apply_theme(dark);
-        if changed && self.canvas.has_scene() {
+    pub fn apply_theme_mode(self: &Rc<Self>, mode: ThemeMode) {
+        let prev = self.theme_mode.replace(mode);
+        self.canvas.set_theme_mode(mode);
+        self.fallback_code.apply_theme_mode(mode);
+        if let Some(idx) = self.focused_hit_idx.get()
+            && let Some(hit) = self.canvas.interactive_hits().get(idx)
+        {
+            self.highlight_hit(hit);
+        }
+        if prev.dark != mode.dark && self.canvas.has_scene() {
             self.rerender_async();
         }
     }
@@ -443,7 +652,7 @@ impl DiagramCard {
         self.render_gen.set(generation);
         let source = self.data.source.clone();
         let width = self.width.get();
-        let theme = if self.dark.get() {
+        let theme = if self.theme_mode.get().dark {
             Theme::Dark
         } else {
             Theme::Light
@@ -589,7 +798,9 @@ pub(crate) fn draw_scene_geometry(
     cr: &cairo::Context,
     scene: &Scene,
     highlight: Option<&DiagramHighlight>,
+    mode: ThemeMode,
 ) {
+    let stroke_scale = if mode.high_contrast { 1.35 } else { 1.0 };
     for primitive in &scene.primitives {
         match primitive {
             Primitive::RoundedRect {
@@ -600,7 +811,7 @@ pub(crate) fn draw_scene_geometry(
                 if !rect_valid(*rect) || !radius.is_finite() || !color_valid(*color) {
                     continue;
                 }
-                set_color(cr, *color);
+                set_color(cr, palette::diagram_color_for_mode(*color, mode, false));
                 draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, *radius);
                 let _ = cr.fill();
             }
@@ -618,8 +829,8 @@ pub(crate) fn draw_scene_geometry(
                 {
                     continue;
                 }
-                set_color(cr, *color);
-                cr.set_line_width(*width);
+                set_color(cr, palette::diagram_color_for_mode(*color, mode, true));
+                cr.set_line_width(*width * stroke_scale);
                 cr.set_dash(&[], 0.0);
                 cr.move_to(from.x, from.y);
                 cr.line_to(to.x, to.y);
@@ -641,15 +852,17 @@ pub(crate) fn draw_scene_geometry(
                 {
                     continue;
                 }
+                let fill_color = palette::diagram_color_for_mode(*fill, mode, false);
+                let stroke_color = palette::diagram_color_for_mode(*stroke, mode, true);
                 cr.set_dash(&[], 0.0);
-                cr.set_line_width(*stroke_width);
+                cr.set_line_width(*stroke_width * stroke_scale);
                 if outline.len() == 2 {
                     if point_valid(outline[0])
                         && point_valid(outline[1])
-                        && stroke.a > 0.0
+                        && stroke_color.a > 0.0
                         && *stroke_width > 0.0
                     {
-                        set_color(cr, *stroke);
+                        set_color(cr, stroke_color);
                         cr.move_to(outline[0].x, outline[0].y);
                         cr.line_to(outline[1].x, outline[1].y);
                         let _ = cr.stroke();
@@ -677,20 +890,20 @@ pub(crate) fn draw_scene_geometry(
                         false
                     };
                     if drew_outline {
-                        if fill.a > 0.0 {
-                            set_color(cr, *fill);
+                        if fill_color.a > 0.0 {
+                            set_color(cr, fill_color);
                             let _ = cr.fill_preserve();
                         }
-                        if stroke.a > 0.0 && *stroke_width > 0.0 {
-                            set_color(cr, *stroke);
+                        if stroke_color.a > 0.0 && *stroke_width > 0.0 {
+                            set_color(cr, stroke_color);
                             let _ = cr.stroke();
                         } else {
                             cr.new_path();
                         }
                     }
                 }
-                if !details.is_empty() && stroke.a > 0.0 && *stroke_width > 0.0 {
-                    set_color(cr, *stroke);
+                if !details.is_empty() && stroke_color.a > 0.0 && *stroke_width > 0.0 {
+                    set_color(cr, stroke_color);
                     for poly in details {
                         if poly.len() >= 2 && poly.iter().all(|point| point_valid(*point)) {
                             polygon_path(cr, poly, false);
@@ -703,7 +916,7 @@ pub(crate) fn draw_scene_geometry(
                 if !rect_valid(*rect) || !color_valid(*color) {
                     continue;
                 }
-                set_color(cr, *color);
+                set_color(cr, palette::diagram_color_for_mode(*color, mode, false));
                 draw_rounded_rect(cr, rect.x, rect.y, rect.width, rect.height, 4.0);
                 let _ = cr.fill();
             }
@@ -726,8 +939,8 @@ pub(crate) fn draw_scene_geometry(
                 {
                     continue;
                 }
-                set_color(cr, *color);
-                cr.set_line_width(*width);
+                set_color(cr, palette::diagram_color_for_mode(*color, mode, true));
+                cr.set_line_width(*width * stroke_scale);
                 cr.set_line_join(cairo::LineJoin::Round);
                 cr.set_line_cap(cairo::LineCap::Round);
                 if *line == EdgeLine::Dotted {
@@ -753,7 +966,7 @@ pub(crate) fn draw_scene_geometry(
         && color_valid(hl.border)
     {
         set_color(cr, hl.fill);
-        draw_rounded_rect(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 7.0);
+        draw_rounded_rect(cr, hl.rect.x, hl.rect.y, hl.rect.width, hl.rect.height, 6.0);
         let _ = cr.fill_preserve();
         if hl.border_width > 0.0 {
             set_color(cr, hl.border);
@@ -765,7 +978,12 @@ pub(crate) fn draw_scene_geometry(
     }
 }
 
-fn draw_scene_text(widget: &DiagramCanvas, snapshot: &gtk4::Snapshot, span: &TextSpan) {
+fn draw_scene_text(
+    widget: &DiagramCanvas,
+    snapshot: &gtk4::Snapshot,
+    span: &TextSpan,
+    mode: ThemeMode,
+) {
     if span.text.is_empty()
         || !point_valid(span.baseline)
         || !span.font_size.is_finite()
@@ -791,12 +1009,8 @@ fn draw_scene_text(widget: &DiagramCanvas, snapshot: &gtk4::Snapshot, span: &Tex
     if !top_y.is_finite() {
         return;
     }
-    let color = gdk::RGBA::new(
-        span.color.r as f32,
-        span.color.g as f32,
-        span.color.b as f32,
-        span.color.a as f32,
-    );
+    let adj = palette::diagram_color_for_mode(span.color, mode, true);
+    let color = gdk::RGBA::new(adj.r as f32, adj.g as f32, adj.b as f32, adj.a as f32);
 
     snapshot.save();
     snapshot.translate(&graphene::Point::new(span.baseline.x as f32, top_y as f32));
