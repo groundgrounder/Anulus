@@ -255,6 +255,8 @@ fn read_only_status(
         full == report || full.starts_with(evidence)
     };
     let mut entries = BTreeMap::new();
+    let mut batch_files: Vec<(PathBuf, bool)> = Vec::new();
+    let mut single_files: Vec<(PathBuf, bool)> = Vec::new();
     while let Some(row) = rows.next() {
         let [x, y, b' ', path @ ..] = row else {
             return Err(dirty("invalid Git porcelain status entry"));
@@ -271,14 +273,18 @@ fn read_only_status(
         if excluded(&path) && original.as_deref().is_none_or(excluded) {
             continue;
         }
-        let entry = GitStatusEntry {
-            code: [*x, *y],
-            original,
-            index: Vec::new(),
-            worktree: worktree_file(path_env, root, &path)?,
-        };
-        entries.insert(path, entry);
+        let worktree = inspect_worktree_entry(root, &path, &mut batch_files, &mut single_files)?;
+        entries.insert(
+            path,
+            GitStatusEntry {
+                code: [*x, *y],
+                original,
+                index: Vec::new(),
+                worktree,
+            },
+        );
     }
+    hash_worktree_files(path_env, root, &batch_files, &single_files, &mut entries)?;
     if entries
         .values()
         .any(|entry| !matches!(entry.code[0], b' ' | b'?'))
@@ -310,36 +316,95 @@ fn checked_stdout(output: std::process::Output) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn worktree_file(
-    path_env: Option<&OsStr>,
+fn inspect_worktree_entry(
     root: &Path,
     path: &Path,
+    batch: &mut Vec<(PathBuf, bool)>,
+    single: &mut Vec<(PathBuf, bool)>,
 ) -> Result<Option<GitWorktreeFile>> {
     let full = root.join(path);
-    let metadata = match fs::symlink_metadata(&full) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(dirty(format!("cannot inspect {path:?}: {error}"))),
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(dirty(format!("cannot inspect {path:?}: {err}"))),
     };
-    if metadata.is_symlink() {
+    if meta.is_symlink() {
         return fs::read_link(full)
             .map(|target| Some(GitWorktreeFile::Symlink(target)))
-            .map_err(|error| dirty(format!("cannot inspect {path:?}: {error}")));
+            .map_err(|err| dirty(format!("cannot inspect {path:?}: {err}")));
     }
-    if !metadata.is_file() {
-        return Ok(None);
+    if meta.is_file() {
+        let exec = meta.permissions().mode() & 0o100 != 0;
+        let special = path
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|b| matches!(*b, b'\n' | b'\r' | b'\\' | b'"'));
+        (if special { single } else { batch }).push((path.to_path_buf(), exec));
     }
-    // A file that was already dirty can change while retaining the same XY status.
-    let output = git_command(path_env, root)
-        .args(["hash-object", "--no-filters", "--"])
-        .arg(path)
-        .output()
-        .map_err(|error| dirty(format!("cannot check {path:?}: {error}")))?;
-    let id = checked_stdout(output)?;
-    Ok(Some(GitWorktreeFile::Blob {
-        id: String::from_utf8_lossy(&id).trim().into(),
-        executable: metadata.permissions().mode() & 0o100 != 0,
-    }))
+    Ok(None)
+}
+
+fn hash_worktree_files(
+    path_env: Option<&OsStr>,
+    root: &Path,
+    batch: &[(PathBuf, bool)],
+    single: &[(PathBuf, bool)],
+    entries: &mut BTreeMap<PathBuf, GitStatusEntry>,
+) -> Result<()> {
+    let mut set_blob = |path: &Path, executable: bool, id: String| {
+        if let Some(entry) = entries.get_mut(path) {
+            entry.worktree = Some(GitWorktreeFile::Blob { id, executable });
+        }
+    };
+    if !batch.is_empty() {
+        let mut child = git_command(path_env, root)
+            .args(["hash-object", "--no-filters", "--stdin-paths"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .map_err(|e| dirty(format!("cannot hash worktree files: {e}")))?;
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let (output, written) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || -> std::io::Result<()> {
+                use std::io::Write;
+                for (path, _) in batch {
+                    stdin.write_all(path.as_os_str().as_bytes())?;
+                    stdin.write_all(b"\n")?;
+                }
+                Ok(())
+            });
+            (child.wait_with_output(), writer.join())
+        });
+        let stdout =
+            checked_stdout(output.map_err(|e| dirty(format!("cannot hash worktree files: {e}")))?)?;
+        written
+            .map_err(|_| dirty("hash-object writer panicked"))?
+            .map_err(|e| dirty(format!("cannot hash worktree files: {e}")))?;
+        let ids: Vec<&str> = std::str::from_utf8(&stdout)
+            .map_err(|_| dirty("invalid UTF-8 from git hash-object"))?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if ids.len() != batch.len() {
+            return Err(dirty("git hash-object returned unexpected entry count"));
+        }
+        for ((path, exec), id) in batch.iter().zip(ids) {
+            set_blob(path, *exec, id.into());
+        }
+    }
+    for (path, exec) in single {
+        let out = git_command(path_env, root)
+            .args(["hash-object", "--no-filters", "--"])
+            .arg(path)
+            .output()
+            .map_err(|e| dirty(format!("cannot check {path:?}: {e}")))?;
+        let id = checked_stdout(out)?;
+        set_blob(path, *exec, String::from_utf8_lossy(&id).trim().into());
+    }
+    Ok(())
 }
 
 pub(super) fn common_worktree_root(path_env: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {

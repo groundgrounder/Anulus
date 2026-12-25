@@ -103,7 +103,7 @@ mod unix {
             // SAFETY: only async-signal-safe system calls run between fork and exec.
             unsafe {
                 command.pre_exec(|| {
-                    if libc::setpgid(0, 0) == -1 {
+                    if libc::setsid() == -1 {
                         return Err(io::Error::last_os_error());
                     }
                     Ok(())
@@ -229,10 +229,16 @@ mod unix {
                 root_exited(pid) && !group_has_descendants(pid)
             };
             let mut signalled = true;
-            if !wait_for(timeouts.exit_grace, group_drained) {
+            let mut drained = wait_for(timeouts.exit_grace, group_drained);
+            if !drained {
                 signalled = signal_group(pid, libc::SIGTERM);
-                if !wait_for(timeouts.term_grace, group_drained) {
+                drained = wait_for(timeouts.term_grace, group_drained);
+                if !drained {
                     signalled = signal_group(pid, libc::SIGKILL) && signalled;
+                    if !root_exited(pid) {
+                        let _ = child.kill();
+                    }
+                    drained = wait_for(timeouts.term_grace, group_drained);
                 }
             }
             let status = child.wait();
@@ -241,9 +247,10 @@ mod unix {
                 let _ = thread.join();
             }
 
-            // Descendants that outlive the root are reaped by the system's
-            // child reaper. Wait for the group to disappear before publishing.
-            let group_reaped = wait_for(timeouts.term_grace, || !group_exists(pid));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let group_reaped = drained;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let group_reaped = drained || wait_for(timeouts.term_grace, || !group_exists(pid));
             let status = status.map_err(|_| closed("reap"))?;
             if !signalled || !group_reaped {
                 return Err(closed("reap_group"));
@@ -440,6 +447,7 @@ mod unix {
         true
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn group_exists(pid: libc::pid_t) -> bool {
         (unsafe { libc::kill(-pid, 0) == 0 })
             || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)

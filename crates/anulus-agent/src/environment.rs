@@ -2,13 +2,15 @@ use crate::{ProxyEndpoint, ProxyPolicy};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 
-const PROXIES: [&str; 6] = [
+const PROXIES: [&str; 8] = [
     "HTTP_PROXY",
     "HTTPS_PROXY",
     "ALL_PROXY",
+    "FTP_PROXY",
     "http_proxy",
     "https_proxy",
     "all_proxy",
+    "ftp_proxy",
 ];
 const BYPASS: [&str; 2] = ["NO_PROXY", "no_proxy"];
 

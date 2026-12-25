@@ -76,7 +76,7 @@ impl AgentRuntime {
 
     /// Run only the initialize exchange and reap the process before returning.
     pub fn probe(&self, config: SessionConfig) -> RuntimeResult<ProbeOutcome> {
-        self.probe_inner(config, None)
+        self.probe_inner(config, &[])
     }
 
     pub fn probe_cancellable(
@@ -84,13 +84,21 @@ impl AgentRuntime {
         config: SessionConfig,
         cancel: Arc<AtomicBool>,
     ) -> RuntimeResult<ProbeOutcome> {
-        self.probe_inner(config, Some(&cancel))
+        self.probe_inner(config, &[cancel.as_ref()])
+    }
+
+    pub fn probe_cancellable_flags(
+        &self,
+        config: SessionConfig,
+        cancel_flags: &[&AtomicBool],
+    ) -> RuntimeResult<ProbeOutcome> {
+        self.probe_inner(config, cancel_flags)
     }
 
     fn probe_inner(
         &self,
         config: SessionConfig,
-        cancel: Option<&AtomicBool>,
+        cancel: &[&AtomicBool],
     ) -> RuntimeResult<ProbeOutcome> {
         check_probe_cancel(cancel)?;
         let protocol = Protocol::new(&config)?;
@@ -380,7 +388,7 @@ struct Active {
     unspecified_usage: Option<TurnUsage>,
     approvals: BTreeMap<ApprovalId, PendingApproval>,
     user_inputs: BTreeMap<UserInputId, PendingUserInput>,
-    input_wait_started: Option<Instant>,
+    human_wait_started: Option<Instant>,
     handled_requests: usize,
     items: BTreeMap<String, Item>,
     error_emitted: bool,
@@ -471,7 +479,7 @@ impl RequestRoute {
 
 enum WaitMode<'a> {
     Open,
-    Probe(Option<&'a AtomicBool>),
+    Probe(&'a [&'a AtomicBool]),
     Control(&'a Receiver<Command>),
     Close,
 }
@@ -553,7 +561,7 @@ impl Worker {
         error.at(code, stage)
     }
 
-    fn probe(&mut self, cancel: Option<&AtomicBool>) -> RuntimeResult<ProbeOutcome> {
+    fn probe(&mut self, cancel: &[&AtomicBool]) -> RuntimeResult<ProbeOutcome> {
         let result = self.initialize(WaitMode::Probe(cancel))?;
         let capabilities = self.protocol.capabilities(&result)?;
         let adapter = self.protocol.adapter;
@@ -1185,7 +1193,7 @@ impl Worker {
             unspecified_usage: None,
             approvals: BTreeMap::new(),
             user_inputs: BTreeMap::new(),
-            input_wait_started: None,
+            human_wait_started: None,
             handled_requests: 0,
             items: BTreeMap::new(),
             error_emitted: false,
@@ -1314,21 +1322,19 @@ impl Worker {
         let (resolved, empty) = {
             let active = self.active.as_mut().unwrap();
             let resolved = active.approvals.remove(&id);
+            let empty = active.approvals.is_empty() && active.user_inputs.is_empty();
             if resolved.is_some() {
                 active.handled_requests += 1;
                 active.last_activity = now;
                 if !active.heard {
                     active.begun = now;
                 }
-                (
-                    true,
-                    active.approvals.is_empty() && active.user_inputs.is_empty(),
-                )
+                if empty && let Some(wait_started) = active.human_wait_started.take() {
+                    active.started += now.duration_since(wait_started);
+                }
+                (true, empty)
             } else {
-                (
-                    false,
-                    active.approvals.is_empty() && active.user_inputs.is_empty(),
-                )
+                (false, empty)
             }
         };
         if empty && self.state() == SessionState::AwaitingApproval {
@@ -1427,11 +1433,11 @@ impl Worker {
         active.user_inputs.remove(&id).unwrap();
         active.handled_requests += 1;
         active.last_activity = now;
-        if active.user_inputs.is_empty() {
-            if let Some(started) = active.input_wait_started.take() {
+        if active.user_inputs.is_empty() && active.approvals.is_empty() {
+            if let Some(started) = active.human_wait_started.take() {
                 active.started += now.duration_since(started);
             }
-            if active.approvals.is_empty() && self.state() == SessionState::AwaitingApproval {
+            if self.state() == SessionState::AwaitingApproval {
                 self.set_state(SessionState::Running);
             }
         }
@@ -1491,7 +1497,7 @@ impl Worker {
             return Ok(());
         }
         let active = self.active.as_ref().unwrap();
-        if !active.user_inputs.is_empty() {
+        if !active.user_inputs.is_empty() || !active.approvals.is_empty() {
             return Ok(());
         }
         let now = self.clock.now();
@@ -1838,12 +1844,15 @@ impl Worker {
                 .map(|choice| choice.option.clone())
                 .collect(),
         };
-        self.active.as_mut().unwrap().approvals.insert(
+        let now = self.clock.now();
+        let active = self.active.as_mut().unwrap();
+        active.human_wait_started.get_or_insert(now);
+        active.approvals.insert(
             approval_id,
             PendingApproval {
                 wire_id: id,
                 approval,
-                begun: self.clock.now(),
+                begun: now,
             },
         );
         self.set_state(SessionState::AwaitingApproval);
@@ -1892,7 +1901,7 @@ impl Worker {
         };
         let active = self.active.as_mut().unwrap();
         let now = self.clock.now();
-        active.input_wait_started.get_or_insert(now);
+        active.human_wait_started.get_or_insert(now);
         active.last_activity = now;
         active.heard = true;
         active.user_inputs.insert(
@@ -2168,7 +2177,7 @@ impl Worker {
                         }
                     }
                 }
-                WaitMode::Probe(cancel) => check_probe_cancel(*cancel)?,
+                WaitMode::Probe(cancel) => check_probe_cancel(cancel)?,
                 WaitMode::Open | WaitMode::Close => {}
             }
             if self.events.overflow {
@@ -2285,8 +2294,8 @@ impl Drop for Worker {
 fn timeout(stage: &'static str) -> RuntimeError {
     RuntimeError::new(ErrorCode::Timeout, stage)
 }
-fn check_probe_cancel(cancel: Option<&AtomicBool>) -> RuntimeResult<()> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+fn check_probe_cancel(cancel: &[&AtomicBool]) -> RuntimeResult<()> {
+    if cancel.iter().any(|flag| flag.load(Ordering::Acquire)) {
         return Err(closed("cancelled"));
     }
     Ok(())

@@ -16,11 +16,12 @@ use std::{
     ffi::{OsStr, OsString},
     fs::File,
     os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError},
 };
 
 const TURN_TEXT_LIMIT: usize = 2048;
 const HISTORY_LIMIT: usize = 4096;
+const SUBSCRIBER_CHANNEL_LIMIT: usize = 1024;
 const INBOX_LIMIT: usize = 256;
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
 const WORKER_POLL: Duration = Duration::from_millis(5);
@@ -468,15 +469,6 @@ impl ProtocolLaunch {
             }
         }
         if self.home_mode == HomeMode::Isolated {
-            for (key, _) in std::env::vars_os() {
-                let bytes = key.as_encoded_bytes();
-                if bytes.starts_with(b"GEMINI_")
-                    || bytes.starts_with(b"OMP_")
-                    || bytes == b"PI_CODING_AGENT_DIR"
-                {
-                    self.config.env.entry(key).or_insert(None);
-                }
-            }
             let isolated_root = if self.job_temp_id.is_some() {
                 let root = directory.path().join("anulus-engine-session");
                 fs::create_dir(&root)?;
@@ -484,25 +476,7 @@ impl ProtocolLaunch {
             } else {
                 directory.path().to_owned()
             };
-            let home = isolated_root.join("home");
-            for (key, path) in [
-                ("HOME", home.clone()),
-                ("CODEX_HOME", home.join(".codex")),
-                ("XDG_CONFIG_HOME", home.join(".config")),
-                ("XDG_CACHE_HOME", home.join(".cache")),
-                ("XDG_DATA_HOME", home.join(".local/share")),
-                ("XDG_STATE_HOME", home.join(".local/state")),
-                ("XDG_RUNTIME_DIR", isolated_root.join("run")),
-                ("TMPDIR", isolated_root.join("tmp")),
-            ] {
-                fs::create_dir_all(&path)?;
-                if key == "XDG_RUNTIME_DIR" {
-                    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-                }
-                self.config
-                    .env
-                    .insert(key.into(), Some(path.into_os_string()));
-            }
+            prepare_isolated_home(&isolated_root, &mut self.config.env)?;
             if self.job_temp_id.is_some() {
                 fs::set_permissions(isolated_root.join("tmp"), fs::Permissions::from_mode(0o700))?;
             }
@@ -554,6 +528,39 @@ impl ProtocolLaunch {
 struct SessionScratchGuard {
     directory: Option<tempfile::TempDir>,
     lock: Option<File>,
+}
+
+pub(super) fn prepare_isolated_home(
+    isolated_root: &Path,
+    env: &mut BTreeMap<OsString, Option<OsString>>,
+) -> std::io::Result<()> {
+    for (key, _) in std::env::vars_os() {
+        let bytes = key.as_encoded_bytes();
+        if bytes.starts_with(b"GEMINI_")
+            || bytes.starts_with(b"OMP_")
+            || bytes == b"PI_CODING_AGENT_DIR"
+        {
+            env.entry(key).or_insert(None);
+        }
+    }
+    let home = isolated_root.join("home");
+    for (key, path) in [
+        ("HOME", home.clone()),
+        ("CODEX_HOME", home.join(".codex")),
+        ("XDG_CONFIG_HOME", home.join(".config")),
+        ("XDG_CACHE_HOME", home.join(".cache")),
+        ("XDG_DATA_HOME", home.join(".local/share")),
+        ("XDG_STATE_HOME", home.join(".local/state")),
+        ("XDG_RUNTIME_DIR", isolated_root.join("run")),
+        ("TMPDIR", isolated_root.join("tmp")),
+    ] {
+        fs::create_dir_all(&path)?;
+        if key == "XDG_RUNTIME_DIR" {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        }
+        env.insert(key.into(), Some(path.into_os_string()));
+    }
+    Ok(())
 }
 
 impl Drop for SessionScratchGuard {
@@ -631,7 +638,7 @@ struct SessionView {
     last_turn_error: Option<String>,
     last_session_error: Option<String>,
     history: VecDeque<HostSessionEvent>,
-    subscribers: Vec<Sender<HostSessionEvent>>,
+    subscribers: Vec<SyncSender<HostSessionEvent>>,
 }
 
 impl Default for SessionView {
@@ -917,7 +924,7 @@ impl SessionView {
             self.history.pop_front();
         }
         self.subscribers
-            .retain(|sender| sender.send(event.clone()).is_ok());
+            .retain(|sender| sender.try_send(event.clone()).is_ok());
         self.history.push_back(event);
     }
 
@@ -1622,7 +1629,7 @@ impl ProtocolSession {
     }
 
     pub fn subscribe(&self) -> EventSubscription {
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_LIMIT);
         let mut view = self.view.lock().unwrap();
         if view.exit.is_none() {
             view.subscribers.push(sender);

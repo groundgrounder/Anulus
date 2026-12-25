@@ -105,14 +105,15 @@ impl ProxyConfig {
             if !identifier(name)
                 || profile.env.iter().any(|(key, value)| {
                     !nonblank(key)
-                        || key.contains('=')
+                        || key.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+                        || key.contains(['=', '\0'])
                         || key.starts_with("ANULUS_")
                         || value.contains('\0')
                 })
                 || profile
                     .pre_command
                     .as_deref()
-                    .is_some_and(|cmd| !nonblank(cmd))
+                    .is_some_and(|cmd| !nonblank(cmd) || cmd.contains('\0'))
                 || profile
                     .wrapper
                     .first()
@@ -255,28 +256,17 @@ pub fn apply_proxy_to_protocol_with_inherited(
     let mut argv = Vec::new();
     match plan {
         ProxyPlan::Inherit => {
+            let explicit_keys: Vec<String> = env
+                .keys()
+                .filter_map(|key| key.to_str().map(str::to_owned))
+                .collect();
             for (key, value) in inherited_proxy_env {
-                let key_utf8 = key.to_str();
-                let covered = key_utf8.is_some_and(|key| {
-                    env.keys().any(|set| {
-                        set.to_str().is_some_and(|set| {
-                            if key.eq_ignore_ascii_case("NO_PROXY") {
-                                set.eq_ignore_ascii_case("NO_PROXY")
-                            } else {
-                                key.eq_ignore_ascii_case(set)
-                                    || key.eq_ignore_ascii_case("HTTP_PROXY")
-                                        && set.eq_ignore_ascii_case("http_proxy")
-                                    || key.eq_ignore_ascii_case("HTTPS_PROXY")
-                                        && set.eq_ignore_ascii_case("https_proxy")
-                                    || key.eq_ignore_ascii_case("ALL_PROXY")
-                                        && set.eq_ignore_ascii_case("all_proxy")
-                                    || key.eq_ignore_ascii_case("FTP_PROXY")
-                                        && set.eq_ignore_ascii_case("ftp_proxy")
-                            }
-                        })
-                    })
-                });
-                if key_utf8.is_some_and(is_proxy_key) && !covered {
+                if let Some(key_utf8) = key.to_str()
+                    && is_proxy_key(key_utf8)
+                    && !explicit_keys
+                        .iter()
+                        .any(|set| key_utf8.eq_ignore_ascii_case(set))
+                {
                     env.insert(key.clone(), Some(value.clone()));
                 }
             }

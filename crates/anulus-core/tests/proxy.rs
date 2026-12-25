@@ -514,3 +514,65 @@ fn enabled_proxy_ignores_fallback_and_clearing_it_restores_parent_proxy() {
         "parent.invalid,127.0.0.1,localhost,::1"
     );
 }
+
+#[test]
+fn inherit_plan_preserves_both_uppercase_and_lowercase_inherited_proxy_keys() {
+    let parent = BTreeMap::from([("http_proxy".into(), "http://stale-parent.invalid".into())]);
+    let inherited = BTreeMap::from([
+        ("HTTP_PROXY".into(), "http://live.invalid:8080".into()),
+        ("http_proxy".into(), "http://live.invalid:8080".into()),
+        ("HTTPS_PROXY".into(), "http://live.invalid:8080".into()),
+        ("https_proxy".into(), "http://live.invalid:8080".into()),
+        ("FTP_PROXY".into(), "http://live.invalid:8080".into()),
+        ("ftp_proxy".into(), "http://live.invalid:8080".into()),
+    ]);
+    let launch = apply_proxy_to_protocol_with_inherited(
+        "agent".into(),
+        vec![],
+        &ProxyPlan::Inherit,
+        &parent,
+        BTreeMap::new(),
+        &inherited,
+    );
+    for key in [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "FTP_PROXY",
+        "ftp_proxy",
+    ] {
+        assert_eq!(
+            launch.env.get(OsStr::new(key)),
+            Some(&Some(OsString::from("http://live.invalid:8080"))),
+            "missing inherited key {key}"
+        );
+    }
+    let (env, _) = anulus_core::agent::build_environment(
+        &parent,
+        &launch.env,
+        &anulus_core::agent::ProxyPolicy::Follow,
+        None,
+    );
+    assert_eq!(env[OsStr::new("http_proxy")], "http://live.invalid:8080");
+    assert_eq!(env[OsStr::new("HTTP_PROXY")], "http://live.invalid:8080");
+}
+
+#[test]
+fn proxy_profile_validation_rejects_whitespace_control_and_nul_in_keys_or_pre_command() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir(root.join("ws")).unwrap();
+    for bad in [
+        "[proxy.profiles.p.env]\n\"HTTP PROXY\" = 'http://127.0.0.1:8080'\n",
+        "[proxy.profiles.p.env]\n\"BAD\\nKEY\" = 'http://127.0.0.1:8080'\n",
+        "[proxy.profiles.p.env]\n\"BAD\\u0000KEY\" = 'http://127.0.0.1:8080'\n",
+        "[proxy.profiles.p]\npre_command = \"echo ok\\u0000bad\"\n",
+    ] {
+        let toml = format!("[level1]\nid = 'root'\npath = 'ws'\n{bad}");
+        assert!(
+            anulus_core::Config::parse(&toml, root, root).is_err(),
+            "expected invalid proxy config for: {bad}"
+        );
+    }
+}

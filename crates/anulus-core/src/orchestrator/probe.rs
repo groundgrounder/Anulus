@@ -26,7 +26,7 @@ impl AnulusHost {
         let protocol = engine
             .resolve_protocol(engine_id)
             .map_err(|_| HostError::invalid("invalid protocol engine draft"))?;
-        let (proxy, options, home_dir, mut secrets) = {
+        let (proxy, options, home_dir, home_mode, mut secrets) = {
             let state = self.state.lock().unwrap();
             let mut proxy = if let Some(source) = proxy_toml {
                 let proxy: ProxyConfig =
@@ -56,6 +56,7 @@ impl AnulusHost {
                 plan,
                 state.options.clone(),
                 state.config.home_dir().to_path_buf(),
+                engine.home_mode.unwrap_or(state.config.home_mode),
                 state.output_filter.secrets.read().unwrap().clone(),
             )
         };
@@ -75,7 +76,6 @@ impl AnulusHost {
             .filter(|key| key.as_encoded_bytes().starts_with(b"ANULUS_"))
             .map(|key| (key.clone(), None))
             .collect();
-        env.insert("HOME".into(), Some(home_dir.into_os_string()));
         if let Some(path) = options.path_env {
             env.insert("PATH".into(), Some(path));
         }
@@ -91,6 +91,19 @@ impl AnulusHost {
                 .iter()
                 .map(|key| (key.into(), None)),
         );
+        let isolated_home = if home_mode == crate::HomeMode::Isolated {
+            let dir = tempfile::Builder::new()
+                .prefix("anulus-engine-")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .map_err(|_| HostError::operation("could not create isolated probe home"))?;
+            structured::prepare_isolated_home(dir.path(), &mut env)
+                .map_err(|_| HostError::operation("could not prepare isolated probe home"))?;
+            Some(dir)
+        } else {
+            env.insert("HOME".into(), Some(home_dir.into_os_string()));
+            None
+        };
 
         for (key, value) in &engine.protocol_env {
             remember_env_value(&mut secrets, key, value);
@@ -157,10 +170,14 @@ impl AnulusHost {
             handshake: timeout,
             ..Timeouts::default()
         });
-        let outcome = match cancellation {
-            Some(flag) => runtime.probe_cancellable(config, flag),
-            None => runtime.probe(config),
-        };
+        let mut cancel_flags: Vec<&AtomicBool> = vec![&self.stopping, &self.shutdown_requested];
+        if let Some(flag) = cancellation.as_deref() {
+            cancel_flags.push(flag);
+        }
+        let outcome = runtime.probe_cancellable_flags(config, &cancel_flags);
+        if let Some(dir) = isolated_home {
+            let _ = dir.close();
+        }
         cwd.close()
             .map_err(|_| HostError::operation("could not remove protocol probe directory"))?;
         let mut outcome = outcome.map_err(|mut error| {

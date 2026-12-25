@@ -47,9 +47,11 @@ fn proxy_policies_merge_after_overrides_and_always_bypass_loopback() {
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "ALL_PROXY",
+        "FTP_PROXY",
         "http_proxy",
         "https_proxy",
         "all_proxy",
+        "ftp_proxy",
     ] {
         assert_eq!(read(&matched, key), Some("configured".into()));
         assert_eq!(read(&forced, key), Some("configured".into()));

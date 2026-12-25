@@ -49,7 +49,7 @@ if [ "$2" = cancel ]; then exec sleep 120; fi
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let config = Config::parse(
-        "[level1]\nid = 'root'\npath = 'project'\n",
+        "home_mode = 'native'\n[level1]\nid = 'root'\npath = 'project'\n",
         &root_path,
         &root_path,
     )
@@ -195,7 +195,7 @@ esac
     .unwrap();
     fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
     let config = Config::parse(
-        "[level1]\nid = 'root'\npath = 'project'\n",
+        "home_mode = 'native'\n[level1]\nid = 'root'\npath = 'project'\n",
         &root_path,
         &root_path,
     )
@@ -240,4 +240,111 @@ esac
         .to_string();
     assert!(error.contains("HTTP 401 [redacted]"), "{error}");
     assert!(!error.contains("sample-draft-value"), "{error}");
+}
+
+#[test]
+fn draft_probe_obeys_isolated_home_mode_and_cancels_on_host_shutdown() {
+    let root = tempfile::tempdir().unwrap();
+    let root_path = root.path().canonicalize().unwrap();
+    fs::create_dir(root_path.join("project")).unwrap();
+    let marker = root_path.join("isolated-probe-env");
+    let script = root_path.join("isolated-agent");
+    fs::write(
+        &script,
+        r#"#!/bin/sh
+IFS= read -r request || exit 2
+case "$request" in *'"method":"initialize"'*) ;; *) exit 3 ;; esac
+printf 'HOME=%s\nXDG=%s\nTMPDIR=%s\n' "$HOME" "$XDG_CONFIG_HOME" "$TMPDIR" > "$1"
+case "$2" in
+  success)
+    printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentInfo":{"name":"Isolated","version":"1.0"}}}\n'
+    ;;
+  hold)
+    exec sleep 120
+    ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let config = Config::parse(
+        "home_mode = 'isolated'\n[level1]\nid = 'root'\npath = 'project'\n",
+        &root_path,
+        &root_path,
+    )
+    .unwrap();
+    let host = Arc::new(
+        AnulusHost::new(
+            config,
+            HostOptions::new("probe-iso", "/bin/false".into(), root_path.join("skills"))
+                .with_path_env(root_path.clone().into_os_string()),
+        )
+        .unwrap(),
+    );
+    let make_engine = |mode: &str| -> EngineConfig {
+        toml::from_str(&format!(
+            "program = 'isolated-agent'\nprotocol = 'acp'\nprotocol_args = [{:?}, {mode:?}]",
+            marker.to_str().unwrap()
+        ))
+        .unwrap()
+    };
+
+    let outcome = host
+        .probe_protocol_engine(
+            "iso",
+            make_engine("success"),
+            None,
+            None,
+            Duration::from_secs(3),
+            None,
+        )
+        .unwrap();
+    assert_eq!(outcome.server.name.as_deref(), Some("Isolated"));
+    let env_dump = fs::read_to_string(&marker).unwrap();
+    let home_line = env_dump
+        .lines()
+        .find_map(|line| line.strip_prefix("HOME="))
+        .unwrap();
+    assert_ne!(
+        PathBuf::from(home_line),
+        root_path,
+        "isolated probe must not inherit native HOME"
+    );
+    assert!(
+        home_line.contains("anulus-engine-"),
+        "expected isolated engine scratch home, got {home_line}"
+    );
+    assert!(
+        !PathBuf::from(home_line).exists(),
+        "isolated probe home must be cleaned up after probe"
+    );
+    fs::remove_file(&marker).unwrap();
+
+    // Host shutdown must promptly cancel an in-flight probe without an explicit cancellation flag.
+    let worker_host = host.clone();
+    let hold_engine = make_engine("hold");
+    let worker = thread::spawn(move || {
+        worker_host.probe_protocol_engine(
+            "iso",
+            hold_engine,
+            None,
+            None,
+            Duration::from_secs(30),
+            None,
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !marker.exists() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let started = Instant::now();
+    host.request_session_shutdown();
+    let err = worker.join().unwrap().unwrap_err();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "probe took {:?} to cancel after shutdown",
+        started.elapsed()
+    );
+    assert!(err.to_string().contains("cancelled"), "{err}");
 }

@@ -100,7 +100,7 @@ pub(super) fn updates(params: &Value) -> Vec<Update> {
     }
 }
 
-enum StepToolOutcome {
+pub(crate) enum StepToolOutcome {
     Tool,
     Silent,
     Plan {
@@ -143,7 +143,7 @@ fn tool_update(item: String, update: &Value) -> Update {
     }
 }
 
-fn step_tool_outcome(update: &Value) -> StepToolOutcome {
+pub(crate) fn step_tool_outcome(update: &Value) -> StepToolOutcome {
     let parsed;
     let raw = &update["rawInput"];
     let input = match raw {

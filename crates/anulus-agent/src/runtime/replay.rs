@@ -19,7 +19,6 @@ impl Replay {
             Some("agent_message_chunk") => ReplayedEntryKind::AgentMessage,
             Some("agent_thought_chunk") => ReplayedEntryKind::AgentThought,
             Some("tool_call" | "tool_call_update") => {
-                self.text_open = false;
                 self.tool(update);
                 return;
             }
@@ -164,6 +163,23 @@ impl Replay {
         let Some(id) = update["toolCallId"].as_str().filter(|id| !id.is_empty()) else {
             return;
         };
+        match acp::step_tool_outcome(update) {
+            acp::StepToolOutcome::Plan { .. } | acp::StepToolOutcome::Silent => {
+                if let Some(index) = self.tools.remove(id) {
+                    let removed = self.entries.remove(index);
+                    self.bytes = self.bytes.saturating_sub(entry_bytes(&removed) + id.len());
+                    self.tool_blocks = self.tool_blocks.saturating_sub(removed.content.len());
+                    for slot in self.tools.values_mut() {
+                        if *slot > index {
+                            *slot -= 1;
+                        }
+                    }
+                }
+                return;
+            }
+            acp::StepToolOutcome::Tool => {}
+        }
+        self.text_open = false;
         let index = match self.tools.get(id) {
             Some(index) => *index,
             None => {
@@ -239,4 +255,13 @@ fn bounded_field(value: Option<&str>, bytes: &mut usize) -> Option<String> {
     let mut field = String::new();
     append(&mut field, value?, bytes);
     (!field.is_empty()).then_some(field)
+}
+
+fn entry_bytes(entry: &ReplayedEntry) -> usize {
+    entry.id.len()
+        + entry.text.as_ref().map_or(0, String::len)
+        + entry.tool_kind.as_ref().map_or(0, String::len)
+        + entry.title.as_ref().map_or(0, String::len)
+        + entry.status.as_ref().map_or(0, String::len)
+        + entry.content.iter().map(String::len).sum::<usize>()
 }

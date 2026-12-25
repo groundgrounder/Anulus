@@ -5085,3 +5085,126 @@ fn acp_step_tool_reclassification_clears_active_tool_for_turn_idle() {
         peer.close_acp(&session);
     }
 }
+
+#[test]
+fn acp_load_replay_aligns_with_step_tool_outcome_and_ignores_missing_tool_call_id() {
+    let frames = vec![
+        replay_text("acp-engine", "agent_message_chunk", "Hello "),
+        // Malformed tool frame without toolCallId must not split adjacent agent text.
+        replay_frame(
+            "acp-engine",
+            json!({"sessionUpdate": "tool_call", "title": "broken"}),
+        ),
+        replay_text("acp-engine", "agent_message_chunk", "world"),
+        // Step tool with steps (Plan) and silent step tool must not emit Tool entries.
+        replay_frame(
+            "acp-engine",
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "step-plan",
+                "title": "Run update_steps",
+                "status": "completed",
+                "rawInput": {"steps": [{"title": "Inspect", "status": "completed"}]}
+            }),
+        ),
+        // Placeholder tool_call later reclassified into update_plan must be removed from Tool entries.
+        replay_frame(
+            "acp-engine",
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "step-late",
+                "status": "in_progress"
+            }),
+        ),
+        replay_frame(
+            "acp-engine",
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "step-late",
+                "title": "Run update_plan",
+                "status": "completed"
+            }),
+        ),
+        // Failed step tool must remain a visible Tool entry (matching live ACP).
+        replay_frame(
+            "acp-engine",
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "step-failed",
+                "title": "Run todowrite",
+                "status": "failed"
+            }),
+        ),
+    ];
+    let (session, peer) = resume_with_replay(frames);
+    let entries = session.replayed_entries();
+    assert_eq!(entries.len(), 2, "unexpected replayed entries: {entries:?}");
+    assert_eq!(entries[0].kind, ReplayedEntryKind::AgentMessage);
+    assert_eq!(entries[0].text.as_deref(), Some("Hello world"));
+    assert_eq!(entries[1].kind, ReplayedEntryKind::Tool);
+    assert_eq!(entries[1].id, "step-failed");
+    assert_eq!(entries[1].status.as_deref(), Some("failed"));
+    peer.close_acp(&session);
+}
+
+#[test]
+fn long_approval_wait_is_deducted_from_total_turn_timeout() {
+    let (engine, peer) = mock(ACP);
+    let clock = ManualClock::new();
+    let session = runtime([engine])
+        .with_clock(clock.clone())
+        .with_timeouts(Timeouts {
+            turn: Some(Duration::from_secs(10)),
+            turn_idle: None,
+            approval: Some(Duration::from_secs(60)),
+            ..Timeouts::default()
+        })
+        .start(config(Adapter::Acp))
+        .unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+
+    let turn = started(&session, "approval wait test");
+    let prompt = peer.call("session/prompt");
+    // 5s of active work before approval arrives.
+    clock.advance_by(5);
+    activity(&session, &peer);
+
+    // Approval waits 30s (3x the total turn budget of 10s).
+    peer.approval(json!("slow-approval"), "command");
+    let req = approval(&session, turn);
+    clock.advance_by(30);
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    assert!(
+        session
+            .events()
+            .recv_timeout(Duration::from_millis(30))
+            .is_err(),
+        "turn timeout must not fire while waiting on approval"
+    );
+
+    // Approving after 30s leaves 5s of turn budget remaining.
+    session.decide(req.id, ApprovalDecision::AllowOnce).unwrap();
+    let _ = peer.outbound.recv_timeout(WAIT).unwrap();
+    assert_eq!(
+        next(&session),
+        AgentEvent::ApprovalResolved {
+            id: req.id,
+            disposition: ApprovalDisposition::Allowed
+        }
+    );
+
+    // 4s after approval (9s total active work < 10s limit): must still be running.
+    clock.advance_by(4);
+    activity(&session, &peer);
+    assert_eq!(session.state(), SessionState::Running);
+
+    // 1s later (10s total active work): now total turn timeout fires.
+    clock.advance_by(1);
+    peer.call("session/cancel");
+    clock.advance_by(1);
+    peer.acp_finish(&prompt, "cancelled", None);
+    expect_turn_timeout(&session, turn, "turn");
+    assert_eq!(session.state(), SessionState::Ready);
+    peer.close_acp(&session);
+}
