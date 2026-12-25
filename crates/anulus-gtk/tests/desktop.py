@@ -1096,38 +1096,34 @@ class Desktop:
             raise RuntimeError(self.log.read().decode())
         return None
 
-    def settings_windows(self):
-        result = subprocess.run(
-            [
-                "xdotool", "search", "--all", "--pid", str(self.proc.pid),
-                "--onlyvisible", "--name", "^(设置|Settings)$",
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode == 0:
-            return [w for w in result.stdout.split() if w != self.wid]
+    def settings_region_sig(self):
         if self.proc.poll() is not None:
             self.log.seek(0)
             raise RuntimeError(self.log.read().decode())
-        return []
+        return self.region_signature(self.wid, 300, 82, 680, 44)[0]
+
+    def open_settings(self):
+        self._settings_closed_sig = self.settings_region_sig()
+        self.click(SETTINGS_X, LEFT_HEADER_Y)
+        return self.wait_settings_window()
 
     def wait_settings_window(self):
-        wid = wait(
-            lambda: (wins := self.settings_windows()) and wins[0],
-            "independent settings window did not map",
-        )
-        subprocess.run(["xdotool", "windowfocus", "--sync", wid], check=False, capture_output=True)
+        closed_sig = getattr(self, "_settings_closed_sig", None)
+        if closed_sig is not None:
+            wait(
+                lambda: self.settings_region_sig() != closed_sig,
+                "PreferencesDialog did not appear inside main window",
+            )
         self.pause()
-        return wid
+        return self.wid
 
     def wait_settings_closed(self):
-        wait(
-            lambda: not self.settings_windows(),
-            "independent settings window did not close",
-        )
-        subprocess.run(["xdotool", "windowfocus", "--sync", self.wid], check=False, capture_output=True)
+        closed_sig = getattr(self, "_settings_closed_sig", None)
+        if closed_sig is not None:
+            wait(
+                lambda: self.settings_region_sig() == closed_sig,
+                "PreferencesDialog did not close inside main window",
+            )
         self.pause()
 
     def stats_windows(self):
@@ -1231,7 +1227,7 @@ class Desktop:
         return self.capture_window(self.wid, filename, expected_size="1280x800", include_popups=include_popups)
 
     def capture_settings(self, swid, filename, include_popups=False):
-        return self.capture_window(swid, filename, expected_size="880x640", include_popups=include_popups)
+        return self.capture_window(swid, filename, expected_size="1280x800", include_popups=include_popups)
 
     def click_stats_header(self, stwid, distance_from_right):
         width, _ = self.window_geometry(stwid)
@@ -2246,68 +2242,64 @@ def run(desktop, scheme):
     desktop.pause()
     print(f"{scheme}: parallel batch 1/2, automatic structured receipt, gap_blocked and L2 <-> L3 jump", flush=True)
 
-    # 8. Independent non-modal 4-Tab Settings window (General / Workspaces / Tools+Probe / Routing+Description+QuickPick),
+    # 8. Native 4-Tab AdwPreferencesDialog (General / Workspaces / Tools+Probe / Routing+Description+QuickPick),
     #    New Time-Window Stats Dashboard + 3-format export, and proxy overrides.
     if scheme == "light":
-        click(SETTINGS_X, LEFT_HEADER_Y)
-        swid = desktop.wait_settings_window()
-        # Repeated Settings click reuses the existing window rather than opening a duplicate.
-        click(SETTINGS_X, LEFT_HEADER_Y)
-        assert len(desktop.settings_windows()) == 1, desktop.settings_windows()
+        swid = desktop.open_settings()
         desktop.capture_settings(swid, "settings.png")
-        desktop.click_in(swid, 780, 118)  # confirm_before_dispatch toggle
-        desktop.click_in(swid, 780, 238)  # strict_direct toggle
+        desktop.click_in(swid, 980, 218)  # confirm_before_dispatch toggle
+        desktop.click_in(swid, 980, 388)  # strict_direct toggle
 
         # Workspaces tab
-        desktop.click_in(swid, 88, 110)
+        desktop.click_in(swid, 578, 102)
         desktop.capture_settings(swid, "settings-workspaces-light.png")
 
         # Tools tab: capture, scroll to collapsed Available Models card, probe `codex-mock`, quick-add `omp`
-        desktop.click_in(swid, 88, 148)
+        desktop.click_in(swid, 702, 102)
         time.sleep(0.35)
         desktop.capture_settings(swid, "settings-engines-light.png")
-        desktop.click_in(swid, 420, 198)  # Select `codex-mock` (2nd configured tool)
-        desktop.scroll_in(swid, 520, 420, clicks=12)
+        desktop.click_in(swid, 420, 274)  # Select `codex-mock` (2nd configured tool)
+        desktop.scroll_in(swid, 640, 420, clicks=14)
         desktop.capture_settings(swid, "settings-engines-catalog-collapsed-light.png")
-        desktop.click_in(swid, 745, 535)  # Click '探测可用模型' on Available Models card
+        desktop.click_in(swid, 962, 620)  # Click '探测可用模型' on Available Models card
         time.sleep(1.0)
-        desktop.scroll_in(swid, 520, 420, clicks=6)
+        desktop.scroll_in(swid, 640, 420, clicks=6)
         desktop.capture_settings(swid, "settings-engines-detail-light.png")
         # Scroll back up and quick-add discovered `Oh My Pi` (`omp`)
-        command("xdotool", "mousemove", "--window", swid, "520", "300", "click", "--repeat", "16", "--delay", "25", "4")
+        command("xdotool", "mousemove", "--window", swid, "640", "300", "click", "--repeat", "22", "--delay", "25", "4")
         time.sleep(0.3)
-        desktop.click_in(swid, 776, 372)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
+        desktop.click_in(swid, 978, 452)  # Quick-add `Oh My Pi` (`omp`) from discovered local CLIs
         time.sleep(0.35)
 
         # Routing tab: select `general` for custom description, then `verify_cross` for model + thought quick-pick
-        desktop.click_in(swid, 88, 186)
+        desktop.click_in(swid, 824, 102)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 130)  # Select `general`
+        desktop.click_in(swid, 340, 224)  # Select `general`
         time.sleep(0.25)
-        desktop.click_in(swid, 660, 130)  # Purpose description input
+        desktop.click_in(swid, 720, 220)  # Purpose description input
         desktop.type("Daily dev route")
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-light.png")
 
-        desktop.click_in(swid, 280, 185)  # Select optional `code` route
+        desktop.click_in(swid, 340, 286)  # Select optional `code` route
         time.sleep(0.2)
         desktop.capture_settings(swid, "settings-routing-optional-selected.png")
-        desktop.click_in(swid, 740, 82)  # Delete optional route
+        desktop.click_in(swid, 925, 170)  # Delete optional route
         time.sleep(0.2)
 
-        desktop.click_in(swid, 280, 300)  # Select `verify_cross` (Verification section)
+        desktop.click_in(swid, 340, 392)  # Select `verify_cross` (Verification section)
         time.sleep(0.25)
-        desktop.click_in(swid, 618, 242)  # Open Model quick-pick popover
+        desktop.click_in(swid, 794, 332)  # Open Model quick-pick popover
         time.sleep(0.3)
         desktop.capture_settings(swid, "settings-routing-quickpick-light.png", include_popups=True)
-        desktop.click_in(swid, 580, 385)  # Pick `review-pro`
+        desktop.click_in(swid, 756, 475)  # Pick `review-pro`
         time.sleep(0.25)
-        desktop.click_in(swid, 726, 242)  # Open Thought level quick-pick popover
+        desktop.click_in(swid, 900, 332)  # Open Thought level quick-pick popover
         time.sleep(0.3)
-        desktop.click_in(swid, 680, 422)  # Pick `xhigh` (model-specific to `review-pro`)
+        desktop.click_in(swid, 854, 512)  # Pick `xhigh` (model-specific to `review-pro`)
         time.sleep(0.25)
 
-        desktop.click_in(swid, 830, 614)  # Save (auto-closes independent settings window)
+        desktop.click_in(swid, 1034, 694)  # Save (auto-closes PreferencesDialog)
         desktop.wait_settings_closed()
         wait(
             lambda: (
@@ -2386,27 +2378,26 @@ def run(desktop, scheme):
         assert hot["ok"] and hot["status"] == "running", hot
         print("light: existing host applied dispatch confirmation change without restart", flush=True)
     else:
-        click(SETTINGS_X, LEFT_HEADER_Y)
-        swid = desktop.wait_settings_window()
+        swid = desktop.open_settings()
         desktop.capture_settings(swid, "settings-dark.png")
-        desktop.click_in(swid, 88, 110)
+        desktop.click_in(swid, 578, 102)
         desktop.capture_settings(swid, "settings-workspaces-dark.png")
-        desktop.click_in(swid, 88, 148)
+        desktop.click_in(swid, 702, 102)
         time.sleep(0.35)
         desktop.capture_settings(swid, "settings-engines-dark.png")
-        desktop.click_in(swid, 420, 198)  # Select `codex-mock`
-        desktop.scroll_in(swid, 520, 420, clicks=12)
+        desktop.click_in(swid, 420, 274)  # Select `codex-mock`
+        desktop.scroll_in(swid, 640, 420, clicks=14)
         desktop.capture_settings(swid, "settings-engines-catalog-collapsed-dark.png")
-        desktop.click_in(swid, 745, 535)  # Probe available models
+        desktop.click_in(swid, 962, 620)  # Probe available models
         time.sleep(1.0)
-        desktop.scroll_in(swid, 520, 420, clicks=6)
+        desktop.scroll_in(swid, 640, 420, clicks=6)
         desktop.capture_settings(swid, "settings-engines-detail-dark.png")
-        desktop.click_in(swid, 88, 186)
+        desktop.click_in(swid, 824, 102)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 130)
+        desktop.click_in(swid, 340, 224)
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-dark.png")
-        desktop.click_in(swid, 756, 614)  # Cancel
+        desktop.click_in(swid, 965, 694)  # Cancel
         desktop.wait_settings_closed()
         click(STATS_X, LEFT_HEADER_Y)
         stwid = desktop.wait_stats_window()
@@ -2435,59 +2426,58 @@ def run(desktop, scheme):
 
 def run_settings_only(desktop, scheme):
     click, key = desktop.click, desktop.key
-    click(SETTINGS_X, LEFT_HEADER_Y)
-    swid = desktop.wait_settings_window()
+    swid = desktop.open_settings()
     if scheme == "light":
         desktop.capture_settings(swid, "settings.png")
-        desktop.click_in(swid, 780, 118)
-        desktop.click_in(swid, 780, 238)
+        desktop.click_in(swid, 980, 218)
+        desktop.click_in(swid, 980, 388)
     else:
         desktop.capture_settings(swid, "settings-dark.png")
-    desktop.click_in(swid, 88, 110)
+    desktop.click_in(swid, 578, 102)
     desktop.capture_settings(swid, f"settings-workspaces-{scheme}.png")
-    desktop.click_in(swid, 88, 148)
+    desktop.click_in(swid, 702, 102)
     time.sleep(0.35)
     desktop.capture_settings(swid, f"settings-engines-{scheme}.png")
-    desktop.click_in(swid, 420, 198)  # Select `codex-mock`
-    desktop.scroll_in(swid, 520, 420, clicks=12)
+    desktop.click_in(swid, 420, 274)  # Select `codex-mock`
+    desktop.scroll_in(swid, 640, 420, clicks=14)
     desktop.capture_settings(swid, f"settings-engines-catalog-collapsed-{scheme}.png")
-    desktop.click_in(swid, 745, 535)  # Probe available models
+    desktop.click_in(swid, 962, 620)  # Probe available models
     time.sleep(1.0)
-    desktop.scroll_in(swid, 520, 420, clicks=6)
+    desktop.scroll_in(swid, 640, 420, clicks=6)
     desktop.capture_settings(swid, f"settings-engines-detail-{scheme}.png")
-    desktop.click_in(swid, 758, 350)  # Click Test Connection
+    desktop.click_in(swid, 972, 434)  # Click Test Connection
     time.sleep(0.8)
     desktop.capture_settings(swid, f"settings-engines-conn-{scheme}.png")
     if scheme == "light":
-        command("xdotool", "mousemove", "--window", swid, "520", "300", "click", "--repeat", "16", "--delay", "25", "4")
+        command("xdotool", "mousemove", "--window", swid, "640", "300", "click", "--repeat", "22", "--delay", "25", "4")
         time.sleep(0.3)
-        desktop.click_in(swid, 776, 372)
+        desktop.click_in(swid, 978, 452)
         time.sleep(0.35)
-        desktop.click_in(swid, 88, 186)
+        desktop.click_in(swid, 824, 102)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 130)
+        desktop.click_in(swid, 340, 224)
         time.sleep(0.25)
-        desktop.click_in(swid, 660, 130)
+        desktop.click_in(swid, 720, 220)
         desktop.type("Daily dev route")
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-light.png")
-        desktop.click_in(swid, 280, 185)
+        desktop.click_in(swid, 340, 286)
         time.sleep(0.2)
         desktop.capture_settings(swid, "settings-routing-optional-selected.png")
-        desktop.click_in(swid, 740, 82)
+        desktop.click_in(swid, 925, 170)
         time.sleep(0.2)
-        desktop.click_in(swid, 280, 300)  # Select `verify_cross`
+        desktop.click_in(swid, 340, 392)  # Select `verify_cross`
         time.sleep(0.25)
-        desktop.click_in(swid, 618, 242)  # Open Model quick-pick popover
+        desktop.click_in(swid, 794, 332)  # Open Model quick-pick popover
         time.sleep(0.3)
         desktop.capture_settings(swid, "settings-routing-quickpick-light.png", include_popups=True)
-        desktop.click_in(swid, 580, 385)  # Pick `review-pro`
+        desktop.click_in(swid, 756, 475)  # Pick `review-pro`
         time.sleep(0.25)
-        desktop.click_in(swid, 726, 242)  # Open Thought level quick-pick popover
+        desktop.click_in(swid, 900, 332)  # Open Thought level quick-pick popover
         time.sleep(0.3)
-        desktop.click_in(swid, 680, 422)  # Pick `xhigh`
+        desktop.click_in(swid, 854, 512)  # Pick `xhigh`
         time.sleep(0.25)
-        desktop.click_in(swid, 830, 614)
+        desktop.click_in(swid, 1034, 694)
         desktop.wait_settings_closed()
         wait(
             lambda: (
@@ -2530,12 +2520,12 @@ def run_settings_only(desktop, scheme):
         launched_args = (desktop.root / "omp-launched").read_text(encoding="utf-8").strip()
         assert launched_args.startswith("--mode=acp"), repr(launched_args)
     else:
-        desktop.click_in(swid, 88, 186)
+        desktop.click_in(swid, 824, 102)
         time.sleep(0.3)
-        desktop.click_in(swid, 280, 130)
+        desktop.click_in(swid, 340, 224)
         time.sleep(0.25)
         desktop.capture_settings(swid, "settings-routing-dark.png")
-        desktop.click_in(swid, 756, 614)
+        desktop.click_in(swid, 965, 694)
         desktop.wait_settings_closed()
     click(STATS_X, LEFT_HEADER_Y)
     stwid = desktop.wait_stats_window()
@@ -2714,24 +2704,23 @@ def run_english(desktop, scheme):
     click, key = desktop.click, desktop.key
     desktop.capture(f"english-main-{scheme}.png")
 
-    click(SETTINGS_X, LEFT_HEADER_Y)
-    swid = desktop.wait_settings_window()
+    swid = desktop.open_settings()
     # Tools tab: probe `codex-mock` and capture English model catalog.
-    desktop.click_in(swid, 88, 148)
+    desktop.click_in(swid, 702, 102)
     time.sleep(0.35)
-    desktop.click_in(swid, 420, 198)  # Select `codex-mock`
-    desktop.scroll_in(swid, 520, 420, clicks=12)
-    desktop.click_in(swid, 745, 535)  # Probe Available Models
+    desktop.click_in(swid, 420, 274)  # Select `codex-mock`
+    desktop.scroll_in(swid, 640, 420, clicks=14)
+    desktop.click_in(swid, 962, 620)  # Probe Available Models
     time.sleep(1.0)
-    desktop.scroll_in(swid, 520, 420, clicks=6)
+    desktop.scroll_in(swid, 640, 420, clicks=6)
     desktop.capture_settings(swid, f"english-settings-tools-{scheme}.png")
 
-    desktop.click_in(swid, 88, 186)
+    desktop.click_in(swid, 824, 102)
     time.sleep(0.3)
-    desktop.click_in(swid, 280, 195)
+    desktop.click_in(swid, 340, 286)
     time.sleep(0.25)
     desktop.capture_settings(swid, f"english-settings-{scheme}.png")
-    # Close independent settings window via Ctrl+W
+    # Close PreferencesDialog via Ctrl+W
     key("ctrl+w")
     desktop.wait_settings_closed()
 
@@ -2884,14 +2873,15 @@ def run_user_input(root, scheme, output):
         desktop.capture(f"user-input-pending-{scheme}.png")
 
         if scheme == "light":
-            # Measured centers on 1280x800 viewport for the 4-field ACP card.
+            # Scroll the 4-field native CheckButton card to bottom so all rows and Submit are visible.
+            desktop.scroll_in(desktop.wid, 560, 400, clicks=6)
             desktop.click(358, 122)  # Boolean Yes (保留回滚窗口)
             time.sleep(0.08)
-            desktop.click(448, 224)  # MultiSelect option 0 (链路追踪)
+            desktop.click(448, 228)  # MultiSelect option 0 (链路追踪)
             time.sleep(0.08)
-            desktop.click(448, 428)  # SingleSelect option 0 (灰度发布)
+            desktop.click(448, 434)  # SingleSelect option 0 (灰度发布)
             time.sleep(0.08)
-            desktop.click(486, 596)  # PasswordEntry (访问凭据)
+            desktop.click(486, 594)  # PasswordEntry (访问凭据)
             time.sleep(0.08)
             desktop.type("desktop-secret-val")
             time.sleep(0.15)
@@ -2911,6 +2901,7 @@ def run_user_input(root, scheme, output):
             desktop.capture("user-input-resolved-light.png")
         else:
             # First skip the pending ACP dark session so it closes cleanly with zero order dependency.
+            desktop.scroll_in(desktop.wid, 560, 400, clicks=6)
             desktop.click(356, 644)
             wait(
                 lambda: (r := desktop.session_row(session)) and r["protocol"]["state"] == "ready",
@@ -2927,13 +2918,13 @@ def run_user_input(root, scheme, output):
             )
             time.sleep(0.55)
             # Click "其他" row (third option row inside Codex card) to expand custom Entry.
-            desktop.click(448, 369)
+            desktop.click(448, 368)
             time.sleep(0.3)
             desktop.type("staging-eu")
             time.sleep(0.25)
             desktop.capture("user-input-other-dark.png")
-            # Click Skip (shifts down by ~34px after "其他" entry expands) to verify Decline closure cleanly.
-            desktop.click(356, 550)
+            # Click Skip (shifts down after "其他" entry expands) to verify Decline closure cleanly.
+            desktop.click(356, 556)
             wait(
                 lambda: any(item.get("kind") == "demo_ask" for item in desktop.turns(codex)),
                 "clicking Skip did not resolve DEMO_ASK_CODEX",

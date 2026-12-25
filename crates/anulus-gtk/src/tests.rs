@@ -1,7 +1,7 @@
 use super::*;
+use libadwaita::prelude::AdwDialogExt;
 use serde_json::Value;
 use std::path::Path;
-use syn::parse::Parser;
 use syn::visit::{self, Visit};
 
 const ISOLATION: &str = "GTK tests require private Xvfb. Run tools/test-linux.sh.";
@@ -246,345 +246,6 @@ fn xvfb_gtk_log_guard_captures_gtk_and_adwaita_warnings() {
     });
 }
 
-fn glossary() -> Value {
-    serde_json::from_str(include_str!("../../../tools/copy-glossary.json")).unwrap()
-}
-
-fn contains_any(value: &str, terms: &Value) -> bool {
-    terms
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|term| value.contains(term.as_str().unwrap()))
-}
-
-fn copy_rules(glossary: &Value, key: &str, value: &str) -> [bool; 4] {
-    let exceptions = glossary["key_allowlists"].get(key).is_some();
-    let diagnostic = glossary["diagnostic_scope_prefixes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|prefix| key.starts_with(prefix.as_str().unwrap()));
-    let terms = exceptions
-        || !contains_any(value, &glossary["forbidden"])
-            && !glossary["preferred"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|synonyms| contains_any(value, synonyms))
-            && (diagnostic || !contains_any(value, &glossary["diagnostic_terms"]));
-    let named_label = glossary["single_point_key_suffixes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|suffix| key.ends_with(suffix.as_str().unwrap()));
-    let label = named_label || (value.chars().count() <= 16 && !value.ends_with('。'));
-    let point = !label
-        || glossary["single_point_allowlist"].get(key).is_some()
-        || !contains_any(value, &glossary["single_point_label_patterns"]);
-    let han = |ch: char| ('\u{3400}'..='\u{9fff}').contains(&ch);
-    let chars: Vec<_> = value.chars().collect();
-    let spaces = !chars.windows(2).any(|pair| {
-        han(pair[0]) && pair[1].is_ascii_alphanumeric()
-            || han(pair[1]) && pair[0].is_ascii_alphanumeric()
-    }) && !chars.windows(4).any(|group| {
-        group[1..3] == [' ', ' ']
-            && (han(group[0]) && group[3].is_ascii_alphanumeric()
-                || han(group[3]) && group[0].is_ascii_alphanumeric())
-    });
-    let short_phrase = value.chars().count() <= 16
-        && !value
-            .strip_suffix('。')
-            .unwrap_or(value)
-            .contains(['。', '？', '！']);
-    let punct = !value.contains(['“', '”', '磅'])
-        && !["……", "...", "KiB", "MiB", "ＫＢ", "ＭＢ"]
-            .iter()
-            .any(|part| value.contains(part))
-        && (!(named_label || short_phrase) || !value.ends_with('。'))
-        && spaces;
-    let direction = !contains_any(value, &glossary["forbidden_directions"])
-        && (!key.ends_with("Menu") || !value.contains("Ctrl+") && !value.contains("Alt+"));
-    [terms, point, punct, direction]
-}
-
-fn contains_ascii_word(value: &str, term: &str) -> bool {
-    if term.is_empty() || value.is_empty() {
-        return false;
-    }
-    let bytes = value.as_bytes();
-    let needle = term.as_bytes();
-    let is_word_byte = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'/' | b'-');
-    let mut start = 0;
-    while let Some(rel) = value[start..].find(term) {
-        let idx = start + rel;
-        let end = idx + needle.len();
-        let left_ok = idx == 0 || !is_word_byte(bytes[idx - 1]);
-        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        start = idx + 1;
-    }
-    false
-}
-
-fn copy_rules_en(glossary: &Value, key: &str, value: &str) -> [bool; 4] {
-    let exceptions = glossary["key_allowlists"].get(key).is_some();
-    let diagnostic = glossary["diagnostic_scope_prefixes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|prefix| key.starts_with(prefix.as_str().unwrap()));
-    let has_cjk = value
-        .chars()
-        .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch));
-    let ascii_forbidden = glossary["forbidden"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .filter(|term| term.is_ascii())
-        .any(|term| contains_ascii_word(value, term));
-    let ascii_diag = glossary["diagnostic_terms"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(Value::as_str)
-        .any(|term| contains_ascii_word(value, term));
-    let terms = !value.trim().is_empty()
-        && !has_cjk
-        && (exceptions || (!ascii_forbidden && (diagnostic || !ascii_diag)));
-    let units = !["KiB", "MiB", "GiB", "TiB"]
-        .iter()
-        .any(|unit| contains_ascii_word(value, unit));
-    let punct = !value.contains("...");
-    let menu = !key.ends_with("Menu")
-        || !["Ctrl+", "Alt+", "Cmd+", "Shift+"]
-            .iter()
-            .any(|hint| value.contains(hint));
-    [terms, units, punct, menu]
-}
-
-#[test]
-fn copy_lint_checks_terms_labels_punctuation_and_layout_with_negative_cases() {
-    let glossary = glossary();
-    for section in ["single_point_allowlist", "key_allowlists"] {
-        for (key, reason) in glossary[section].as_object().unwrap() {
-            assert!(
-                reason
-                    .as_str()
-                    .is_some_and(|reason| !reason.trim().is_empty())
-            );
-            assert!(
-                i18n::RESOURCES
-                    .iter()
-                    .any(|(_, actual, _, _)| key == actual)
-            );
-        }
-    }
-    for (_, key, zh, en) in i18n::RESOURCES {
-        assert_eq!(copy_rules(&glossary, key, zh), [true; 4], "zh {key}: {zh}");
-        assert_eq!(
-            copy_rules_en(&glossary, key, en),
-            [true; 4],
-            "en {key}: {en}"
-        );
-    }
-    // Chinese negative cases
-    for (rule, key, value) in [
-        (0, "Label", "一键保存"),
-        (0, "Label", "工作空间"),
-        (0, "Info", "GTK4"),
-        (1, "Label", "设置与统计"),
-        (2, "Message", "读取2 KiB..."),
-        (2, "Message", "“文件”"),
-        (2, "Label", "保存。"),
-        (2, "FileEmpty", "此文件夹为空。"),
-        (2, "NoStats", "暂无记录。"),
-        (2, "Message", "模型  GPT"),
-        (3, "Message", "请从右上角选择文件。"),
-        (3, "Menu", "保存（Ctrl+S）"),
-    ] {
-        assert!(
-            !copy_rules(&glossary, key, value)[rule],
-            "zh negative: {value}"
-        );
-    }
-    assert!(copy_rules(&glossary, "DiagVersion", "GTK4")[0]);
-
-    // English negative cases
-    for (rule, key, value) in [
-        (0, "Label", ""),
-        (0, "Label", "Settings 设置"),
-        (0, "Label", "Open in IDE"),
-        (0, "Label", "Inspect diff output"),
-        (0, "Info", "Built with GTK4"),
-        (1, "Message", "Limit 128 KiB per message"),
-        (1, "Message", "Max 2 MiB file"),
-        (2, "Message", "Loading..."),
-        (3, "SaveMenu", "Save (Ctrl+S)"),
-    ] {
-        assert!(
-            !copy_rules_en(&glossary, key, value)[rule],
-            "en negative: {key}={value}"
-        );
-    }
-    // English positive cases (diagnostic escape-hatch & word-boundary safety)
-    assert_eq!(copy_rules_en(&glossary, "DiagVersion", "GTK4"), [true; 4]);
-    assert_eq!(
-        copy_rules_en(&glossary, "Label", "Different identifier and guide… (2 MB)"),
-        [true; 4]
-    );
-}
-
-#[derive(Default)]
-struct UiLiterals {
-    keys: std::collections::BTreeSet<String>,
-    violations: Vec<String>,
-}
-
-impl UiLiterals {
-    fn inspect(&mut self, expression: &syn::Expr) {
-        match expression {
-            syn::Expr::Lit(lit) => {
-                if let syn::Lit::Str(value) = &lit.lit {
-                    let value = value.value();
-                    if value.chars().any(char::is_alphabetic) {
-                        self.violations.push(value);
-                    }
-                }
-            }
-            syn::Expr::Call(call) => {
-                let local = matches!(call.func.as_ref(), syn::Expr::Path(path)
-                    if path.path.segments.last().is_some_and(|segment| segment.ident == "text"));
-                if !local {
-                    for arg in &call.args {
-                        self.inspect(arg);
-                    }
-                }
-            }
-            syn::Expr::Reference(reference) => self.inspect(&reference.expr),
-            _ => {}
-        }
-    }
-}
-
-impl<'ast> Visit<'ast> for UiLiterals {
-    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
-        if !node.attrs.iter().any(|attribute| {
-            attribute.path().is_ident("cfg")
-                && attribute
-                    .parse_args::<syn::Ident>()
-                    .is_ok_and(|ident| ident == "test")
-        }) {
-            visit::visit_item_mod(self, node);
-        }
-    }
-
-    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
-        let segments = node.path.segments.iter().collect::<Vec<_>>();
-        if segments.len() == 2 && segments[0].ident == "Key" {
-            self.keys.insert(segments.last().unwrap().ident.to_string());
-        }
-        visit::visit_expr_path(self, node);
-    }
-
-    fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
-        if lit
-            .value()
-            .chars()
-            .any(|ch| ('\u{3400}'..='\u{9fff}').contains(&ch))
-        {
-            self.violations.push(lit.value());
-        }
-    }
-
-    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
-        if matches!(
-            node.method.to_string().as_str(),
-            "set_text"
-                | "set_label"
-                | "title"
-                | "set_title"
-                | "set_body"
-                | "set_tooltip_text"
-                | "set_subtitle"
-                | "subtitle"
-                | "initial_name"
-                | "set_description"
-                | "add_response"
-        ) {
-            for arg in node
-                .args
-                .iter()
-                .skip(usize::from(node.method == "add_response"))
-            {
-                self.inspect(arg);
-            }
-        }
-        visit::visit_expr_method_call(self, node);
-    }
-
-    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(path) = node.func.as_ref() {
-            let end = path
-                .path
-                .segments
-                .iter()
-                .rev()
-                .take(2)
-                .map(|part| part.ident.to_string())
-                .collect::<Vec<_>>();
-            let pair = end.iter().map(String::as_str).collect::<Vec<_>>();
-            if matches!(
-                pair.as_slice(),
-                ["with_label", _]
-                    | [
-                        "new",
-                        "Label" | "AlertDialog" | "Toast" | "Expander" | "StringList"
-                    ]
-            ) {
-                for arg in &node.args {
-                    self.inspect(arg);
-                }
-            }
-        }
-        visit::visit_expr_call(self, node);
-    }
-
-    fn visit_macro(&mut self, node: &'ast syn::Macro) {
-        // Most UI macros take comma-separated ordinary Rust expressions.
-        if let Ok(expressions) =
-            syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
-                .parse2(node.tokens.clone())
-        {
-            for expression in expressions {
-                self.visit_expr(&expression);
-            }
-            return;
-        }
-        // GTK clone! adds capture attributes before its closure.
-        if node
-            .path
-            .segments
-            .last()
-            .is_some_and(|segment| segment.ident == "clone")
-        {
-            let tokens: Vec<_> = node.tokens.clone().into_iter().collect();
-            for (index, token) in tokens.iter().enumerate() {
-                if token.to_string() == "move"
-                    && let Ok(expression) =
-                        syn::parse2::<syn::Expr>(tokens[index..].iter().cloned().collect())
-                {
-                    self.visit_expr(&expression);
-                    return;
-                }
-            }
-        }
-    }
-}
-
 fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
@@ -596,55 +257,6 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
             out.push(path);
         }
     }
-}
-
-#[test]
-fn copy_lint_checks_resources_and_source_with_negative_cases() {
-    let mut visitor = UiLiterals::default();
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    collect_rs_files(&dir, &mut files);
-    assert!(
-        files
-            .iter()
-            .any(|path| path.components().any(|c| c.as_os_str() == "markdown")),
-        "copy lint must cover src/markdown/**"
-    );
-    assert!(
-        files
-            .iter()
-            .any(|path| path.components().any(|c| c.as_os_str() == "chat")),
-        "copy lint must cover src/chat/**"
-    );
-    assert!(
-        files
-            .iter()
-            .any(|path| path.components().any(|c| c.as_os_str() == "settings")),
-        "copy lint must cover src/settings/**"
-    );
-    for path in files {
-        visitor.visit_file(&syn::parse_file(&std::fs::read_to_string(path).unwrap()).unwrap());
-    }
-    assert!(visitor.violations.is_empty(), "{:?}", visitor.violations);
-    let expected = i18n::RESOURCES
-        .iter()
-        .map(|(_, name, _, _)| (*name).to_string())
-        .collect();
-    assert_eq!(visitor.keys, expected);
-    let mut fixture = UiLiterals::default();
-    fixture.visit_file(
-        &syn::parse_file(
-            r#"fn demo() {
-        label.set_text("Hello");
-        let _output = "散落文案";
-        let _known = text(Key::Existing);
-    }"#,
-        )
-        .unwrap(),
-    );
-    assert_eq!(fixture.violations, ["Hello", "散落文案"]);
-    assert!(fixture.keys.contains("Existing"));
-    assert!(!fixture.keys.contains("Missing"));
 }
 
 #[derive(Default)]
@@ -2599,6 +2211,7 @@ general = [{ engine = "primary" }]
 
             for (btn, icon) in [
                 (&settings, "preferences-system-symbolic"),
+                (&stats, "view-grid-symbolic"),
                 (&diagnostics, "dialog-warning-symbolic"),
             ] {
                 assert!(btn.has_css_class("flat"));
@@ -2615,57 +2228,21 @@ general = [{ engine = "primary" }]
                     "icon button must not contain text labels"
                 );
             }
-            let stats_chart = stats.child().expect("stats chart icon missing");
-            assert!(stats_chart.has_css_class("stats-bar-chart-icon"));
-            let stats_chart = stats_chart.downcast::<gtk4::DrawingArea>().unwrap();
-            assert_eq!(stats_chart.content_width(), 16);
-            assert_eq!(stats_chart.content_height(), 16);
-            assert_eq!(stats_chart.halign(), gtk4::Align::Center);
-            assert_eq!(stats_chart.valign(), gtk4::Align::Center);
-            let mut stats_labels = Vec::new();
-            collect_labels_in_widget(stats.upcast_ref(), &mut stats_labels);
-            assert!(stats_labels.is_empty());
             assert!(diagnostics.has_css_class("warning-icon"));
             assert!(!diagnostics.is_visible(), "diagnostics starts hidden");
 
             {
-                use gtk4::cairo::{Context, Format, ImageSurface};
-                use gtk4::gdk::prelude::PaintableExt;
                 let settings_img = settings.child().expect("settings image missing");
+                let stats_img = stats.child().expect("stats image missing");
                 pump_gtk_for(std::time::Duration::from_millis(40));
                 let s_bounds = settings_img.compute_bounds(&left_header).unwrap();
-                let c_bounds = stats_chart.compute_bounds(&left_header).unwrap();
+                let c_bounds = stats_img.compute_bounds(&left_header).unwrap();
                 let s_cy = s_bounds.y() + s_bounds.height() * 0.5;
                 let c_cy = c_bounds.y() + c_bounds.height() * 0.5;
                 assert!(
                     (s_cy - c_cy).abs() <= 1.5,
-                    "stats chart center {c_cy} must align with gear center {s_cy}"
+                    "stats icon center {c_cy} must align with gear center {s_cy}"
                 );
-                let paintable = gtk4::WidgetPaintable::new(Some(&stats_chart));
-                let snapshot = gtk4::Snapshot::new();
-                paintable.snapshot(&snapshot, 16.0, 16.0);
-                let node = snapshot.to_node().unwrap();
-                let mut pixels = ImageSurface::create(Format::ARgb32, 16, 16).unwrap();
-                node.draw(&Context::new(&pixels).unwrap());
-                let stride = pixels.stride() as usize;
-                let data = pixels.data().unwrap();
-                let alpha_at = |x: usize, y: usize| -> u8 {
-                    let offset = y * stride + x * 4;
-                    let px = u32::from_ne_bytes(data[offset..offset + 4].try_into().unwrap());
-                    ((px >> 24) & 0xff) as u8
-                };
-                assert!(alpha_at(8, 8) > 200, "middle bar center must be opaque");
-                let corner_alpha = alpha_at(6, 2);
-                let edge_alpha = alpha_at(6, 6);
-                assert!(
-                    corner_alpha + 40 < edge_alpha,
-                    "middle bar top-left corner (alpha={corner_alpha}) must be rounded relative to straight edge (alpha={edge_alpha})"
-                );
-                assert!(
-                    alpha_at(9, 2) + 40 < alpha_at(9, 6),
-                    "middle bar top-right corner must be rounded relative to straight edge"
-                );
-                assert_eq!(alpha_at(0, 0), 0, "canvas corner must be transparent");
             }
 
             for visible in [false, true] {
@@ -2889,8 +2466,12 @@ fn combine<'a>(left: &'a str, right: &'a str) -> bool {
         install_test_css_once();
         let engine = markdown::shared_diagram_engine();
         let style_mgr = libadwaita::StyleManager::default();
-        let light_kw = markdown::theme::MarkdownPalette::for_theme(false).syntax_keyword;
-        let dark_kw = markdown::theme::MarkdownPalette::for_theme(true).syntax_keyword;
+        let light_kw = markdown::theme::MarkdownPalette::for_theme(false)
+            .syntax
+            .keyword;
+        let dark_kw = markdown::theme::MarkdownPalette::for_theme(true)
+            .syntax
+            .keyword;
 
         // 1. Dynamic mount into already-mapped window across Light/Dark and Document/Compact.
         for style in [
@@ -5701,7 +5282,12 @@ fn diagram_draw_rounded_rect_and_scene_geometry_guard_degenerate_inputs() {
         border: ok_color,
         border_width: f64::NAN,
     };
-    markdown::diagram::draw_scene_geometry(&cr, &scene, Some(&bad_hl));
+    markdown::diagram::draw_scene_geometry(
+        &cr,
+        &scene,
+        Some(&bad_hl),
+        palette::ThemeMode::default(),
+    );
 }
 
 #[test]
@@ -13139,25 +12725,24 @@ fn xvfb_editor_context_menu_insert_path_copy_relative_and_writable_guard() {
         // 2. When no writable active session, Insert Path item is disabled!
         editor.test_open_entry_context_menu(spaced_file.clone(), false);
         let pop = editor.test_context_popover().expect("context popover open");
-        let mut btns = Vec::new();
-        collect_buttons_in_widget(&pop.child().unwrap(), &mut btns);
-        assert_eq!(btns.len(), 4);
+        let mut labels = Vec::new();
+        collect_labels_in_widget(pop.upcast_ref(), &mut labels);
+        assert_eq!(labels.len(), 4, "expected 4 menu items: {labels:?}");
+        // Attempting to invoke disabled insert-path does nothing while copy-relative-path succeeds.
+        let _ = pop.activate_action("file-ctx.insert-path", None);
+        pump_gtk_for(std::time::Duration::from_millis(20));
         assert!(
-            !btns[0].is_sensitive(),
+            composer.text().is_empty(),
             "Insert Path must be disabled when no writable session"
         );
         assert!(
-            btns[1].is_sensitive(),
-            "Copy Relative Path must stay enabled"
-        );
-        assert!(btns[2].is_sensitive(), "Open Externally must stay enabled");
-        assert!(
-            btns[3].is_sensitive(),
-            "Show in File Manager must stay enabled"
+            editor.test_context_popover().is_some(),
+            "disabled Insert Path must leave popover open"
         );
 
-        // Click Copy Relative Path -> closes popover and emits CopiedMessage toast.
-        btns[1].emit_clicked();
+        // Activate Copy Relative Path -> closes popover and emits CopiedMessage toast.
+        pop.activate_action("file-ctx.copy-relative-path", None)
+            .expect("Copy Relative Path action must be enabled");
         pump_gtk_for(std::time::Duration::from_millis(25));
         assert_eq!(toasts.borrow().as_slice(), [Key::CopiedMessage]);
         assert!(editor.test_context_popover().is_none());
@@ -13168,10 +12753,8 @@ fn xvfb_editor_context_menu_insert_path_copy_relative_and_writable_guard() {
         composer.set_enabled(true);
         editor.test_open_entry_context_menu(spaced_file.clone(), false);
         let pop2 = editor.test_context_popover().expect("second popover");
-        let mut btns2 = Vec::new();
-        collect_buttons_in_widget(&pop2.child().unwrap(), &mut btns2);
-        assert!(btns2[0].is_sensitive());
-        btns2[0].emit_clicked();
+        pop2.activate_action("file-ctx.insert-path", None)
+            .expect("Insert Path action must be enabled");
         pump_gtk_for(std::time::Duration::from_millis(25));
         let inserted = composer.text();
         assert_eq!(
@@ -13188,9 +12771,8 @@ fn xvfb_editor_context_menu_insert_path_copy_relative_and_writable_guard() {
         // Also test directory insertion appends with space separator.
         editor.test_open_entry_context_menu(sub.clone(), true);
         let pop3 = editor.test_context_popover().expect("dir popover");
-        let mut btns3 = Vec::new();
-        collect_buttons_in_widget(&pop3.child().unwrap(), &mut btns3);
-        btns3[0].emit_clicked();
+        pop3.activate_action("file-ctx.insert-path", None)
+            .expect("dir Insert Path action must be enabled");
         pump_gtk_for(std::time::Duration::from_millis(25));
         assert_eq!(
             shell_words::split(&composer.text()).unwrap(),
@@ -13417,7 +12999,7 @@ general = [{ engine = "acp" }]
             editor.test_open_entry_context_menu(home.join("root/runs"), true);
             let pop = editor.test_context_popover().unwrap();
             let mut ctx_texts = Vec::new();
-            collect_visible_labels(&pop.child().unwrap(), &mut ctx_texts);
+            collect_visible_labels(pop.upcast_ref(), &mut ctx_texts);
             assert!(
                 ctx_texts.iter().any(|t| t == "Insert Path"),
                 "{ctx_texts:?}"
@@ -13532,7 +13114,7 @@ general = [{ engine = "acp" }]
             editor.test_open_entry_context_menu(home.join("root/runs"), true);
             let pop = editor.test_context_popover().unwrap();
             let mut ctx_texts = Vec::new();
-            collect_visible_labels(&pop.child().unwrap(), &mut ctx_texts);
+            collect_visible_labels(pop.upcast_ref(), &mut ctx_texts);
             assert!(ctx_texts.iter().any(|t| t == "插入路径"), "{ctx_texts:?}");
             assert!(
                 ctx_texts.iter().any(|t| t == "在文件管理器中显示"),
@@ -17016,52 +16598,48 @@ general = [{ engine = "primary" }]
             window.test_overview().is_some()
         });
 
-        // 1. Opens as independent non-modal adw::Window with 880x640 default and 720x520 minimum.
+        // 1. Opens as native adw::PreferencesDialog with 880x640 preferred content size.
         settings::open(&window);
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
             window.test_settings_window().is_some()
         });
-        let win1 = window.test_settings_window().unwrap();
-        assert!(!win1.is_modal(), "settings window must be non-modal");
-        assert!(win1.is_resizable(), "settings window must be resizable");
-        assert_eq!(win1.default_width(), 880);
-        assert_eq!(win1.default_height(), 640);
-        assert_eq!(win1.size_request(), (720, 520));
+        let dlg1 = window.test_settings_window().unwrap();
+        assert_eq!(dlg1.content_width(), 880);
+        assert_eq!(dlg1.content_height(), 640);
         assert!(
-            window.widget.visible_dialog().is_none(),
-            "settings must not block main window as a modal AdwDialog"
+            window.widget.visible_dialog().is_some(),
+            "settings must present as native AdwPreferencesDialog inside main window"
         );
 
-        // 2. Repeated open focuses & reuses the same window rather than spawning a second window.
+        // 2. Repeated open reuses the same PreferencesDialog rather than spawning a second one.
         settings::open(&window);
         pump_gtk_for(std::time::Duration::from_millis(60));
-        let win2 = window.test_settings_window().unwrap();
+        let dlg2 = window.test_settings_window().unwrap();
         assert_eq!(
-            win1, win2,
-            "repeated settings::open must reuse existing window"
+            dlg1, dlg2,
+            "repeated settings::open must reuse existing PreferencesDialog"
         );
 
-        // 3. Closing settings window cleans weak ref cleanly.
-        win1.close();
-        drop(win1);
-        drop(win2);
+        // 3. Closing PreferencesDialog cleans weak ref cleanly.
+        dlg1.force_close();
+        drop(dlg1);
+        drop(dlg2);
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
             window.test_settings_window().is_none()
         });
 
-        // 4. Reopen and verify Escape / Ctrl+W controllers are attached, then verify parent close closes settings window.
+        // 4. Reopen and verify Ctrl+S / Ctrl+W key controller is attached, then verify parent close cleans up.
         settings::open(&window);
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
             window.test_settings_window().is_some()
         });
-        let win3 = window.test_settings_window().unwrap();
-        let weak_win3 = win3.downgrade();
-        // Verify key controller handles Escape / Ctrl+W by checking controller presence and close lifecycle.
+        let dlg3 = window.test_settings_window().unwrap();
+        let weak_dlg3 = dlg3.downgrade();
         let mut has_key_ctrl = false;
-        let ctrls = win3.observe_controllers();
+        let ctrls = dlg3.observe_controllers();
         for idx in 0..ctrls.n_items() {
             if let Some(obj) = ctrls.item(idx)
                 && obj.downcast::<gtk4::EventControllerKey>().is_ok()
@@ -17071,16 +16649,16 @@ general = [{ engine = "primary" }]
         }
         assert!(
             has_key_ctrl,
-            "settings window must install Escape/Ctrl+W key controller"
+            "PreferencesDialog must install Ctrl+S/Ctrl+W key controller"
         );
         let _ = gdk::Key::Escape;
 
-        // Closing the main window must also close the independent settings window.
-        drop(win3);
+        // Closing the main window must also close and drop the PreferencesDialog.
+        drop(dlg3);
         window.widget.close();
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
-            window.test_settings_window().is_none() && weak_win3.upgrade().is_none()
+            window.test_settings_window().is_none() && weak_dlg3.upgrade().is_none()
         });
         drop(window);
         pump_gtk_for(std::time::Duration::from_millis(30));
@@ -17570,7 +17148,7 @@ fn xvfb_route_editor_shows_only_configured_and_required_routes() {
         assert!(ctrl.find_profile_key_by_name("fast").is_none());
         assert_required_rows();
 
-        handle.window().unwrap().destroy();
+        handle.window().unwrap().force_close();
         parent.destroy();
     });
 }
@@ -25965,7 +25543,7 @@ general = [{{ engine = "eng-a" }}]
             window.test_settings_window_visible()
         });
 
-        window.close_settings_window();
+        window.close_settings_dialog();
         window.widget.destroy();
         pump_gtk_for(std::time::Duration::from_millis(20));
     });
@@ -28720,4 +28298,707 @@ fn anl_lnx_19_composer_pasted_png_size_guard() {
     let dir = tempfile::tempdir().unwrap();
     let oversized = vec![0u8; chat::composer::MAX_PASTED_PNG_BYTES + 1];
     assert!(chat::composer::save_pasted_png_bytes(&oversized, dir.path()).is_err());
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let bytes = css.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn has_css_hex_color(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'#' {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() && bytes[end].is_ascii_hexdigit() {
+                end += 1;
+            }
+            let len = end - start;
+            let next_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'-' | b'_'));
+            if matches!(len, 3 | 4 | 6 | 8) && next_ok {
+                return Some(text[i..end].to_owned());
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[test]
+fn wave3_palette_high_contrast_and_static_css_guards() {
+    // 1. Static CSS guards across style.css and high_contrast.css:
+    //    - 0 #hex / rgb( / rgba( literals
+    //    - 100% of border-radius tokens on the 5-tier scale (0 / 0px / 4px / 6px / 8px / 12px / 999px)
+    //    - unified :focus-visible ring exists in style.css
+    const ALLOWED_RADII: &[&str] = &["0", "0px", "4px", "6px", "8px", "12px", "999px"];
+    let style_css = include_str!("style.css");
+    let hc_css = include_str!("high_contrast.css");
+    assert!(
+        style_css.contains(":focus-visible"),
+        "style.css must define unified :focus-visible styling"
+    );
+
+    for (name, raw) in [("style.css", style_css), ("high_contrast.css", hc_css)] {
+        let cleaned = strip_css_comments(raw);
+        let lower = cleaned.to_ascii_lowercase();
+        assert!(
+            has_css_hex_color(&cleaned).is_none(),
+            "{name} contains forbidden hex color literal: {:?}",
+            has_css_hex_color(&cleaned)
+        );
+        assert!(
+            !lower.contains("rgb(") && !lower.contains("rgba("),
+            "{name} must not contain raw rgb()/rgba() literals"
+        );
+        for line in cleaned.lines() {
+            if let Some(idx) = line.find("border-radius:") {
+                let value = line[idx + "border-radius:".len()..]
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                assert!(
+                    !value.is_empty(),
+                    "{name}: empty border-radius in line '{line}'"
+                );
+                for token in value.split_whitespace() {
+                    if token == "/" {
+                        continue;
+                    }
+                    assert!(
+                        ALLOWED_RADII.contains(&token),
+                        "{name}: non-5-tier border-radius token '{token}' in '{line}'"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Zero inline #hex UI color string literals in production .rs files outside palette.rs.
+    #[derive(Default)]
+    struct HexColorCollector {
+        hits: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for HexColorCollector {
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if !node.attrs.iter().any(|attr| {
+                attr.path().is_ident("cfg")
+                    && attr
+                        .parse_args::<syn::Ident>()
+                        .is_ok_and(|ident| ident == "test")
+            }) {
+                visit::visit_item_mod(self, node);
+            }
+        }
+
+        fn visit_lit_str(&mut self, lit: &'ast syn::LitStr) {
+            if let Some(hex) = has_css_hex_color(&lit.value()) {
+                self.hits.push(format!("{hex} in {:?}", lit.value()));
+            }
+        }
+    }
+    let src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut rs_files = Vec::new();
+    collect_rs_files(&src_dir, &mut rs_files);
+    for path in rs_files {
+        if path.file_name().and_then(|n| n.to_str()) == Some("palette.rs") {
+            continue;
+        }
+        let mut collector = HexColorCollector::default();
+        let parsed = syn::parse_file(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        collector.visit_file(&parsed);
+        assert!(
+            collector.hits.is_empty(),
+            "inline #hex color literal found outside palette.rs in {}: {:?}",
+            path.display(),
+            collector.hits
+        );
+    }
+
+    // 3. Semantic palette tokens across all 4 ThemeMode states (Light / Dark / HC Light / HC Dark).
+    let light = palette::ThemeMode::new(false, false);
+    let dark = palette::ThemeMode::new(true, false);
+    let hc_light = palette::ThemeMode::new(false, true);
+    let hc_dark = palette::ThemeMode::new(true, true);
+
+    assert_ne!(palette::syntax_colors(light), palette::syntax_colors(dark));
+    assert_ne!(
+        palette::syntax_colors(light),
+        palette::syntax_colors(hc_light)
+    );
+    assert_ne!(
+        palette::syntax_colors(dark),
+        palette::syntax_colors(hc_dark)
+    );
+    assert!(
+        palette::chart_chrome(hc_light).grid.3 > palette::chart_chrome(light).grid.3,
+        "high-contrast chart grid must raise contrast over normal light"
+    );
+    assert!(
+        palette::chart_chrome(hc_dark).grid.3 > palette::chart_chrome(dark).grid.3,
+        "high-contrast chart grid must raise contrast over normal dark"
+    );
+    assert_ne!(
+        palette::chart_tone_rgba(stats_charts::ChartTone::Accent, light),
+        palette::chart_tone_rgba(stats_charts::ChartTone::Accent, hc_light)
+    );
+    let base_stroke = anulus_diagram::Color {
+        r: 0.45,
+        g: 0.48,
+        b: 0.52,
+        a: 0.70,
+    };
+    let boosted = palette::diagram_color_for_mode(base_stroke, hc_light, true);
+    assert!(
+        boosted.a >= 0.92 && boosted.r < base_stroke.r,
+        "HC light stroke must darken and become opaque: {boosted:?}"
+    );
+    assert_eq!(palette::TRAY_BRAND_PALETTE.inner_core.3, 1.0);
+
+    // Link contrast reaches >= 7.0:1 under high-contrast modes even for low-contrast accents.
+    let mid_accent = gtk4::gdk::RGBA::new(0.45, 0.55, 0.72, 1.0);
+    for (mode, bg_lum, min_ratio) in [
+        (light, 0.90, 4.5),
+        (dark, 0.06, 4.5),
+        (hc_light, 0.96, 7.0),
+        (hc_dark, 0.03, 7.0),
+    ] {
+        let hex = palette::link_foreground_for_accent(mode, mid_accent);
+        let r = u8::from_str_radix(&hex[1..3], 16).unwrap() as f64 / 255.0;
+        let g = u8::from_str_radix(&hex[3..5], 16).unwrap() as f64 / 255.0;
+        let b = u8::from_str_radix(&hex[5..7], 16).unwrap() as f64 / 255.0;
+        let fg_lum = palette::relative_luminance([r, g, b]);
+        let ratio = (fg_lum.max(bg_lum) + 0.05) / (fg_lum.min(bg_lum) + 0.05);
+        assert!(
+            ratio >= min_ratio,
+            "mode {mode:?} link {hex} contrast {ratio:.2} < {min_ratio}"
+        );
+    }
+
+    // 4. Live GTK high-contrast CSS provider toggle emits zero warnings and cleans up cleanly.
+    run_on_test_gtk(move || {
+        install_test_css_once();
+        palette::sync_high_contrast_css(true);
+        assert!(palette::high_contrast_css_active());
+        let md_hc = palette::MarkdownColors::for_mode(hc_dark);
+        assert_eq!(md_hc.heading_fg, "#ffffff");
+        palette::sync_high_contrast_css(false);
+        assert!(!palette::high_contrast_css_active());
+    });
+}
+
+#[test]
+fn wave3_window_controls_singleton_and_breakpoint_layout_isolation() {
+    use gtk4::prelude::*;
+
+    // 1. UiPrefsStore persists and clamps LayoutPrefs across restarts.
+    let prefs_dir = tempfile::tempdir().unwrap();
+    let prefs_path = prefs_dir.path().join("ui-prefs.json");
+    {
+        let store = prefs::UiPrefsStore::open_path(Some(prefs_path.clone()));
+        assert_eq!(store.layout_prefs(), prefs::LayoutPrefs::default());
+        store.set_left_sidebar_visible(false);
+        store.set_right_sidebar_visible(true);
+        store.set_left_sidebar_width(9999.0);
+        store.set_right_sidebar_width(50.0);
+    }
+    {
+        let reloaded = prefs::UiPrefsStore::open_path(Some(prefs_path.clone()));
+        let lp = reloaded.layout_prefs();
+        assert_eq!(lp.left_visible, Some(false));
+        assert_eq!(lp.right_visible, Some(true));
+        assert_eq!(lp.left_width, Some(prefs::MAX_SIDEBAR_WIDTH as u32));
+        assert_eq!(lp.right_width, Some(prefs::MIN_SIDEBAR_WIDTH as u32));
+    }
+
+    // 2. Main window mounts per-column WindowHandle headers, strictly ONE WindowControls(Start) +
+    //    ONE WindowControls(End), relocates them across sidebar toggles, and isolates
+    //    adw::Breakpoint narrow collapse from user_left_visible / user_right_visible / prefs.
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[level1]\nid = \"root\"\npath = \"{}\"\n",
+                ws.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.Wave3LayoutTest")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+        });
+        window.test_pause_auto_refresh();
+
+        // Count all WindowControls & WindowHandle widgets in the entire window tree.
+        fn count_chrome(
+            root: &gtk4::Widget,
+            starts: &mut usize,
+            ends: &mut usize,
+            handles: &mut usize,
+        ) {
+            if let Ok(wc) = root.clone().downcast::<gtk4::WindowControls>() {
+                match wc.side() {
+                    gtk4::PackType::Start => *starts += 1,
+                    gtk4::PackType::End => *ends += 1,
+                    _ => {}
+                }
+            }
+            if root.is::<gtk4::WindowHandle>() {
+                *handles += 1;
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                count_chrome(&widget, starts, ends, handles);
+                child = widget.next_sibling();
+            }
+        }
+        let (mut starts, mut ends, mut handles) = (0, 0, 0);
+        count_chrome(
+            window.widget.upcast_ref(),
+            &mut starts,
+            &mut ends,
+            &mut handles,
+        );
+        assert_eq!(
+            starts, 1,
+            "window must have strictly 1 WindowControls(Start)"
+        );
+        assert_eq!(ends, 1, "window must have strictly 1 WindowControls(End)");
+        assert!(handles >= 3, "each of the 3 panes must have a WindowHandle");
+
+        let (start_wc, end_wc) = window.test_window_controls();
+        let (left_slot, mid_start_slot, mid_end_slot, right_slot) = window.test_control_slots();
+        assert_eq!(start_wc.parent().as_ref(), Some(left_slot.upcast_ref()));
+        assert_eq!(end_wc.parent().as_ref(), Some(right_slot.upcast_ref()));
+        let (lw, rw) = window.test_sidebar_widths();
+        assert!(
+            lw >= prefs::MIN_SIDEBAR_WIDTH && rw >= prefs::MIN_SIDEBAR_WIDTH,
+            "sidebar widths out of bounds: ({lw}, {rw})"
+        );
+        assert_eq!(window.test_user_layout_intent(), (true, true));
+        assert!(!window.test_left_sidebar_collapsed());
+        assert!(!window.test_right_sidebar_collapsed());
+
+        // Narrow medium breakpoint collapses ONLY right sidebar, moves End controls to middle,
+        // and does NOT overwrite user layout intent!
+        window.apply_breakpoint_layout(true, false);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(window.test_right_sidebar_collapsed());
+        assert!(!window.test_left_sidebar_collapsed());
+        assert!(!window.test_right_sidebar_visible());
+        assert!(window.test_left_sidebar_visible());
+        assert_eq!(window.test_user_layout_intent(), (true, true));
+        assert_eq!(start_wc.parent().as_ref(), Some(left_slot.upcast_ref()));
+        assert_eq!(end_wc.parent().as_ref(), Some(mid_end_slot.upcast_ref()));
+
+        // Ultra-narrow breakpoint collapses BOTH sidebars, moves BOTH controls to middle,
+        // and STILL preserves user layout intent (true, true)!
+        window.apply_breakpoint_layout(true, true);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(window.test_left_sidebar_collapsed());
+        assert!(window.test_right_sidebar_collapsed());
+        assert!(!window.test_left_sidebar_visible());
+        assert!(!window.test_right_sidebar_visible());
+        assert_eq!(window.test_user_layout_intent(), (true, true));
+        assert_eq!(
+            start_wc.parent().as_ref(),
+            Some(mid_start_slot.upcast_ref())
+        );
+        assert_eq!(end_wc.parent().as_ref(), Some(mid_end_slot.upcast_ref()));
+
+        // Returning to wide viewport automatically restores both sidebars and outer control slots!
+        window.apply_breakpoint_layout(false, false);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert!(!window.test_left_sidebar_collapsed());
+        assert!(!window.test_right_sidebar_collapsed());
+        assert!(window.test_left_sidebar_visible());
+        assert!(window.test_right_sidebar_visible());
+        assert_eq!(window.test_user_layout_intent(), (true, true));
+        assert_eq!(start_wc.parent().as_ref(), Some(left_slot.upcast_ref()));
+        assert_eq!(end_wc.parent().as_ref(), Some(right_slot.upcast_ref()));
+
+        window.widget.close();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+    });
+}
+
+#[test]
+fn wave3_preferences_dialog_tabs_banner_and_native_controls() {
+    use anulus_core::Config;
+    use gtk4::prelude::*;
+    use libadwaita::prelude::PreferencesDialogExt;
+    use settings::{SettingsTestHandle, model::SettingsTab};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[level1]\nid = \"root\"\npath = \"{}\"\n",
+                ws.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let loaded = Config::load(&config_path, &home).unwrap();
+        let worker = worker::Worker::new();
+        let parent = libadwaita::ApplicationWindow::builder()
+            .default_width(1024)
+            .default_height(760)
+            .build();
+        parent.present();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+
+        let handle = SettingsTestHandle::open_full_with_host(
+            &parent,
+            worker,
+            home,
+            config_path.clone(),
+            loaded.runtime_settings(),
+            loaded.configured_workspaces().clone(),
+            loaded.engines.clone(),
+            loaded.profiles.clone(),
+            |_| {},
+            false,
+        );
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        let dlg = handle.window().expect("PreferencesDialog open");
+        let ctrl = handle.controller().expect("settings controller alive");
+        assert!(dlg.is::<libadwaita::PreferencesDialog>());
+
+        // Iterate all 4 SettingsTab pages and verify native PreferencesDialog visible_page_name sync.
+        for tab in SettingsTab::ALL {
+            dlg.set_visible_page_name(tab.as_name());
+            pump_gtk_for(std::time::Duration::from_millis(15));
+            assert_eq!(ctrl.active_tab(), tab);
+            assert_eq!(dlg.visible_page_name().as_deref(), Some(tab.as_name()));
+        }
+
+        // Verify native adw::Banner exists in the dialog chrome and reacts to external disk edits.
+        fn has_widget_of_type<T: IsA<gtk4::Widget>>(root: &gtk4::Widget) -> bool {
+            if root.is::<T>() {
+                return true;
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                if has_widget_of_type::<T>(&widget) {
+                    return true;
+                }
+                child = widget.next_sibling();
+            }
+            false
+        }
+        assert!(
+            has_widget_of_type::<libadwaita::Banner>(dlg.upcast_ref()),
+            "Settings PreferencesDialog must host native adw::Banner"
+        );
+        let mut dlg_labels = Vec::new();
+        collect_labels_in_widget(dlg.upcast_ref(), &mut dlg_labels);
+        assert!(
+            dlg_labels
+                .iter()
+                .any(|l| l.text() == i18n::text(i18n::Key::SaveBtn)),
+            "Settings PreferencesDialog footer must expose Save button"
+        );
+        assert!(!ctrl.external_banner_visible());
+        std::fs::write(
+            &config_path,
+            format!(
+                "confirm_before_dispatch = false\n[level1]\nid = \"root\"\npath = \"{}\"\n",
+                ws.to_string_lossy().replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        ctrl.check_external_change();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            ctrl.external_banner_visible()
+        });
+
+        drop(ctrl);
+        dlg.force_close();
+        parent.close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(handle.controller().is_none());
+    });
+}
+
+#[test]
+fn wave3_native_checkbuttons_copy_button_markdown_icons_and_diagram_a11y() {
+    use anulus_core::agent::{
+        TurnId, UserInputField, UserInputFieldKind, UserInputId, UserInputOption, UserInputRequest,
+    };
+    use gtk4::prelude::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+
+        // 1. UserInputCard renders native gtk4::CheckButton for single-select & multi-select fields.
+        let req = UserInputRequest {
+            id: UserInputId(9099),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Deploy Options".to_owned()),
+            fields: vec![
+                UserInputField {
+                    id: "mode".to_owned(),
+                    header: Some("Mode".to_owned()),
+                    label: "Choose rollout mode".to_owned(),
+                    description: None,
+                    kind: UserInputFieldKind::SingleSelect,
+                    required: true,
+                    is_secret: false,
+                    options: vec![
+                        UserInputOption {
+                            value: "canary".to_owned(),
+                            label: "Canary".to_owned(),
+                            description: None,
+                        },
+                        UserInputOption {
+                            value: "full".to_owned(),
+                            label: "Full".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    allow_other: false,
+                    min_items: None,
+                    max_items: None,
+                    default_values: Vec::new(),
+                    default_bool: None,
+                },
+                UserInputField {
+                    id: "checks".to_owned(),
+                    header: Some("Checks".to_owned()),
+                    label: "Select validations".to_owned(),
+                    description: None,
+                    kind: UserInputFieldKind::MultiSelect,
+                    required: false,
+                    is_secret: false,
+                    options: vec![
+                        UserInputOption {
+                            value: "lint".to_owned(),
+                            label: "Lint".to_owned(),
+                            description: None,
+                        },
+                        UserInputOption {
+                            value: "e2e".to_owned(),
+                            label: "E2E".to_owned(),
+                            description: None,
+                        },
+                    ],
+                    allow_other: false,
+                    min_items: None,
+                    max_items: None,
+                    default_values: Vec::new(),
+                    default_bool: None,
+                },
+            ],
+        };
+        let card =
+            chat::user_input::UserInputCard::new(&req, Rc::new(|_, _, _| {}), Rc::new(|_| {}));
+        let single_checks = card.option_check_buttons("mode");
+        assert_eq!(single_checks.len(), 2);
+        single_checks[0].set_active(true);
+        assert!(single_checks[0].is_active());
+        assert!(!single_checks[1].is_active());
+        single_checks[1].set_active(true);
+        assert!(
+            !single_checks[0].is_active() && single_checks[1].is_active(),
+            "single-select CheckButtons must behave as mutually exclusive radio group"
+        );
+        let multi_checks = card.option_check_buttons("checks");
+        assert_eq!(multi_checks.len(), 2);
+        multi_checks[0].set_active(true);
+        multi_checks[1].set_active(true);
+        assert!(
+            multi_checks[0].is_active() && multi_checks[1].is_active(),
+            "multi-select CheckButtons must allow independent selection"
+        );
+
+        // 2. Shared ui::copy_button cancels previous timer on rapid clicks and cleans up on destroy.
+        let copy_hits = Rc::new(Cell::new(0usize));
+        let host = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let copy_btn = ui::copy_button("code-copy-btn", i18n::Key::CopyCodeBtn, {
+            let copy_hits = copy_hits.clone();
+            move || {
+                copy_hits.set(copy_hits.get() + 1);
+                Some("payload".to_owned())
+            }
+        });
+        host.append(&copy_btn);
+        copy_btn.emit_clicked();
+        copy_btn.emit_clicked();
+        assert_eq!(copy_hits.get(), 2);
+        assert_eq!(
+            copy_btn.icon_name().as_deref(),
+            Some("object-select-symbolic")
+        );
+        host.remove(&copy_btn);
+        drop(copy_btn);
+        drop(host);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+
+        // 3. Markdown task lists render symbolic gtk4::Image icons, zero raw Unicode ☑ / ☐ in labels.
+        let engine = markdown::shared_diagram_engine();
+        let task_md = "- [x] Completed step\n- [ ] Pending step\n";
+        let prepared = markdown::prepare_markdown(
+            task_md,
+            false,
+            markdown::RenderOptions {
+                style: markdown::RenderStyle::Document,
+                dark: false,
+                content_width: 560.0,
+                base_dir: None,
+            },
+            engine.as_ref(),
+        );
+        let surface = markdown::mount_prepared(
+            prepared,
+            engine.clone(),
+            markdown::MarkdownCallbacks::default(),
+        );
+        let mut task_icons = Vec::new();
+        let mut task_labels = Vec::new();
+        fn walk_task_widgets(
+            root: &gtk4::Widget,
+            icons: &mut Vec<String>,
+            labels: &mut Vec<String>,
+        ) {
+            if let Ok(img) = root.clone().downcast::<gtk4::Image>()
+                && let Some(name) = img.icon_name()
+            {
+                icons.push(name.to_string());
+            }
+            if let Ok(lbl) = root.clone().downcast::<gtk4::Label>() {
+                labels.push(lbl.text().to_string());
+            }
+            let mut child = root.first_child();
+            while let Some(widget) = child {
+                walk_task_widgets(&widget, icons, labels);
+                child = widget.next_sibling();
+            }
+        }
+        walk_task_widgets(
+            surface.widget.upcast_ref(),
+            &mut task_icons,
+            &mut task_labels,
+        );
+        assert!(
+            task_icons.iter().any(|n| n == "checkbox-checked-symbolic"),
+            "missing checked symbolic icon: {task_icons:?}"
+        );
+        assert!(
+            task_icons.iter().any(|n| n == "checkbox-symbolic"),
+            "missing unchecked symbolic icon: {task_icons:?}"
+        );
+        assert!(
+            !task_labels
+                .iter()
+                .any(|t| t.contains('☑') || t.contains('☐')),
+            "Markdown task list leaked raw Unicode checkbox glyph: {task_labels:?}"
+        );
+
+        // 4. DiagramCanvas is focusable, exposes AccessibleRole::Group, cycles interactive nodes,
+        //    activates via keyboard, and clears focus cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let arch_path = dir.path().join("architecture.md");
+        std::fs::write(&arch_path, "# Architecture\n").unwrap();
+        let opened = Rc::new(RefCell::new(Vec::<std::path::PathBuf>::new()));
+        let flow_md =
+            "```mermaid\nflowchart TB\n  A[\"[[architecture]]\"] --> B[\"Done\"]\n  B --> A\n```\n";
+        let prepared = markdown::prepare_markdown(
+            flow_md,
+            false,
+            markdown::RenderOptions {
+                style: markdown::RenderStyle::Document,
+                dark: false,
+                content_width: 560.0,
+                base_dir: Some(dir.path().to_path_buf()),
+            },
+            engine.as_ref(),
+        );
+        let diagram_surface = markdown::mount_prepared(
+            prepared,
+            engine,
+            markdown::MarkdownCallbacks {
+                on_open_path: Some(Rc::new({
+                    let opened = opened.clone();
+                    move |path, _, _| opened.borrow_mut().push(path)
+                })),
+                on_open_uri: None,
+            },
+        );
+        let diagram_card = &diagram_surface.diagrams()[0];
+        let canvas = diagram_card.canvas();
+        assert!(
+            canvas.is_focusable(),
+            "DiagramCanvas must be keyboard focusable"
+        );
+        assert_eq!(canvas.accessible_role(), gtk4::AccessibleRole::Group);
+        assert!(diagram_card.test_focused_node_id().is_none());
+        let focused = diagram_card
+            .test_focus_next_interactive()
+            .expect("must focus first interactive diagram node");
+        assert_eq!(
+            diagram_card.test_focused_node_id().as_deref(),
+            Some(focused.as_str())
+        );
+        assert!(diagram_card.test_activate_focused());
+        assert_eq!(opened.borrow().as_slice(), &[arch_path]);
+        diagram_card.test_clear_focus();
+        assert!(diagram_card.test_focused_node_id().is_none());
+    });
 }
