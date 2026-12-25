@@ -21,7 +21,7 @@ use std::{
 fn shared_location_supports_hashes_lowercase_anchors_percent_decoding_and_blocks_traversal_and_schemes()
  {
     let base = Path::new("/workspace");
-    let home = Path::new("/home/tester");
+    let home = Path::new("/var/tester");
 
     // Plain-text filenames with literal `#` and uppercase/lowercase `#L`/`#l` anchors.
     assert_eq!(
@@ -51,7 +51,7 @@ fn shared_location_supports_hashes_lowercase_anchors_percent_decoding_and_blocks
     assert_eq!(
         location::location("~/docs/readme.md:7:2", base, home),
         Some(Location {
-            path: PathBuf::from("/home/tester/docs/readme.md"),
+            path: PathBuf::from("/var/tester/docs/readme.md"),
             line: Some(7),
             col: Some(2),
         })
