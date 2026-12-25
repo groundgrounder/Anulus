@@ -889,9 +889,12 @@ impl ThoughtRow {
     }
 
     pub fn append_delta(&self, delta: &str) {
-        let mut raw = self.raw.borrow_mut();
-        raw.push_str(delta);
-        self.body_label.set_text(&raw);
+        let text = {
+            let mut raw = self.raw.borrow_mut();
+            raw.push_str(delta);
+            raw.clone()
+        };
+        self.body_label.set_text(&text);
     }
 
     pub fn raw_text(&self) -> String {
@@ -1040,8 +1043,8 @@ impl ToolRow {
         self.status_label.remove_css_class("neutral");
         self.status_label.remove_css_class("running");
         self.status_label.remove_css_class("error");
-        if let Some(status) = self.status.borrow().as_deref() {
-            let localized = localize_tool_status(status);
+        let localized = self.status.borrow().as_deref().map(localize_tool_status);
+        if let Some(localized) = localized {
             self.status_dot.add_css_class(localized.tone.dot_class());
             self.status_label.set_text(&localized.label);
             self.status_label
@@ -1086,12 +1089,11 @@ impl ToolRow {
     }
 
     fn refresh_output_markup(&self) {
-        let raw = self.raw_output.borrow();
-        self.output_label.set_markup(&location::linkify_plain_text(
-            &raw,
-            Some(&self.cwd),
-            &link_foreground(self.dark.get()),
-        ));
+        let markup = {
+            let raw = self.raw_output.borrow();
+            location::linkify_plain_text(&raw, Some(&self.cwd), &link_foreground(self.dark.get()))
+        };
+        self.output_label.set_markup(&markup);
     }
 }
 
@@ -1356,44 +1358,53 @@ impl SubagentCard {
     }
 
     fn sync_ui(&self) {
-        let meta = self.subagent.borrow();
-        let tool_title = self.tool_title.borrow();
-        let tool_kind = self.tool_kind.borrow();
-        let display_title = nonblank(meta.role.as_deref())
-            .or_else(|| nonblank(meta.agent_type.as_deref()))
-            .or_else(|| nonblank(tool_title.as_deref()))
-            .or_else(|| nonblank(tool_kind.as_deref()))
-            .unwrap_or_else(|| text(Key::ChatSubagentLabel));
-        self.title_label.set_text(display_title);
-        self.title_label.set_tooltip_text(Some(display_title));
+        let (display_title, tags, localized_status) = {
+            let meta = self.subagent.borrow();
+            let tool_title = self.tool_title.borrow();
+            let tool_kind = self.tool_kind.borrow();
+            let tool_status = self.tool_status.borrow();
+            let display_title = nonblank(meta.role.as_deref())
+                .or_else(|| nonblank(meta.agent_type.as_deref()))
+                .or_else(|| nonblank(tool_title.as_deref()))
+                .or_else(|| nonblank(tool_kind.as_deref()))
+                .unwrap_or_else(|| text(Key::ChatSubagentLabel))
+                .to_owned();
+            let mut seen = BTreeSet::new();
+            seen.insert(display_title.clone());
+            let mut tags = Vec::new();
+            for tag in [
+                nonblank(meta.agent_type.as_deref()),
+                nonblank(Some(meta.action.as_str())),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if seen.insert(tag.to_owned()) {
+                    tags.push(tag.to_owned());
+                }
+            }
+            let localized_status = nonblank(meta.agent_status.as_deref())
+                .or_else(|| nonblank(tool_status.as_deref()))
+                .map(localize_tool_status);
+            (display_title, tags, localized_status)
+        };
+
+        self.title_label.set_text(&display_title);
+        self.title_label.set_tooltip_text(Some(&display_title));
 
         clear(&self.tags_box);
-        let mut seen = BTreeSet::new();
-        seen.insert(display_title.to_owned());
-        for tag in [
-            nonblank(meta.agent_type.as_deref()),
-            nonblank(Some(meta.action.as_str())),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if seen.insert(tag.to_owned()) {
-                let chip = gtk4::Label::new(Some(tag));
-                chip.add_css_class("chat-subagent-tag");
-                chip.set_single_line_mode(true);
-                chip.set_valign(gtk4::Align::Center);
-                self.tags_box.append(&chip);
-            }
+        for tag in tags {
+            let chip = gtk4::Label::new(Some(&tag));
+            chip.add_css_class("chat-subagent-tag");
+            chip.set_single_line_mode(true);
+            chip.set_valign(gtk4::Align::Center);
+            self.tags_box.append(&chip);
         }
 
         self.status_label.remove_css_class("neutral");
         self.status_label.remove_css_class("running");
         self.status_label.remove_css_class("error");
-        let tool_status = self.tool_status.borrow();
-        if let Some(raw_status) =
-            nonblank(meta.agent_status.as_deref()).or_else(|| nonblank(tool_status.as_deref()))
-        {
-            let localized = localize_tool_status(raw_status);
+        if let Some(localized) = localized_status {
             self.status_label.set_text(&localized.label);
             self.status_label
                 .set_tooltip_text(Some(&localized.raw_status));
@@ -1402,34 +1413,30 @@ impl SubagentCard {
         } else {
             self.status_label.set_visible(false);
         }
-        drop(tool_status);
-        drop(tool_kind);
-        drop(tool_title);
-        drop(meta);
         self.refresh_linkified_details();
     }
 
     fn refresh_linkified_details(&self) {
         let fg = link_foreground(self.dark.get());
-        let prompt = self.subagent.borrow().prompt.clone();
-        if let Some(prompt) = nonblank(prompt.as_deref()) {
-            self.prompt_label.set_markup(&location::linkify_plain_text(
-                prompt,
-                Some(&self.cwd),
-                &fg,
-            ));
+        let prompt_markup = {
+            let prompt = self.subagent.borrow().prompt.clone();
+            nonblank(prompt.as_deref())
+                .map(|prompt| location::linkify_plain_text(prompt, Some(&self.cwd), &fg))
+        };
+        if let Some(markup) = prompt_markup {
+            self.prompt_label.set_markup(&markup);
             self.prompt_section.set_visible(true);
         } else {
             self.prompt_section.set_visible(false);
         }
 
-        let output = self.raw_output.borrow();
-        if !output.trim().is_empty() {
-            self.output_label.set_markup(&location::linkify_plain_text(
-                &output,
-                Some(&self.cwd),
-                &fg,
-            ));
+        let output_markup = {
+            let output = self.raw_output.borrow();
+            (!output.trim().is_empty())
+                .then(|| location::linkify_plain_text(&output, Some(&self.cwd), &fg))
+        };
+        if let Some(markup) = output_markup {
+            self.output_label.set_markup(&markup);
             self.output_section.set_visible(true);
         } else {
             self.output_section.set_visible(false);
@@ -1574,24 +1581,28 @@ impl TraceGroup {
     }
 
     pub fn push_thought(&self, item: ItemId, delta: &str) {
-        {
-            let mut steps = self.steps.borrow_mut();
-            if let Some(TraceStep::Thought {
-                item: existing,
-                row,
-            }) = steps.last()
-                && *existing == item
-            {
-                row.append_delta(delta);
-                drop(steps);
-                self.refresh_chrome();
-                return;
+        let existing_row = {
+            let steps = self.steps.borrow();
+            match steps.last() {
+                Some(TraceStep::Thought {
+                    item: existing,
+                    row,
+                }) if *existing == item => Some(row.clone()),
+                _ => None,
             }
-            let row = ThoughtRow::new();
+        };
+        if let Some(row) = existing_row {
             row.append_delta(delta);
-            self.steps_box.append(&row.widget);
-            steps.push(TraceStep::Thought { item, row });
+            self.refresh_chrome();
+            return;
         }
+        let row = ThoughtRow::new();
+        row.append_delta(delta);
+        let widget = row.widget.clone();
+        self.steps
+            .borrow_mut()
+            .push(TraceStep::Thought { item, row });
+        self.steps_box.append(&widget);
         self.refresh_chrome();
     }
 
@@ -1603,41 +1614,34 @@ impl TraceGroup {
         dark: bool,
         on_open: &OpenLocationCallback,
     ) {
-        {
-            let mut steps = self.steps.borrow_mut();
-            let row = ToolRow::new(
-                update,
-                cwd.to_path_buf(),
-                home.to_path_buf(),
-                dark,
-                on_open.clone(),
-            );
-            self.steps_box.append(&row.widget);
-            steps.push(TraceStep::Tool {
-                item: update.item,
-                row,
-            });
-        }
+        let row = ToolRow::new(
+            update,
+            cwd.to_path_buf(),
+            home.to_path_buf(),
+            dark,
+            on_open.clone(),
+        );
+        let widget = row.widget.clone();
+        self.steps.borrow_mut().push(TraceStep::Tool {
+            item: update.item,
+            row,
+        });
+        self.steps_box.append(&widget);
         self.refresh_chrome();
     }
 
     pub fn update_tool_if_present(&self, update: &ToolUpdate) -> bool {
-        let updated = {
-            let steps = self.steps.borrow();
-            if let Some(TraceStep::Tool { row, .. }) = steps
-                .iter()
-                .find(|step| matches!(step, TraceStep::Tool { item, .. } if *item == update.item))
-            {
-                row.apply_update(update);
-                true
-            } else {
-                false
-            }
-        };
-        if updated {
+        let target = self.steps.borrow().iter().find_map(|step| match step {
+            TraceStep::Tool { item, row } if *item == update.item => Some(row.clone()),
+            _ => None,
+        });
+        if let Some(row) = target {
+            row.apply_update(update);
             self.refresh_chrome();
+            true
+        } else {
+            false
         }
-        updated
     }
 
     pub fn contains_tool(&self, item_id: ItemId) -> bool {
@@ -1651,13 +1655,16 @@ impl TraceGroup {
         &self,
         item_id: ItemId,
     ) -> Option<(Vec<TraceStep>, Rc<ToolRow>, Vec<TraceStep>)> {
-        let mut steps = self.steps.borrow_mut();
-        let pos = steps
-            .iter()
-            .position(|step| matches!(step, TraceStep::Tool { item, .. } if *item == item_id))?;
-        let mut after = steps.split_off(pos);
-        let removed = after.remove(0);
-        let before = std::mem::take(&mut *steps);
+        let (before, removed, after) = {
+            let mut steps = self.steps.borrow_mut();
+            let pos = steps.iter().position(
+                |step| matches!(step, TraceStep::Tool { item, .. } if *item == item_id),
+            )?;
+            let mut after = steps.split_off(pos);
+            let removed = after.remove(0);
+            let before = std::mem::take(&mut *steps);
+            (before, removed, after)
+        };
         for step in before
             .iter()
             .chain(std::iter::once(&removed))
@@ -1713,10 +1720,17 @@ impl TraceGroup {
     }
 
     pub fn apply_theme(&self, dark: bool) {
-        for step in self.steps.borrow().iter() {
-            if let TraceStep::Tool { row, .. } = step {
-                row.apply_theme(dark);
-            }
+        let rows: Vec<Rc<ToolRow>> = self
+            .steps
+            .borrow()
+            .iter()
+            .filter_map(|step| match step {
+                TraceStep::Tool { row, .. } => Some(row.clone()),
+                TraceStep::Thought { .. } => None,
+            })
+            .collect();
+        for row in rows {
+            row.apply_theme(dark);
         }
     }
 
@@ -1739,8 +1753,10 @@ impl TraceGroup {
     }
 
     fn refresh_chrome(&self) {
-        let steps = self.steps.borrow();
-        let count = steps.len();
+        let (count, latest_title) = {
+            let steps = self.steps.borrow();
+            (steps.len(), steps.last().map(TraceStep::title))
+        };
         let multi = count > 1;
         self.toggle.set_visible(multi);
         if multi {
@@ -1750,8 +1766,7 @@ impl TraceGroup {
             self.revealer.set_reveal_child(true);
         }
         if self.is_active.get() {
-            if let Some(latest) = steps.last() {
-                let latest_title = latest.title();
+            if let Some(latest_title) = latest_title {
                 if latest_title.trim().is_empty() {
                     self.summary_label
                         .set_text(text(Key::ChatTraceRunningLabel));
@@ -2109,13 +2124,14 @@ impl TextSegmentBlock {
             return;
         }
         let show_plain = self.surface.borrow().is_none();
-        {
+        let plain_text = {
             let mut raw = self.raw_text.borrow_mut();
             raw.push_str(delta);
-            if show_plain {
-                self.stream_label.set_text(&raw);
-                self.stream_label.set_visible(true);
-            }
+            show_plain.then(|| raw.clone())
+        };
+        if let Some(text) = plain_text {
+            self.stream_label.set_text(&text);
+            self.stream_label.set_visible(true);
         }
         self.text_version
             .set(self.text_version.get().wrapping_add(1));
@@ -2227,7 +2243,8 @@ impl TextSegmentBlock {
                 clear(&this.widget);
                 this.widget.append(&surface.widget);
                 *this.surface.borrow_mut() = Some(surface);
-                if let Some(cb) = this.on_rendered.borrow().as_ref() {
+                let cb = this.on_rendered.borrow().clone();
+                if let Some(cb) = cb {
                     cb();
                 }
                 if !is_final
@@ -2243,7 +2260,8 @@ impl TextSegmentBlock {
 
     fn apply_theme(&self, dark: bool) {
         self.dark.set(dark);
-        if let Some(surface) = self.surface.borrow().as_ref() {
+        let surface = self.surface.borrow().clone();
+        if let Some(surface) = surface {
             surface.apply_theme(dark);
         }
     }
@@ -2251,7 +2269,8 @@ impl TextSegmentBlock {
     fn relayout_to_width(&self, width: f64) {
         let clamped = width.max(240.0);
         self.content_width.set(clamped);
-        if let Some(surface) = self.surface.borrow().as_ref() {
+        let surface = self.surface.borrow().clone();
+        if let Some(surface) = surface {
             surface.relayout_to_width(clamped);
         }
     }
@@ -2429,34 +2448,50 @@ impl AssistantTurnCard {
     }
 
     fn seal_trailing_trace_group(&self) {
-        if let Some(TurnBlockEntry::TraceGroup(group)) = self.blocks.borrow().last() {
+        let group = match self.blocks.borrow().last() {
+            Some(TurnBlockEntry::TraceGroup(group)) => Some(group.clone()),
+            _ => None,
+        };
+        if let Some(group) = group {
             group.seal();
         }
     }
 
     fn ensure_active_trace_group(&self) -> Rc<TraceGroup> {
-        let mut blocks = self.blocks.borrow_mut();
-        if let Some(TurnBlockEntry::TraceGroup(group)) = blocks.last()
-            && group.is_active()
         {
-            return group.clone();
+            let blocks = self.blocks.borrow();
+            if let Some(TurnBlockEntry::TraceGroup(group)) = blocks.last()
+                && group.is_active()
+            {
+                return group.clone();
+            }
         }
         let group = TraceGroup::new();
-        self.blocks_box.append(&group.widget);
-        blocks.push(TurnBlockEntry::TraceGroup(group.clone()));
+        let widget = group.widget.clone();
+        self.blocks
+            .borrow_mut()
+            .push(TurnBlockEntry::TraceGroup(group.clone()));
+        self.blocks_box.append(&widget);
         group
     }
 
     fn append_block(&self, entry: TurnBlockEntry) {
         self.seal_trailing_trace_group();
-        self.blocks_box.append(&entry.widget());
+        let widget = entry.widget();
         self.blocks.borrow_mut().push(entry);
+        self.blocks_box.append(&widget);
     }
 
     fn rebuild_blocks_box(&self) {
+        let widgets: Vec<gtk4::Widget> = self
+            .blocks
+            .borrow()
+            .iter()
+            .map(TurnBlockEntry::widget)
+            .collect();
         clear(&self.blocks_box);
-        for block in self.blocks.borrow().iter() {
-            self.blocks_box.append(&block.widget());
+        for widget in widgets {
+            self.blocks_box.append(&widget);
         }
     }
 
@@ -2470,80 +2505,79 @@ impl AssistantTurnCard {
 
     pub fn upsert_tool(&self, update: &ToolUpdate) {
         // 1. Update existing SubagentCard or TraceGroup tool in place.
-        let mut upgrade_target: Option<usize> = None;
-        {
+        let action = {
             let blocks = self.blocks.borrow();
+            let mut found = None;
             for (index, block) in blocks.iter().enumerate() {
                 match block {
                     TurnBlockEntry::Subagent(card) if card.item_id() == update.item => {
-                        card.apply_update(update);
-                        return;
+                        found = Some((index, Some(card.clone()), None));
+                        break;
                     }
                     TurnBlockEntry::TraceGroup(group) if group.contains_tool(update.item) => {
-                        if update.subagent.is_some() {
-                            upgrade_target = Some(index);
-                            break;
-                        }
-                        if group.update_tool_if_present(update) {
-                            return;
-                        }
+                        found = Some((index, None, Some(group.clone())));
+                        break;
                     }
                     _ => {}
+                }
+            }
+            found
+        };
+
+        let mut upgrade_target: Option<(usize, Rc<TraceGroup>)> = None;
+        if let Some((index, subagent, trace_group)) = action {
+            if let Some(card) = subagent {
+                card.apply_update(update);
+                return;
+            }
+            if let Some(group) = trace_group {
+                if update.subagent.is_some() {
+                    upgrade_target = Some((index, group));
+                } else if group.update_tool_if_present(update) {
+                    return;
                 }
             }
         }
 
         // Mid-flight upgrade: promote a tool inside a TraceGroup into a standalone SubagentCard.
-        if let Some(index) = upgrade_target
+        if let Some((index, group)) = upgrade_target
             && let Some(meta) = update.subagent.clone()
+            && let Some((before, tool_row, after)) = group.take_steps_splitting_tool(update.item)
         {
-            let replacement = {
-                let blocks = self.blocks.borrow();
-                if let TurnBlockEntry::TraceGroup(group) = &blocks[index]
-                    && let Some((before, tool_row, after)) =
-                        group.take_steps_splitting_tool(update.item)
-                {
-                    tool_row.apply_update(update);
-                    let was_active = group.is_active();
-                    let was_expanded = group.revealer.reveals_child();
-                    let user_toggled = group.user_toggled.get();
-                    let card = SubagentCard::new(
-                        update.item,
-                        tool_row.snapshot(),
-                        meta,
-                        self.cwd.clone(),
-                        self.home.clone(),
-                        self.dark.get(),
-                        self.on_open.clone(),
-                    );
-                    let mut rep = Vec::new();
-                    if !before.is_empty() {
-                        rep.push(TurnBlockEntry::TraceGroup(TraceGroup::from_steps(
-                            before,
-                            false,
-                            user_toggled && was_expanded,
-                            user_toggled,
-                        )));
-                    }
-                    rep.push(TurnBlockEntry::Subagent(card));
-                    if !after.is_empty() {
-                        rep.push(TurnBlockEntry::TraceGroup(TraceGroup::from_steps(
-                            after,
-                            was_active,
-                            was_expanded,
-                            user_toggled,
-                        )));
-                    }
-                    Some(rep)
-                } else {
-                    None
-                }
-            };
-            if let Some(rep) = replacement {
-                self.blocks.borrow_mut().splice(index..=index, rep);
-                self.rebuild_blocks_box();
-                return;
+            tool_row.apply_update(update);
+            let was_active = group.is_active();
+            let was_expanded = group.revealer.reveals_child();
+            let user_toggled = group.user_toggled.get();
+            let card = SubagentCard::new(
+                update.item,
+                tool_row.snapshot(),
+                meta,
+                self.cwd.clone(),
+                self.home.clone(),
+                self.dark.get(),
+                self.on_open.clone(),
+            );
+            let mut rep = Vec::new();
+            if !before.is_empty() {
+                rep.push(TurnBlockEntry::TraceGroup(TraceGroup::from_steps(
+                    before,
+                    false,
+                    user_toggled && was_expanded,
+                    user_toggled,
+                )));
             }
+            rep.push(TurnBlockEntry::Subagent(card));
+            if !after.is_empty() {
+                rep.push(TurnBlockEntry::TraceGroup(TraceGroup::from_steps(
+                    after,
+                    was_active,
+                    was_expanded,
+                    user_toggled,
+                )));
+            }
+            self.blocks.borrow_mut().splice(index..=index, rep);
+            self.rebuild_blocks_box();
+            return;
         }
 
         // 2. Append brand-new SubagentCard or normal tool step.
@@ -2588,15 +2622,16 @@ impl AssistantTurnCard {
     }
 
     pub fn resolve_approval(&self, id: ApprovalId, disposition: ApprovalDisposition) -> bool {
-        for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::Approval(row) = block
-                && row.approval_id() == Some(id)
-            {
-                row.resolve(disposition);
-                return true;
-            }
+        let row = self.blocks.borrow().iter().find_map(|block| match block {
+            TurnBlockEntry::Approval(row) if row.approval_id() == Some(id) => Some(row.clone()),
+            _ => None,
+        });
+        if let Some(row) = row {
+            row.resolve(disposition);
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn set_user_input_callbacks(
@@ -2644,50 +2679,57 @@ impl AssistantTurnCard {
         disposition: UserInputDisposition,
         summary: Option<&str>,
     ) -> bool {
-        for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::UserInput(card) = block
-                && card.request_id() == id
-            {
-                card.resolve(disposition, summary);
-                return true;
-            }
+        let card = self.blocks.borrow().iter().find_map(|block| match block {
+            TurnBlockEntry::UserInput(card) if card.request_id() == id => Some(card.clone()),
+            _ => None,
+        });
+        if let Some(card) = card {
+            card.resolve(disposition, summary);
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn set_user_input_submitting(&self, id: UserInputId, submitting: bool) -> bool {
-        for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::UserInput(card) = block
-                && card.request_id() == id
-            {
-                card.set_submitting(submitting);
-                return true;
-            }
+        let card = self.blocks.borrow().iter().find_map(|block| match block {
+            TurnBlockEntry::UserInput(card) if card.request_id() == id => Some(card.clone()),
+            _ => None,
+        });
+        if let Some(card) = card {
+            card.set_submitting(submitting);
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn set_user_input_error(&self, id: UserInputId, message: &str) -> bool {
-        for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::UserInput(card) = block
-                && card.request_id() == id
-            {
-                card.set_error(message);
-                return true;
-            }
+        let card = self.blocks.borrow().iter().find_map(|block| match block {
+            TurnBlockEntry::UserInput(card) if card.request_id() == id => Some(card.clone()),
+            _ => None,
+        });
+        if let Some(card) = card {
+            card.set_error(message);
+            true
+        } else {
+            false
         }
-        false
     }
 
     pub fn cancel_pending_user_inputs(&self) -> usize {
-        let mut count = 0;
-        for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::UserInput(card) = block
-                && !card.is_resolved()
-            {
-                card.resolve(UserInputDisposition::Cancelled, None);
-                count += 1;
-            }
+        let cards: Vec<Rc<UserInputCard>> = self
+            .blocks
+            .borrow()
+            .iter()
+            .filter_map(|block| match block {
+                TurnBlockEntry::UserInput(card) if !card.is_resolved() => Some(card.clone()),
+                _ => None,
+            })
+            .collect();
+        let count = cards.len();
+        for card in cards {
+            card.resolve(UserInputDisposition::Cancelled, None);
         }
         count
     }
@@ -2862,20 +2904,24 @@ impl AssistantTurnCard {
             .map(str::to_owned);
         *self.final_usage.borrow_mut() = usage.cloned();
 
-        let segments: Vec<Rc<TextSegmentBlock>> = {
+        let (groups, segments): (Vec<Rc<TraceGroup>>, Vec<Rc<TextSegmentBlock>>) = {
             let blocks = self.blocks.borrow();
+            let mut groups = Vec::new();
             let mut segs = Vec::new();
             for block in blocks.iter() {
                 match block {
-                    TurnBlockEntry::TraceGroup(group) => group.seal(),
+                    TurnBlockEntry::TraceGroup(group) => groups.push(group.clone()),
                     TurnBlockEntry::TextSegment(seg) => segs.push(seg.clone()),
                     TurnBlockEntry::Subagent(_)
                     | TurnBlockEntry::Approval(_)
                     | TurnBlockEntry::UserInput(_) => {}
                 }
             }
-            segs
+            (groups, segs)
         };
+        for group in &groups {
+            group.seal();
+        }
         for seg in &segments {
             seg.finalize();
         }
@@ -2894,28 +2940,52 @@ impl AssistantTurnCard {
 
     pub fn apply_theme(&self, dark: bool) {
         self.dark.set(dark);
-        for block in self.blocks.borrow().iter() {
-            match block {
-                TurnBlockEntry::TraceGroup(group) => group.apply_theme(dark),
-                TurnBlockEntry::Subagent(card) => card.apply_theme(dark),
-                TurnBlockEntry::TextSegment(seg) => seg.apply_theme(dark),
-                TurnBlockEntry::Approval(_) | TurnBlockEntry::UserInput(_) => {}
+        let (groups, subagents, segments) = {
+            let blocks = self.blocks.borrow();
+            let mut groups = Vec::new();
+            let mut subagents = Vec::new();
+            let mut segments = Vec::new();
+            for block in blocks.iter() {
+                match block {
+                    TurnBlockEntry::TraceGroup(group) => groups.push(group.clone()),
+                    TurnBlockEntry::Subagent(card) => subagents.push(card.clone()),
+                    TurnBlockEntry::TextSegment(seg) => segments.push(seg.clone()),
+                    TurnBlockEntry::Approval(_) | TurnBlockEntry::UserInput(_) => {}
+                }
             }
+            (groups, subagents, segments)
+        };
+        for group in groups {
+            group.apply_theme(dark);
+        }
+        for card in subagents {
+            card.apply_theme(dark);
+        }
+        for seg in segments {
+            seg.apply_theme(dark);
         }
     }
 
     pub fn relayout_to_width(&self, width: f64) {
         let clamped = width.max(240.0);
         self.content_width.set(clamped);
-        for block in self.blocks.borrow().iter() {
-            if let TurnBlockEntry::TextSegment(seg) = block {
-                seg.relayout_to_width(clamped);
-            }
+        let segments: Vec<Rc<TextSegmentBlock>> = self
+            .blocks
+            .borrow()
+            .iter()
+            .filter_map(|block| match block {
+                TurnBlockEntry::TextSegment(seg) => Some(seg.clone()),
+                _ => None,
+            })
+            .collect();
+        for seg in segments {
+            seg.relayout_to_width(clamped);
         }
     }
 
     pub fn teardown(&self) {
-        for block in self.blocks.borrow().iter() {
+        let blocks = std::mem::take(&mut *self.blocks.borrow_mut());
+        for block in blocks {
             match block {
                 TurnBlockEntry::TextSegment(seg) => seg.teardown(),
                 TurnBlockEntry::UserInput(card) => card.clear_draft_and_secrets(),
@@ -2924,7 +2994,6 @@ impl AssistantTurnCard {
                 | TurnBlockEntry::Approval(_) => {}
             }
         }
-        self.blocks.borrow_mut().clear();
         self.on_user_input_submit.borrow_mut().take();
         self.on_user_input_decline.borrow_mut().take();
         self.on_rendered.borrow_mut().take();

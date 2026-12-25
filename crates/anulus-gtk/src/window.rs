@@ -478,14 +478,16 @@ impl Window {
             window,
             move |_| {
                 window.release_sleep_inhibit();
-                if let Some(tray) = window.tray.borrow_mut().take() {
+                let tray = window.tray.borrow_mut().take();
+                if let Some(tray) = tray {
                     tray.teardown();
                 }
                 window.hold_guard.borrow_mut().take();
                 window.close_settings_window();
                 window.close_stats_window();
                 window.dismiss_session_context_popover();
-                if let Some(source) = window.refresh_source.borrow_mut().take() {
+                let source = window.refresh_source.borrow_mut().take();
+                if let Some(source) = source {
                     source.remove();
                 }
             }
@@ -688,9 +690,10 @@ impl Window {
                 self.sleep_inhibitor.borrow_mut().release();
             }
         }
-        if prev != count
-            && let Some(tray) = self.tray.borrow().as_ref()
-        {
+        let tray = (prev != count)
+            .then(|| self.tray.borrow().clone())
+            .flatten();
+        if let Some(tray) = tray {
             tray.update_running_count(count);
         }
     }
@@ -1156,7 +1159,8 @@ impl Window {
 
     #[cfg(test)]
     pub fn test_replace_tray(&self, tray: Rc<TrayController>) {
-        if let Some(old) = self.tray.borrow_mut().take() {
+        let old = self.tray.borrow_mut().take();
+        if let Some(old) = old {
             old.teardown();
         }
         tray.update_running_count(self.active_running_count.get());
@@ -1546,7 +1550,8 @@ impl Window {
     }
 
     pub fn show_toast(&self, message: &str) {
-        if let Some(previous) = self.active_toast.borrow_mut().take() {
+        let previous = self.active_toast.borrow_mut().take();
+        if let Some(previous) = previous {
             previous.dismiss();
         }
         let toast = adw::Toast::new(message);
@@ -2043,8 +2048,7 @@ impl Window {
     }
 
     fn render_tree(self: &Rc<Self>) {
-        let overview = self.overview.borrow();
-        let Some(overview) = overview.as_ref() else {
+        let Some(overview) = self.overview.borrow().clone() else {
             return;
         };
         let status = overview
@@ -2083,11 +2087,12 @@ impl Window {
             self.collapsed_workspaces.borrow()
         );
         if *self.tree_state.borrow() != mark {
-            if self.history_request_in_flight.get() || self.has_live_history_popover_for(overview) {
+            if self.history_request_in_flight.get() || self.has_live_history_popover_for(&overview)
+            {
                 self.deferred_tree_render.set(true);
             } else {
                 self.deferred_tree_render.set(false);
-                sidebar::render(self, overview);
+                sidebar::render(self, &overview);
                 *self.tree_state.borrow_mut() = mark;
             }
         }
@@ -2755,10 +2760,11 @@ impl Window {
         self: &Rc<Self>,
         workspace: WorkspaceOverview,
     ) -> Option<adw::Dialog> {
-        let choices = self.choices.borrow();
-        let choices = choices.as_ref()?;
-        let profiles = choices.profiles.clone();
-        let engines = choices.engines.clone();
+        let (profiles, engines) = {
+            let choices = self.choices.borrow();
+            let choices = choices.as_ref()?;
+            (choices.profiles.clone(), choices.engines.clone())
+        };
 
         let dialog = adw::Dialog::builder()
             .title(text(Key::NewSessionBtn))
@@ -2932,7 +2938,8 @@ impl Window {
 impl Drop for Window {
     fn drop(&mut self) {
         self.release_sleep_inhibit();
-        if let Some(tray) = self.tray.borrow_mut().take() {
+        let tray = self.tray.borrow_mut().take();
+        if let Some(tray) = tray {
             tray.teardown();
         }
         self.hold_guard.borrow_mut().take();

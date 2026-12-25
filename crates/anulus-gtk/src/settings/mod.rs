@@ -1114,13 +1114,16 @@ fn present_window(
         let poll_slot = RefCell::new(poll_source);
         let closed_cb = RefCell::new(on_closed);
         move || {
-            if let Some(source) = poll_slot.borrow_mut().take() {
+            let source = poll_slot.borrow_mut().take();
+            if let Some(source) = source {
                 source.remove();
             }
-            if let Some(ctrl) = owner.borrow_mut().take() {
+            let ctrl = owner.borrow_mut().take();
+            if let Some(ctrl) = ctrl {
                 ctrl.mark_closed();
             }
-            if let Some(cb) = closed_cb.borrow_mut().take() {
+            let cb = closed_cb.borrow_mut().take();
+            if let Some(cb) = cb {
                 cb();
             }
         }
@@ -2442,13 +2445,19 @@ impl SettingsController {
 
     fn update_selected_row_styles(&self) {
         let selected = self.selected_key.get();
-        for (&key, widgets) in self.configured_rows.borrow().iter() {
+        let rows: Vec<(u64, adw::ActionRow, gtk4::CenterBox)> = self
+            .configured_rows
+            .borrow()
+            .iter()
+            .map(|(&key, widgets)| (key, widgets.row.clone(), widgets.radio.clone()))
+            .collect();
+        for (key, row, radio) in rows {
             if selected == Some(key) {
-                widgets.row.add_css_class("settings-engine-selected");
-                widgets.radio.add_css_class("selected");
+                row.add_css_class("settings-engine-selected");
+                radio.add_css_class("selected");
             } else {
-                widgets.row.remove_css_class("settings-engine-selected");
-                widgets.radio.remove_css_class("selected");
+                row.remove_css_class("settings-engine-selected");
+                radio.remove_css_class("selected");
             }
         }
     }
@@ -3129,9 +3138,14 @@ impl SettingsController {
             return;
         };
         self.detail_group.set_title(draft.display_id());
-        if let Some(widgets) = self.configured_rows.borrow().get(&key) {
-            widgets.row.set_title(draft.display_id());
-            widgets.row.set_subtitle(&draft.subtitle());
+        let row = self
+            .configured_rows
+            .borrow()
+            .get(&key)
+            .map(|widgets| widgets.row.clone());
+        if let Some(row) = row {
+            row.set_title(draft.display_id());
+            row.set_subtitle(&draft.subtitle());
         }
     }
 
@@ -3530,7 +3544,8 @@ impl SettingsController {
                     if let Some(lbl) = hint_ref.upgrade() {
                         lbl.set_text(text(next_section.selection_hint_key()));
                     }
-                    if let Some(desc_entry) = description_entry_ref_for_name.borrow().as_ref() {
+                    let desc_entry = description_entry_ref_for_name.borrow().clone();
+                    if let Some(desc_entry) = desc_entry {
                         let placeholder = this
                             .profiles
                             .borrow()

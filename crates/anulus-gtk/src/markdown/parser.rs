@@ -227,17 +227,23 @@ pub fn parse_frontmatter(source: &str) -> (Vec<(String, String)>, &str) {
     (entries, &after_open[body_start..])
 }
 
+const MAX_YAML_LIST_DEPTH: usize = 8;
+
 fn unquote_yaml(value: &str) -> String {
+    unquote_yaml_depth(value, 0)
+}
+
+fn unquote_yaml_depth(value: &str, depth: usize) -> String {
     let trimmed = value.trim();
     if trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
             || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
     {
         trimmed[1..trimmed.len() - 1].to_owned()
-    } else if trimmed.starts_with('[') && trimmed.ends_with(']') {
+    } else if depth < MAX_YAML_LIST_DEPTH && trimmed.starts_with('[') && trimmed.ends_with(']') {
         trimmed[1..trimmed.len() - 1]
             .split(',')
-            .map(unquote_yaml)
+            .map(|part| unquote_yaml_depth(part, depth + 1))
             .filter(|part| !part.is_empty())
             .collect::<Vec<_>>()
             .join(", ")

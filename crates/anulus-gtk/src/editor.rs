@@ -371,12 +371,20 @@ impl Editor {
             self,
             move |_| {
                 let latest = this.conflict.borrow_mut().take();
-                if let (Some(latest), Some(document)) =
-                    (latest, this.document.borrow_mut().as_mut())
-                {
-                    if let DocumentContent::Text(original) = &mut document.content {
-                        *original = latest;
+                let updated = if let Some(latest) = latest {
+                    let mut doc = this.document.borrow_mut();
+                    if let Some(document) = doc.as_mut() {
+                        if let DocumentContent::Text(original) = &mut document.content {
+                            *original = latest;
+                        }
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if updated {
                     this.banner.set_visible(false);
                 }
             }
@@ -388,10 +396,11 @@ impl Editor {
                 self,
                 move |adj| {
                     let width = adj.page_size();
-                    if width > 120.0
-                        && let Some(surface) = this.surface.borrow().as_ref()
-                    {
-                        surface.relayout_to_width(width);
+                    if width > 120.0 {
+                        let surface = this.surface.borrow().clone();
+                        if let Some(surface) = surface {
+                            surface.relayout_to_width(width);
+                        }
                     }
                 }
             ));
@@ -506,16 +515,22 @@ impl Editor {
     }
 
     fn update_root_path_hint(&self) {
-        let root = self.root.borrow();
-        let Some(root_path) = root.as_deref() else {
+        let info = {
+            let root = self.root.borrow();
+            root.as_deref().map(|root_path| {
+                let home = self.home.borrow();
+                (
+                    abbreviate_home_path(root_path, &home),
+                    root_path.display().to_string(),
+                )
+            })
+        };
+        let Some((display, full)) = info else {
             self.root_bar.set_visible(false);
             self.root_path_label.set_text("");
             self.root_path_label.set_tooltip_text(None);
             return;
         };
-        let home = self.home.borrow();
-        let display = abbreviate_home_path(root_path, &home);
-        let full = root_path.display().to_string();
         self.root_path_label.set_text(&display);
         self.root_path_label.set_tooltip_text(Some(&full));
         self.root_bar.set_visible(true);
@@ -562,7 +577,8 @@ impl Editor {
                 #[weak(rename_to = this)]
                 self,
                 move |_, _| {
-                    if let Some(next) = next.borrow_mut().take() {
+                    let next = next.borrow_mut().take();
+                    if let Some(next) = next {
                         next(&this);
                     }
                 }
@@ -777,14 +793,17 @@ impl Editor {
     }
 
     fn update_header(&self) {
-        let root = self.root.borrow();
-        let document = self.document.borrow();
-        let doc_path = document.as_ref().map(|doc| doc.path.as_path());
-        let dirty = doc_path.is_some() && self.buffer.is_modified();
-        let (title, subtitle) = header_titles(root.as_deref(), doc_path, dirty);
+        let (title, subtitle, tooltip) = {
+            let root = self.root.borrow();
+            let document = self.document.borrow();
+            let doc_path = document.as_ref().map(|doc| doc.path.as_path());
+            let dirty = doc_path.is_some() && self.buffer.is_modified();
+            let (title, subtitle) = header_titles(root.as_deref(), doc_path, dirty);
+            let tooltip = doc_path.map(|path| path.to_string_lossy().into_owned());
+            (title, subtitle, tooltip)
+        };
         self.header_title.set_title(&title);
         self.header_title.set_subtitle(&subtitle);
-        let tooltip = doc_path.map(|path| path.to_string_lossy());
         self.header_title.set_tooltip_text(tooltip.as_deref());
     }
 
@@ -1086,7 +1105,8 @@ impl Editor {
         if let Some(display) = gdk::Display::default() {
             display.clipboard().set_text(&relative);
         }
-        (self.callbacks.borrow().on_toast)(Key::CopiedMessage);
+        let on_toast = self.callbacks.borrow().on_toast.clone();
+        on_toast(Key::CopiedMessage);
         relative
     }
 
@@ -1453,13 +1473,14 @@ impl Editor {
     }
 
     fn highlight(&self) {
-        if let Some(document) = self.document.borrow().as_ref() {
+        let doc_path = self.document.borrow().as_ref().map(|doc| doc.path.clone());
+        if let Some(path) = doc_path {
             let start = self.buffer.start_iter();
             let end = self.buffer.end_iter();
             for name in ["keyword", "string", "comment", "number", "heading"] {
                 self.buffer.remove_tag_by_name(name, &start, &end);
             }
-            for (token, start, end) in syntax::spans(&document.path, &self.value()) {
+            for (token, start, end) in syntax::spans(&path, &self.value()) {
                 let name = match token {
                     Token::Keyword => "keyword",
                     Token::String => "string",
@@ -1492,7 +1513,8 @@ impl Editor {
         if let Some(tag) = self.buffer.tag_table().lookup("line-flash") {
             tag.set_background(Some(if dark { "#2d425c" } else { "#ddeaff" }));
         }
-        if let Some(surface) = self.surface.borrow().as_ref() {
+        let surface = self.surface.borrow().clone();
+        if let Some(surface) = surface {
             surface.apply_theme(dark);
         }
     }

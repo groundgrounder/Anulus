@@ -298,13 +298,15 @@ impl SessionStage {
 
     pub fn apply_theme(&self) {
         let dark = adw::StyleManager::default().is_dark();
-        for view in self.sessions.borrow().values() {
+        let views: Vec<Rc<ChatSessionView>> = self.sessions.borrow().values().cloned().collect();
+        for view in views {
             view.apply_theme(dark);
         }
     }
 
     pub fn refresh_controls_display(&self) {
-        for view in self.sessions.borrow().values() {
+        let views: Vec<Rc<ChatSessionView>> = self.sessions.borrow().values().cloned().collect();
+        for view in views {
             view.refresh_controls_display();
         }
     }
@@ -367,7 +369,8 @@ impl SessionStage {
     }
 
     pub fn remove_session_view(&self, id: &str) {
-        if let Some(old) = self.sessions.borrow_mut().remove(id) {
+        let old = self.sessions.borrow_mut().remove(id);
+        if let Some(old) = old {
             let was_visible = self.stack.visible_child_name().as_deref() == Some(id);
             old.teardown_resources();
             self.stack.remove(&old.widget);
@@ -388,7 +391,8 @@ impl SessionStage {
     }
 
     pub fn evict_missing_session(&self, worker: &Worker, id: &str) {
-        if let Some(old) = self.sessions.borrow_mut().remove(id) {
+        let old = self.sessions.borrow_mut().remove(id);
+        if let Some(old) = old {
             let was_visible = self.stack.visible_child_name().as_deref() == Some(id);
             old.mark_missing_from_overview();
             if let Some((flush_id, _version, json)) = old.take_teardown_transcript_payload() {
@@ -410,27 +414,25 @@ impl SessionStage {
     }
 
     pub fn focus_session(&self, id: &str) {
-        if let Some(view) = self.sessions.borrow().get(id) {
+        let view = self.sessions.borrow().get(id).cloned();
+        if let Some(view) = view {
             view.focus_input();
         }
     }
 
     pub fn can_insert_path(&self, id: &str) -> bool {
-        self.sessions
-            .borrow()
-            .get(id)
-            .is_some_and(|view| view.can_insert_path())
+        let view = self.sessions.borrow().get(id).cloned();
+        view.is_some_and(|view| view.can_insert_path())
     }
 
     pub fn insert_path(&self, id: &str, path: &std::path::Path) -> bool {
-        self.sessions
-            .borrow()
-            .get(id)
-            .is_some_and(|view| view.insert_path(path))
+        let view = self.sessions.borrow().get(id).cloned();
+        view.is_some_and(|view| view.insert_path(path))
     }
 
     pub fn sync_overview(&self, session: &SessionOverview) {
-        if let Some(view) = self.sessions.borrow().get(&session.session_id) {
+        let view = self.sessions.borrow().get(&session.session_id).cloned();
+        if let Some(view) = view {
             view.sync_overview(session);
         }
     }
@@ -487,10 +489,12 @@ impl SessionStage {
     }
 
     pub fn teardown_after_flush(&self) {
-        for view in self.sessions.borrow().values() {
+        let views: Vec<Rc<ChatSessionView>> = std::mem::take(&mut *self.sessions.borrow_mut())
+            .into_values()
+            .collect();
+        for view in views {
             view.teardown_resources();
         }
-        self.sessions.borrow_mut().clear();
     }
 
     #[cfg(test)]

@@ -647,6 +647,7 @@ pub struct UserInputCard {
     skip_btn: gtk4::Button,
     submit_btn: gtk4::Button,
     fields: RefCell<Vec<FieldWidgets>>,
+    syncing_controls: Cell<bool>,
     submitting: Cell<bool>,
     disposition: Cell<Option<UserInputDisposition>>,
     on_submit: UserInputSubmitCallback,
@@ -799,6 +800,7 @@ impl UserInputCard {
             skip_btn: skip_btn.clone(),
             submit_btn: submit_btn.clone(),
             fields: RefCell::new(Vec::new()),
+            syncing_controls: Cell::new(false),
             submitting: Cell::new(false),
             disposition: Cell::new(None),
             on_submit,
@@ -1045,7 +1047,7 @@ impl UserInputCard {
                     #[weak(rename_to = this)]
                     self,
                     move |btn| {
-                        if this.is_locked() || !btn.is_sensitive() {
+                        if this.syncing_controls.get() || this.is_locked() || !btn.is_sensitive() {
                             return;
                         }
                         if btn.is_active() {
@@ -1053,21 +1055,25 @@ impl UserInputCard {
                                 d.bool_value = Some(true);
                             }
                             this.clear_field_error(&fid_yes);
-                        } else if this
-                            .draft
-                            .borrow()
-                            .fields
-                            .get(&fid_yes)
-                            .and_then(|d| d.bool_value)
-                            == Some(true)
-                        {
-                            if required {
-                                // Keep selection active when field is required and user clicks the active button.
-                                btn.set_active(true);
-                                return;
-                            }
-                            if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_yes) {
-                                d.bool_value = None;
+                        } else {
+                            let was_true = this
+                                .draft
+                                .borrow()
+                                .fields
+                                .get(&fid_yes)
+                                .and_then(|d| d.bool_value)
+                                == Some(true);
+                            if was_true {
+                                if required {
+                                    // Keep selection active when field is required and user clicks the active button.
+                                    this.syncing_controls.set(true);
+                                    btn.set_active(true);
+                                    this.syncing_controls.set(false);
+                                    return;
+                                }
+                                if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_yes) {
+                                    d.bool_value = None;
+                                }
                             }
                         }
                         this.sync_controls_from_draft();
@@ -1079,7 +1085,7 @@ impl UserInputCard {
                     #[weak(rename_to = this)]
                     self,
                     move |btn| {
-                        if this.is_locked() || !btn.is_sensitive() {
+                        if this.syncing_controls.get() || this.is_locked() || !btn.is_sensitive() {
                             return;
                         }
                         if btn.is_active() {
@@ -1087,20 +1093,24 @@ impl UserInputCard {
                                 d.bool_value = Some(false);
                             }
                             this.clear_field_error(&fid_no);
-                        } else if this
-                            .draft
-                            .borrow()
-                            .fields
-                            .get(&fid_no)
-                            .and_then(|d| d.bool_value)
-                            == Some(false)
-                        {
-                            if required {
-                                btn.set_active(true);
-                                return;
-                            }
-                            if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_no) {
-                                d.bool_value = None;
+                        } else {
+                            let was_false = this
+                                .draft
+                                .borrow()
+                                .fields
+                                .get(&fid_no)
+                                .and_then(|d| d.bool_value)
+                                == Some(false);
+                            if was_false {
+                                if required {
+                                    this.syncing_controls.set(true);
+                                    btn.set_active(true);
+                                    this.syncing_controls.set(false);
+                                    return;
+                                }
+                                if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid_no) {
+                                    d.bool_value = None;
+                                }
                             }
                         }
                         this.sync_controls_from_draft();
@@ -1198,74 +1208,101 @@ impl UserInputCard {
     }
 
     fn sync_controls_from_draft(&self) {
-        let draft = self.draft.borrow();
-        let fields = self.fields.borrow();
-        for fw in fields.iter() {
-            let Some(fd) = draft.fields.get(&fw.field.id) else {
-                continue;
-            };
-            match fw.field.kind {
-                UserInputFieldKind::SingleSelect => {
-                    for (idx, (btn, indicator)) in fw.single_option_buttons.iter().enumerate() {
-                        let active = !fd.using_other && fd.selected_single_index == Some(idx);
-                        set_option_selected(btn, indicator, active);
-                    }
-                    if let Some((btn, indicator)) = &fw.other_button {
-                        set_option_selected(btn, indicator, fd.using_other);
-                    }
-                    if let Some(other) = &fw.other_control {
-                        other.widget().set_visible(fd.using_other);
-                    }
-                }
-                UserInputFieldKind::MultiSelect => {
-                    for (idx, (btn, indicator)) in fw.multi_option_buttons.iter().enumerate() {
-                        let active = fd.selected_multi_indices.contains(&idx);
-                        set_option_selected(btn, indicator, active);
-                    }
-                    if let Some(constraint) = &fw.constraint_label {
-                        constraint.set_text(&multi_select_constraint_text(
-                            &fw.field,
-                            fd.selected_multi_indices.len(),
-                        ));
-                    }
-                }
-                UserInputFieldKind::Boolean => {
-                    if let Some((yes_btn, no_btn)) = &fw.bool_buttons {
-                        let want_yes = fd.bool_value == Some(true);
-                        let want_no = fd.bool_value == Some(false);
-                        if yes_btn.is_active() != want_yes {
-                            yes_btn.set_active(want_yes);
+        let draft_snapshot = self.draft.borrow().clone();
+        let mut single_updates: Vec<(gtk4::Button, gtk4::Box, bool)> = Vec::new();
+        let mut visibility_updates: Vec<(gtk4::Widget, bool)> = Vec::new();
+        let mut constraint_updates: Vec<(gtk4::Label, String)> = Vec::new();
+        let mut bool_updates: Vec<(gtk4::ToggleButton, bool)> = Vec::new();
+
+        {
+            let fields = self.fields.borrow();
+            for fw in fields.iter() {
+                let Some(fd) = draft_snapshot.fields.get(&fw.field.id) else {
+                    continue;
+                };
+                match fw.field.kind {
+                    UserInputFieldKind::SingleSelect => {
+                        for (idx, (btn, indicator)) in fw.single_option_buttons.iter().enumerate() {
+                            let active = !fd.using_other && fd.selected_single_index == Some(idx);
+                            single_updates.push((btn.clone(), indicator.clone(), active));
                         }
-                        if no_btn.is_active() != want_no {
-                            no_btn.set_active(want_no);
+                        if let Some((btn, indicator)) = &fw.other_button {
+                            single_updates.push((btn.clone(), indicator.clone(), fd.using_other));
+                        }
+                        if let Some(other) = &fw.other_control {
+                            visibility_updates.push((other.widget(), fd.using_other));
                         }
                     }
+                    UserInputFieldKind::MultiSelect => {
+                        for (idx, (btn, indicator)) in fw.multi_option_buttons.iter().enumerate() {
+                            let active = fd.selected_multi_indices.contains(&idx);
+                            single_updates.push((btn.clone(), indicator.clone(), active));
+                        }
+                        if let Some(constraint) = &fw.constraint_label {
+                            constraint_updates.push((
+                                constraint.clone(),
+                                multi_select_constraint_text(
+                                    &fw.field,
+                                    fd.selected_multi_indices.len(),
+                                ),
+                            ));
+                        }
+                    }
+                    UserInputFieldKind::Boolean => {
+                        if let Some((yes_btn, no_btn)) = &fw.bool_buttons {
+                            let want_yes = fd.bool_value == Some(true);
+                            let want_no = fd.bool_value == Some(false);
+                            bool_updates.push((yes_btn.clone(), want_yes));
+                            bool_updates.push((no_btn.clone(), want_no));
+                        }
+                    }
+                    UserInputFieldKind::Text
+                    | UserInputFieldKind::Integer
+                    | UserInputFieldKind::Number => {}
                 }
-                UserInputFieldKind::Text
-                | UserInputFieldKind::Integer
-                | UserInputFieldKind::Number => {}
             }
         }
+
+        let prev_syncing = self.syncing_controls.replace(true);
+        for (btn, indicator, active) in single_updates {
+            set_option_selected(&btn, &indicator, active);
+        }
+        for (widget, visible) in visibility_updates {
+            widget.set_visible(visible);
+        }
+        for (label, value) in constraint_updates {
+            label.set_text(&value);
+        }
+        for (btn, want_active) in bool_updates {
+            if btn.is_active() != want_active {
+                btn.set_active(want_active);
+            }
+        }
+        self.syncing_controls.set(prev_syncing);
     }
 
     fn focus_other_entry(&self, field_id: &str) {
-        for fw in self.fields.borrow().iter() {
-            if fw.field.id == field_id
-                && let Some(other) = &fw.other_control
-            {
-                other.widget().grab_focus();
-                break;
-            }
+        let target = self
+            .fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .and_then(|fw| fw.other_control.as_ref().map(TextControl::widget));
+        if let Some(widget) = target {
+            widget.grab_focus();
         }
     }
 
     fn clear_field_error(&self, field_id: &str) {
-        for fw in self.fields.borrow().iter() {
-            if fw.field.id == field_id {
-                fw.error_label.set_text("");
-                fw.error_box.set_visible(false);
-                break;
-            }
+        let target = self
+            .fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .map(|fw| (fw.error_label.clone(), fw.error_box.clone()));
+        if let Some((error_label, error_box)) = target {
+            error_label.set_text("");
+            error_box.set_visible(false);
         }
         if self.form_error_box.is_visible() {
             self.form_error_label.set_text("");
@@ -1274,13 +1311,25 @@ impl UserInputCard {
     }
 
     fn apply_validation_error(&self, error: &UserInputValidationError) {
-        for fw in self.fields.borrow().iter() {
-            if let Some(msg) = error.field_errors.get(&fw.field.id) {
-                fw.error_label.set_text(msg);
-                fw.error_box.set_visible(true);
+        let updates: Vec<(gtk4::Label, gtk4::Box, Option<String>)> = self
+            .fields
+            .borrow()
+            .iter()
+            .map(|fw| {
+                (
+                    fw.error_label.clone(),
+                    fw.error_box.clone(),
+                    error.field_errors.get(&fw.field.id).cloned(),
+                )
+            })
+            .collect();
+        for (error_label, error_box, msg) in updates {
+            if let Some(msg) = msg {
+                error_label.set_text(&msg);
+                error_box.set_visible(true);
             } else {
-                fw.error_label.set_text("");
-                fw.error_box.set_visible(false);
+                error_label.set_text("");
+                error_box.set_visible(false);
             }
         }
         if let Some(form_err) = nonblank(error.form_error.as_deref()) {
@@ -1362,10 +1411,14 @@ impl UserInputCard {
         } else {
             Key::ChatUserInputSubmitBtn
         }));
-        for fw in self.fields.borrow().iter() {
-            for widget in &fw.interactive_widgets {
-                widget.set_sensitive(enabled);
-            }
+        let widgets: Vec<gtk4::Widget> = self
+            .fields
+            .borrow()
+            .iter()
+            .flat_map(|fw| fw.interactive_widgets.iter().cloned())
+            .collect();
+        for widget in widgets {
+            widget.set_sensitive(enabled);
         }
     }
 
@@ -1414,19 +1467,30 @@ impl UserInputCard {
     /// Immediately wipes all in-memory draft values and clears every `Entry`/`PasswordEntry`.
     pub fn clear_draft_and_secrets(&self) {
         self.draft.borrow_mut().clear();
-        for fw in self.fields.borrow().iter() {
-            if let Some(control) = &fw.text_control {
-                control.clear_text();
-                control.set_sensitive(false);
+        let (controls, interactive_widgets) = {
+            let fields = self.fields.borrow();
+            let mut controls = Vec::new();
+            let mut interactive_widgets = Vec::new();
+            for fw in fields.iter() {
+                if let Some(control) = &fw.text_control {
+                    controls.push(control.clone());
+                }
+                if let Some(control) = &fw.other_control {
+                    controls.push(control.clone());
+                }
+                interactive_widgets.extend(fw.interactive_widgets.iter().cloned());
             }
-            if let Some(control) = &fw.other_control {
-                control.clear_text();
-                control.set_sensitive(false);
-            }
-            for widget in &fw.interactive_widgets {
-                widget.set_sensitive(false);
-            }
+            (controls, interactive_widgets)
+        };
+        let prev_syncing = self.syncing_controls.replace(true);
+        for control in controls {
+            control.clear_text();
+            control.set_sensitive(false);
         }
+        for widget in interactive_widgets {
+            widget.set_sensitive(false);
+        }
+        self.syncing_controls.set(prev_syncing);
     }
 
     #[cfg(test)]
@@ -1506,11 +1570,13 @@ impl UserInputCard {
 
     #[cfg(test)]
     pub fn set_field_entry_text(&self, field_id: &str, value: &str) -> bool {
-        let fields = self.fields.borrow();
-        let Some(fw) = fields.iter().find(|fw| fw.field.id == field_id) else {
-            return false;
-        };
-        let Some(control) = &fw.text_control else {
+        let control = self
+            .fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .and_then(|fw| fw.text_control.clone());
+        let Some(control) = control else {
             return false;
         };
         control.set_text(value);
@@ -1519,11 +1585,13 @@ impl UserInputCard {
 
     #[cfg(test)]
     pub fn set_other_entry_text(&self, field_id: &str, value: &str) -> bool {
-        let fields = self.fields.borrow();
-        let Some(fw) = fields.iter().find(|fw| fw.field.id == field_id) else {
-            return false;
-        };
-        let Some(control) = &fw.other_control else {
+        let control = self
+            .fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .and_then(|fw| fw.other_control.clone());
+        let Some(control) = control else {
             return false;
         };
         control.set_text(value);
@@ -1591,6 +1659,38 @@ impl UserInputCard {
             return false;
         };
         btn.set_active(true);
+        true
+    }
+
+    #[cfg(test)]
+    pub fn bool_button_states(&self, field_id: &str) -> Option<(bool, bool)> {
+        self.fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .and_then(|fw| {
+                fw.bool_buttons
+                    .as_ref()
+                    .map(|(yes, no)| (yes.is_active(), no.is_active()))
+            })
+    }
+
+    #[cfg(test)]
+    pub fn toggle_bool_button(&self, field_id: &str, yes_button: bool, active: bool) -> bool {
+        let btn = self
+            .fields
+            .borrow()
+            .iter()
+            .find(|fw| fw.field.id == field_id)
+            .and_then(|fw| {
+                fw.bool_buttons
+                    .as_ref()
+                    .map(|(yes, no)| if yes_button { yes.clone() } else { no.clone() })
+            });
+        let Some(btn) = btn else {
+            return false;
+        };
+        btn.set_active(active);
         true
     }
 
@@ -1701,7 +1801,7 @@ where
                 #[weak]
                 card,
                 move |e| {
-                    if card.is_resolved() {
+                    if card.syncing_controls.get() || card.is_resolved() {
                         return;
                     }
                     on_change(&card, e.text().to_string());
@@ -1713,7 +1813,7 @@ where
                 #[weak]
                 card,
                 move |e| {
-                    if card.is_resolved() {
+                    if card.syncing_controls.get() || card.is_resolved() {
                         return;
                     }
                     on_change(&card, e.text().to_string());

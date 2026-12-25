@@ -1352,8 +1352,10 @@ impl StatsController {
 
     fn rebuild_filter_menu(self: &Rc<Self>) {
         let range = self.selected_range.get();
-        let workspace = self.selected_workspace.borrow();
-        let host = self.selected_host.borrow();
+        let workspace = self.selected_workspace.borrow().clone();
+        let host = self.selected_host.borrow().clone();
+        let workspace_options = self.workspace_options.borrow().clone();
+        let host_options = self.host_options.borrow().clone();
         let active = range != StatsTimeRange::All || workspace.is_some() || host.is_some();
         let mut subtitle = vec![text(range.label_key())];
         subtitle.extend(workspace.as_deref());
@@ -1375,18 +1377,20 @@ impl StatsController {
             ));
         }
         let workspaces = self.append_filter_section(Key::StatsFilterWorkspaceSection);
-        for option in self.workspace_options.borrow().iter() {
+        for option in &workspace_options {
+            let selected = *option == workspace;
             workspaces.append(&self.filter_item(
                 option.as_deref().unwrap_or(text(Key::StatsAllWorkspaces)),
-                option == &*workspace,
+                selected,
                 FilterChoice::Workspace(option.clone()),
             ));
         }
         let hosts = self.append_filter_section(Key::StatsFilterHostSection);
-        for option in self.host_options.borrow().iter() {
+        for option in &host_options {
+            let selected = *option == host;
             hosts.append(&self.filter_item(
                 option.as_deref().unwrap_or(text(Key::StatsAllHosts)),
-                option == &*host,
+                selected,
                 FilterChoice::Host(option.clone()),
             ));
         }
@@ -2714,7 +2718,8 @@ impl StatsController {
 
     fn sync_runs_load_more_footer(self: &Rc<Self>, remaining: usize) {
         if remaining == 0 {
-            if let Some(footer) = self.runs_footer_box.borrow_mut().take()
+            let footer = self.runs_footer_box.borrow_mut().take();
+            if let Some(footer) = footer
                 && footer.parent().as_ref() == Some(self.runs_table_host.upcast_ref())
             {
                 self.runs_table_host.remove(&footer);
@@ -2723,7 +2728,8 @@ impl StatsController {
             return;
         }
         let label = format_runs_load_more_label(remaining);
-        if let Some(btn) = self.runs_load_more_btn.borrow().as_ref() {
+        let existing_btn = self.runs_load_more_btn.borrow().clone();
+        if let Some(btn) = existing_btn {
             btn.set_label(&label);
             return;
         }

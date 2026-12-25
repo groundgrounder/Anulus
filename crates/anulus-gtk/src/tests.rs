@@ -27241,3 +27241,105 @@ fn anl_init_01b_first_launch_setup_and_broken_config_recovery() {
         }
     });
 }
+
+#[test]
+fn yaml_frontmatter_deeply_nested_lists_do_not_overflow_stack() {
+    let depth = 10_000usize;
+    let nested = format!("{}{}{}", "[".repeat(depth), "leaf", "]".repeat(depth));
+    let doc = format!("---\ntags: {nested}\nflat: [alpha, \"beta\", 'gamma']\n---\n\nBody\n");
+    let parsed = markdown::parser::parse_document(&doc, false);
+    assert_eq!(parsed.frontmatter.len(), 2);
+    assert_eq!(parsed.frontmatter[0].0, "tags");
+    assert!(parsed.frontmatter[0].1.contains("leaf"));
+    assert!(parsed.frontmatter[0].1.starts_with('['));
+    assert_eq!(
+        parsed.frontmatter[1],
+        ("flat".into(), "alpha, beta, gamma".into())
+    );
+}
+
+#[test]
+fn xvfb_user_input_card_default_bool_and_toggle_do_not_borrow_panic() {
+    use anulus_core::agent::{
+        TurnId, UserInputAnswer, UserInputField, UserInputFieldKind, UserInputId, UserInputRequest,
+    };
+
+    run_on_test_gtk(|| {
+        let request = UserInputRequest {
+            id: UserInputId(9001),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Confirm defaults".into()),
+            fields: vec![
+                UserInputField {
+                    id: "confirm_yes".into(),
+                    header: Some("Required".into()),
+                    label: "Proceed with default true?".into(),
+                    description: None,
+                    kind: UserInputFieldKind::Boolean,
+                    required: true,
+                    is_secret: false,
+                    options: Vec::new(),
+                    allow_other: false,
+                    min_items: None,
+                    max_items: None,
+                    default_values: Vec::new(),
+                    default_bool: Some(true),
+                },
+                UserInputField {
+                    id: "confirm_no".into(),
+                    header: Some("Optional".into()),
+                    label: "Enable optional flag (default false)?".into(),
+                    description: None,
+                    kind: UserInputFieldKind::Boolean,
+                    required: false,
+                    is_secret: false,
+                    options: Vec::new(),
+                    allow_other: false,
+                    min_items: None,
+                    max_items: None,
+                    default_values: Vec::new(),
+                    default_bool: Some(false),
+                },
+            ],
+        };
+
+        let submitted: Rc<RefCell<Option<Vec<UserInputAnswer>>>> = Rc::new(RefCell::new(None));
+        let submitted_ref = submitted.clone();
+        let card = chat::user_input::UserInputCard::new(
+            &request,
+            Rc::new(move |_, answers, _| {
+                *submitted_ref.borrow_mut() = Some(answers);
+            }),
+            Rc::new(|_| {}),
+        );
+
+        assert_eq!(card.bool_button_states("confirm_yes"), Some((true, false)));
+        assert_eq!(card.bool_button_states("confirm_no"), Some((false, true)));
+
+        // Clicking active required button keeps it active without re-entrant borrow panic.
+        assert!(card.toggle_bool_button("confirm_yes", true, false));
+        assert_eq!(card.bool_button_states("confirm_yes"), Some((true, false)));
+
+        // Switching required Yes -> No and optional No -> Yes works cleanly.
+        assert!(card.click_bool("confirm_yes", false));
+        assert_eq!(card.bool_button_states("confirm_yes"), Some((false, true)));
+        assert!(card.click_bool("confirm_no", true));
+        assert_eq!(card.bool_button_states("confirm_no"), Some((true, false)));
+
+        // Optional active button can be toggled off cleanly.
+        assert!(card.toggle_bool_button("confirm_no", true, false));
+        assert_eq!(card.bool_button_states("confirm_no"), Some((false, false)));
+
+        // Submit records updated value for required field and omits unset optional field.
+        card.submit_button().emit_clicked();
+        let answers = submitted.borrow().clone().expect("submitted answers");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].field_id, "confirm_yes");
+        assert_eq!(answers[0].bool_value, Some(false));
+
+        // Clearing draft & secrets while mounted does not panic.
+        card.clear_draft_and_secrets();
+        assert!(card.draft_is_empty());
+    });
+}

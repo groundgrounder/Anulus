@@ -836,10 +836,13 @@ impl ChatSessionView {
                         move || {
                             this.resize_source.borrow_mut().take();
                             let latest = this.content_width.get();
-                            for card in this.restored_cards.borrow().iter() {
+                            let restored = this.restored_cards.borrow().clone();
+                            let turns: Vec<Rc<AssistantTurnCard>> =
+                                this.turns.borrow().values().cloned().collect();
+                            for card in restored {
                                 card.relayout_to_width(latest);
                             }
-                            for card in this.turns.borrow().values() {
+                            for card in turns {
                                 card.relayout_to_width(latest);
                             }
                         }
@@ -1660,7 +1663,9 @@ impl ChatSessionView {
                     });
                     self.sync_composer_busy();
                 }
-                for card in self.turns.borrow().values() {
+                let turns: Vec<Rc<AssistantTurnCard>> =
+                    self.turns.borrow().values().cloned().collect();
+                for card in turns {
                     if card.resolve_user_input(id, disposition, submitted_summary.as_deref()) {
                         break;
                     }
@@ -1668,7 +1673,8 @@ impl ChatSessionView {
                 self.scroll_to_bottom_if_sticky();
             }
             AgentEvent::ApprovalResolved { id, disposition } => {
-                if let Some(hidden) = self.hidden_auto_approvals.borrow_mut().remove(&id) {
+                let hidden = self.hidden_auto_approvals.borrow_mut().remove(&id);
+                if let Some(hidden) = hidden {
                     if disposition != ApprovalDisposition::Allowed {
                         self.welcome_box.set_visible(false);
                         let card = self.ensure_turn_card(hidden.turn);
@@ -1703,7 +1709,9 @@ impl ChatSessionView {
                     });
                     self.sync_composer_busy();
                 }
-                for card in self.turns.borrow().values() {
+                let turns: Vec<Rc<AssistantTurnCard>> =
+                    self.turns.borrow().values().cloned().collect();
+                for card in turns {
                     if card.resolve_approval(id, disposition) {
                         self.mark_transcript_dirty();
                         self.persist_transcript();
@@ -1822,9 +1830,8 @@ impl ChatSessionView {
     }
 
     fn ensure_turn_card(&self, turn: TurnId) -> Rc<AssistantTurnCard> {
-        let mut turns = self.turns.borrow_mut();
-        if let Some(existing) = turns.get(&turn) {
-            return existing.clone();
+        if let Some(existing) = self.turns.borrow().get(&turn).cloned() {
+            return existing;
         }
         let width = self.current_measure_width();
         let card = AssistantTurnCard::new(
@@ -1840,11 +1847,12 @@ impl ChatSessionView {
             self.on_user_input_decline.clone(),
         );
         card.set_on_rendered(self.on_card_rendered.clone());
-        self.messages_box.append(&card.widget);
-        turns.insert(turn, card.clone());
+        let widget = card.widget.clone();
+        self.turns.borrow_mut().insert(turn, card.clone());
         self.timeline
             .borrow_mut()
             .push(TimelineItem::LiveAssistant(turn));
+        self.messages_box.append(&widget);
         card
     }
 
@@ -1968,12 +1976,13 @@ impl ChatSessionView {
         }
         self.pending_approvals.borrow_mut().clear();
         self.hidden_auto_approvals.borrow_mut().clear();
-        for id in self.pending_user_inputs.borrow().keys().copied() {
-            self.resolved_user_inputs.borrow_mut().insert(id);
-        }
+        let pending_ids: Vec<UserInputId> =
+            self.pending_user_inputs.borrow().keys().copied().collect();
+        self.resolved_user_inputs.borrow_mut().extend(pending_ids);
         self.pending_user_inputs.borrow_mut().clear();
         self.pending_user_input_summaries.borrow_mut().clear();
-        for card in self.turns.borrow().values() {
+        let turns: Vec<Rc<AssistantTurnCard>> = self.turns.borrow().values().cloned().collect();
+        for card in turns {
             card.cancel_pending_user_inputs();
         }
         self.pending_permission_modes.borrow_mut().clear();
@@ -2300,22 +2309,27 @@ impl ChatSessionView {
                             }
                             if !this.is_dispatched_job.get() {
                                 let engine = this.engine.borrow().clone();
-                                let controls = this.controls.borrow();
-                                let saved_model = controls
-                                    .current_model_id
-                                    .as_deref()
-                                    .unwrap_or(model_id.as_str());
-                                let saved_thought = controls.current_thought_level_id.as_deref();
+                                let (saved_model, saved_thought, no_thoughts) = {
+                                    let controls = this.controls.borrow();
+                                    (
+                                        controls
+                                            .current_model_id
+                                            .clone()
+                                            .unwrap_or_else(|| model_id.clone()),
+                                        controls.current_thought_level_id.clone(),
+                                        controls.thought_levels.is_empty(),
+                                    )
+                                };
                                 this.ui_prefs.save_engine_model(
                                     &engine,
-                                    saved_model,
-                                    saved_thought,
-                                    controls.thought_levels.is_empty(),
+                                    &saved_model,
+                                    saved_thought.as_deref(),
+                                    no_thoughts,
                                 );
                                 this.ui_prefs.save_session_controls(
                                     &this.session_id,
-                                    Some(saved_model),
-                                    saved_thought,
+                                    Some(&saved_model),
+                                    saved_thought.as_deref(),
                                 );
                             }
                             (this.callbacks.on_toast)(text(Key::ChatSwitchedModelToast).to_owned());
@@ -2369,21 +2383,25 @@ impl ChatSessionView {
                             }
                             if !this.is_dispatched_job.get() {
                                 let engine = this.engine.borrow().clone();
-                                let controls = this.controls.borrow();
-                                let saved_level = controls
-                                    .current_thought_level_id
-                                    .as_deref()
-                                    .unwrap_or(level_id.as_str());
-                                let saved_model = controls.current_model_id.as_deref();
+                                let (saved_level, saved_model) = {
+                                    let controls = this.controls.borrow();
+                                    (
+                                        controls
+                                            .current_thought_level_id
+                                            .clone()
+                                            .unwrap_or_else(|| level_id.clone()),
+                                        controls.current_model_id.clone(),
+                                    )
+                                };
                                 this.ui_prefs.save_engine_thought(
                                     &engine,
-                                    saved_level,
-                                    saved_model,
+                                    &saved_level,
+                                    saved_model.as_deref(),
                                 );
                                 this.ui_prefs.save_session_controls(
                                     &this.session_id,
-                                    saved_model,
-                                    Some(saved_level),
+                                    saved_model.as_deref(),
+                                    Some(&saved_level),
                                 );
                             }
                             (this.callbacks.on_toast)(
@@ -2683,7 +2701,8 @@ impl ChatSessionView {
         self.pending_user_input_summaries
             .borrow_mut()
             .insert(req_id, redacted_summary);
-        for card in self.turns.borrow().values() {
+        let turns: Vec<Rc<AssistantTurnCard>> = self.turns.borrow().values().cloned().collect();
+        for card in turns {
             if card.set_user_input_submitting(req_id, true) {
                 break;
             }
@@ -2704,7 +2723,9 @@ impl ChatSessionView {
                             let localized =
                                 localize_host_error_with_filter(&error, filter.as_deref());
                             let message = localized.display_text();
-                            for card in this.turns.borrow().values() {
+                            let turns: Vec<Rc<AssistantTurnCard>> =
+                                this.turns.borrow().values().cloned().collect();
+                            for card in turns {
                                 if card.set_user_input_error(req_id, &message) {
                                     break;
                                 }
@@ -2723,7 +2744,8 @@ impl ChatSessionView {
         self.pending_user_input_summaries
             .borrow_mut()
             .remove(&req_id);
-        for card in self.turns.borrow().values() {
+        let turns: Vec<Rc<AssistantTurnCard>> = self.turns.borrow().values().cloned().collect();
+        for card in turns {
             if card.set_user_input_submitting(req_id, true) {
                 break;
             }
@@ -2741,7 +2763,9 @@ impl ChatSessionView {
                         let filter = this.worker.output_filter();
                         let localized = localize_host_error_with_filter(&error, filter.as_deref());
                         let message = localized.display_text();
-                        for card in this.turns.borrow().values() {
+                        let turns: Vec<Rc<AssistantTurnCard>> =
+                            this.turns.borrow().values().cloned().collect();
+                        for card in turns {
                             if card.set_user_input_error(req_id, &message) {
                                 break;
                             }
@@ -3001,10 +3025,12 @@ impl ChatSessionView {
         for card in self.gov_cards.borrow().iter() {
             card.apply_theme(dark);
         }
-        for card in self.restored_cards.borrow().iter() {
+        let restored = self.restored_cards.borrow().clone();
+        for card in restored {
             card.apply_theme(dark);
         }
-        for turn in self.turns.borrow().values() {
+        let turns: Vec<Rc<AssistantTurnCard>> = self.turns.borrow().values().cloned().collect();
+        for turn in turns {
             turn.apply_theme(dark);
         }
     }
@@ -3066,14 +3092,16 @@ impl ChatSessionView {
         if let Some(source) = self.scroll_confirm_source.borrow_mut().take() {
             source.remove();
         }
-        for card in self.restored_cards.borrow().iter() {
+        let restored = std::mem::take(&mut *self.restored_cards.borrow_mut());
+        let turns: Vec<Rc<AssistantTurnCard>> = std::mem::take(&mut *self.turns.borrow_mut())
+            .into_values()
+            .collect();
+        for card in restored {
             card.teardown();
         }
-        for card in self.turns.borrow().values() {
+        for card in turns {
             card.teardown();
         }
-        self.restored_cards.borrow_mut().clear();
-        self.turns.borrow_mut().clear();
         self.turn_usage.borrow_mut().clear();
         self.hidden_auto_approvals.borrow_mut().clear();
         self.pending_user_inputs.borrow_mut().clear();
