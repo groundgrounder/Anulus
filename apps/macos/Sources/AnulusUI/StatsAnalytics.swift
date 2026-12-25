@@ -424,6 +424,108 @@ public struct StatsHostSummary: Equatable, Identifiable, Sendable {
     }
 }
 
+public struct StatsIndexedRun: Sendable {
+    public let run: StatsRunInfo
+    public let parsedDate: Date?
+    public let timestamp: TimeInterval?
+    public let searchableFields: [String]
+
+    public nonisolated init(
+        run: StatsRunInfo,
+        parsedDate: Date?,
+        timestamp: TimeInterval?,
+        searchableFields: [String]
+    ) {
+        self.run = run
+        self.parsedDate = parsedDate
+        self.timestamp = timestamp
+        self.searchableFields = searchableFields
+    }
+}
+
+public struct StatsRunsSearchIndex: Sendable {
+    public let sortedEntries: [StatsIndexedRun]
+    public let parsedDatesByEventId: [String: Date]
+
+    public nonisolated init(runs: [StatsRunInfo]) {
+        var entries: [StatsIndexedRun] = []
+        entries.reserveCapacity(runs.count)
+        var dates: [String: Date] = [:]
+        dates.reserveCapacity(runs.count)
+
+        for run in runs {
+            let parsedDate = StatsAnalytics.parseTimestamp(run.ts)
+            if let parsedDate {
+                dates[run.eventId] = parsedDate
+            }
+            var fields: [String] = []
+            fields.reserveCapacity(8)
+            let rawFields: [String?] = [
+                run.taskId,
+                run.briefVersion,
+                run.workspace,
+                run.host,
+                run.profile,
+                run.model,
+                run.engine,
+                run.summary,
+            ]
+            for raw in rawFields {
+                if let value = raw, !value.isEmpty {
+                    fields.append(value.lowercased())
+                }
+            }
+            entries.append(StatsIndexedRun(
+                run: run,
+                parsedDate: parsedDate,
+                timestamp: parsedDate?.timeIntervalSince1970,
+                searchableFields: fields
+            ))
+        }
+
+        entries.sort { lhs, rhs in
+            if let left = lhs.timestamp, let right = rhs.timestamp, left != right {
+                return left > right
+            }
+            if lhs.run.ts != rhs.run.ts {
+                return lhs.run.ts > rhs.run.ts
+            }
+            return lhs.run.eventId > rhs.run.eventId
+        }
+        self.sortedEntries = entries
+        self.parsedDatesByEventId = dates
+    }
+}
+
+public struct StatsOverviewSnapshot: Equatable, Sendable {
+    public let executionSummary: StatsExecutionSummary
+    public let tokenSlices: [StatsTokenCompositionSlice]
+    public let roleSlices: [StatsRoleSlice]
+    public let outcomeSlices: [StatsOutcomeSlice]
+}
+
+public struct StatsUsageSnapshot: Equatable, Sendable {
+    public let trend: StatsUsageTrend
+    public let totalTokens: Double
+    public let hasUnroutedInteractive: Bool
+    public let families: [StatsFamilyStatsInfo]
+    public let models: [StatsModelStatsInfo]
+    public let engines: [StatsGroupStatsInfo]
+    public let profiles: [StatsGroupStatsInfo]
+    public let workspaces: [StatsGroupStatsInfo]
+}
+
+public struct StatsQualitySnapshot: Equatable, Sendable {
+    public let summary: StatsQualitySummary
+    public let matrix: StatsEfficiencyMatrix
+    public let duplicateModelNames: Set<String>
+}
+
+public struct StatsRhythmSnapshot: Equatable, Sendable {
+    public let rhythm: StatsRhythmSummary
+    public let hosts: [StatsHostSummary]
+}
+
 /// Pure, deterministic Swift analytics layer deriving all five dashboard modules
 /// directly from `StatsReportInfo` without modifying Rust FFI types.
 public enum StatsAnalytics {
@@ -1369,6 +1471,86 @@ public enum StatsAnalytics {
     }
 
     // MARK: - 5. Runs: Reverse Chronological Status & Keyword Filtering
+
+    public nonisolated static func normalizeSearchQuery(_ searchText: String) -> String {
+        searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    public nonisolated static func buildRunsSearchIndex(from runs: [StatsRunInfo]) -> StatsRunsSearchIndex {
+        StatsRunsSearchIndex(runs: runs)
+    }
+
+    public nonisolated static func filterIndexedRuns(
+        _ index: StatsRunsSearchIndex,
+        status: StatsRunStatusFilter,
+        normalizedQuery: String
+    ) -> [StatsRunInfo] {
+        var result: [StatsRunInfo] = []
+        result.reserveCapacity(index.sortedEntries.count)
+        for entry in index.sortedEntries {
+            guard matchesStatusFilter(entry.run.latestEvent, filter: status) else { continue }
+            if !normalizedQuery.isEmpty {
+                let matched = entry.searchableFields.contains { $0.contains(normalizedQuery) }
+                guard matched else { continue }
+            }
+            result.append(entry.run)
+        }
+        return result
+    }
+
+    public nonisolated static func duplicateModelNames(in points: [StatsModelEfficiencyPoint]) -> Set<String> {
+        var counts: [String: Int] = [:]
+        for point in points {
+            if let model = point.model, !model.isEmpty {
+                counts[model, default: 0] += 1
+            }
+        }
+        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
+    }
+
+    public nonisolated static func buildOverviewSnapshot(from report: StatsReportInfo) -> StatsOverviewSnapshot {
+        StatsOverviewSnapshot(
+            executionSummary: l3ExecutionSummary(from: report.runs, fallback: report.overall),
+            tokenSlices: tokenComposition(from: report.overall.tokens),
+            roleSlices: roleBreakdown(from: report.runs),
+            outcomeSlices: outcomeBreakdown(from: report.runs)
+        )
+    }
+
+    public nonisolated static func buildUsageSnapshot(
+        from report: StatsReportInfo,
+        timeZone: TimeZone = .current
+    ) -> StatsUsageSnapshot {
+        StatsUsageSnapshot(
+            trend: usageTrend(from: report.runs, timeZone: timeZone),
+            totalTokens: StatsFormatter.totalTokens(report.overall.tokens),
+            hasUnroutedInteractive: hasUnroutedInteractiveRuns(in: report.runs),
+            families: sortedBreakdownFamilies(report.byModelFamily),
+            models: sortedBreakdownModels(report.byModel),
+            engines: sortedBreakdownGroups(report.byEngine),
+            profiles: sortedBreakdownGroups(report.byProfile),
+            workspaces: sortedBreakdownGroups(report.byWorkspace)
+        )
+    }
+
+    public nonisolated static func buildQualitySnapshot(from report: StatsReportInfo) -> StatsQualitySnapshot {
+        let matrix = efficiencyMatrix(from: report)
+        return StatsQualitySnapshot(
+            summary: qualitySummary(from: report),
+            matrix: matrix,
+            duplicateModelNames: duplicateModelNames(in: matrix.points)
+        )
+    }
+
+    public nonisolated static func buildRhythmSnapshot(
+        from report: StatsReportInfo,
+        timeZone: TimeZone = .current
+    ) -> StatsRhythmSnapshot {
+        StatsRhythmSnapshot(
+            rhythm: rhythmSummary(from: report.runs, timeZone: timeZone),
+            hosts: hostDistribution(from: report.runs)
+        )
+    }
 
     public nonisolated static func matchesStatusFilter(
         _ event: EventKindInfo,

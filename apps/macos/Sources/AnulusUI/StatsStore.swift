@@ -99,11 +99,11 @@ public enum StatsFormatter {
         return L10n.string("stats.unavailable")
     }
 
-    static func cachedTokens(_ tokens: StatsTokenTotalsInfo) -> Double {
+    nonisolated static func cachedTokens(_ tokens: StatsTokenTotalsInfo) -> Double {
         (Double(tokens.cacheRead) ?? 0) + (Double(tokens.cacheWrite) ?? 0)
     }
 
-    static func totalTokens(_ tokens: StatsTokenTotalsInfo) -> Double {
+    nonisolated static func totalTokens(_ tokens: StatsTokenTotalsInfo) -> Double {
         (Double(tokens.input) ?? 0) + cachedTokens(tokens) + (Double(tokens.output) ?? 0)
     }
 
@@ -249,7 +249,12 @@ public enum StatsFormatter {
 @Observable
 @MainActor
 public final class StatsStore {
-    public var report: StatsReportInfo?
+    public var report: StatsReportInfo? {
+        didSet {
+            reportGeneration &+= 1
+            invalidateDerivedCaches()
+        }
+    }
     public var isLoading: Bool = false
     public var errorMessage: String?
     public var exportErrorMessage: String?
@@ -266,6 +271,49 @@ public final class StatsStore {
     public var runsSearchText: String = ""
     public var expandedFamilies: Set<String> = []
     public var expandedRunEventIds: Set<String> = []
+
+    public struct BreakdownDonutSnapshot: Equatable, Sendable {
+        public let tokenSlices: [StatsBreakdownSlice]
+        public let runSlices: [StatsBreakdownRunSlice]
+        public let colorIndexById: [String: Int]
+    }
+
+    private struct FilteredRunsCacheKey: Equatable {
+        let generation: UInt64
+        let status: StatsRunStatusFilter
+        let normalizedQuery: String
+    }
+
+    private struct BreakdownDonutCacheKey: Hashable {
+        let generation: UInt64
+        let tab: StatsBreakdownTab
+        let otherLabel: String
+        let unknownLabel: String
+        let interactiveLabel: String
+    }
+
+    private struct ReloadPayload: Sendable {
+        let report: StatsReportInfo
+        let overview: StatsOverviewSnapshot
+        let runsIndex: StatsRunsSearchIndex
+    }
+
+    @ObservationIgnored public private(set) var reportGeneration: UInt64 = 0
+    @ObservationIgnored private var cachedOverview: (generation: UInt64, snapshot: StatsOverviewSnapshot)?
+    @ObservationIgnored private var cachedUsage: (generation: UInt64, timeZoneID: String, snapshot: StatsUsageSnapshot)?
+    @ObservationIgnored private var cachedBreakdownDonuts: [BreakdownDonutCacheKey: BreakdownDonutSnapshot] = [:]
+    @ObservationIgnored private var cachedQuality: (generation: UInt64, snapshot: StatsQualitySnapshot)?
+    @ObservationIgnored private var cachedRhythm: (generation: UInt64, timeZoneID: String, snapshot: StatsRhythmSnapshot)?
+    @ObservationIgnored private var cachedRunsIndex: (generation: UInt64, index: StatsRunsSearchIndex)?
+    @ObservationIgnored private var cachedFilteredRuns: (key: FilteredRunsCacheKey, runs: [StatsRunInfo])?
+
+    @ObservationIgnored internal private(set) var overviewComputationCount: Int = 0
+    @ObservationIgnored internal private(set) var usageComputationCount: Int = 0
+    @ObservationIgnored internal private(set) var breakdownDonutComputationCount: Int = 0
+    @ObservationIgnored internal private(set) var qualityComputationCount: Int = 0
+    @ObservationIgnored internal private(set) var rhythmComputationCount: Int = 0
+    @ObservationIgnored internal private(set) var runsIndexBuildCount: Int = 0
+    @ObservationIgnored internal private(set) var runsFilterComputationCount: Int = 0
 
     private var didChooseInitialFamily = false
     private let host: (any AnulusHostHandleProtocol)?
@@ -287,13 +335,231 @@ public final class StatsStore {
 
     @ObservationIgnored private var lastRequest: (selection: Selection, filter: StatsFilterInput)?
     @ObservationIgnored private var reloadGeneration: UInt64 = 0
-    @ObservationIgnored private var reloadTask: Task<Result<StatsReportInfo, Error>, Never>?
+    @ObservationIgnored private var reloadTask: Task<Result<ReloadPayload, Error>, Never>?
 
     public init(host: (any AnulusHostHandleProtocol)?, knownWorkspaces: [String] = [], now: @escaping () -> Date = Date.init) {
         self.host = host
         self.knownWorkspaces = knownWorkspaces
         self.now = now
         self.availableWorkspaces = Array(Set(knownWorkspaces)).sorted()
+    }
+
+    private func invalidateDerivedCaches() {
+        cachedOverview = nil
+        cachedUsage = nil
+        cachedBreakdownDonuts.removeAll()
+        cachedQuality = nil
+        cachedRhythm = nil
+        cachedRunsIndex = nil
+        cachedFilteredRuns = nil
+    }
+
+    public func overviewSnapshot() -> StatsOverviewSnapshot? {
+        guard let report else { return nil }
+        let generation = reportGeneration
+        if let cached = cachedOverview, cached.generation == generation {
+            return cached.snapshot
+        }
+        overviewComputationCount += 1
+        let snapshot = StatsAnalytics.buildOverviewSnapshot(from: report)
+        cachedOverview = (generation, snapshot)
+        return snapshot
+    }
+
+    public func usageSnapshot(timeZone: TimeZone = .current) -> StatsUsageSnapshot? {
+        guard let report else { return nil }
+        let generation = reportGeneration
+        let tzID = timeZone.identifier
+        if let cached = cachedUsage, cached.generation == generation, cached.timeZoneID == tzID {
+            return cached.snapshot
+        }
+        usageComputationCount += 1
+        let snapshot = StatsAnalytics.buildUsageSnapshot(from: report, timeZone: timeZone)
+        cachedUsage = (generation, tzID, snapshot)
+        return snapshot
+    }
+
+    public func breakdownDonutSnapshot(
+        for tab: StatsBreakdownTab? = nil,
+        timeZone: TimeZone = .current
+    ) -> BreakdownDonutSnapshot? {
+        guard let usage = usageSnapshot(timeZone: timeZone) else { return nil }
+        let targetTab = tab ?? activeBreakdownTab
+        let otherLabel = L10n.string("stats.other")
+        let key = BreakdownDonutCacheKey(
+            generation: reportGeneration,
+            tab: targetTab,
+            otherLabel: otherLabel,
+            unknownLabel: L10n.string("stats.unknown"),
+            interactiveLabel: L10n.string("stats.profile.interactive")
+        )
+        if let cached = cachedBreakdownDonuts[key] {
+            return cached
+        }
+        breakdownDonutComputationCount += 1
+        struct ChartItem {
+            let id: String
+            let label: String
+            let tokens: Double
+            let runs: UInt64
+            let isTrial: Bool
+        }
+        func itemID(prefix: String, name: String?) -> String {
+            guard let name else { return "\(prefix)-0-" }
+            return "\(prefix)-1-\(name)"
+        }
+        let items: [ChartItem]
+        switch targetTab {
+        case .modelFamily:
+            items = usage.families.map { family in
+                ChartItem(
+                    id: itemID(prefix: "fam", name: family.name),
+                    label: StatsFormatter.displayFamily(family.name),
+                    tokens: StatsFormatter.totalTokens(family.metrics.tokens),
+                    runs: family.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        case .model:
+            items = usage.models.map { row in
+                ChartItem(
+                    id: itemID(prefix: "mod", name: row.name),
+                    label: StatsFormatter.displayOptionalName(row.name),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: row.isTrial
+                )
+            }
+        case .engine:
+            items = usage.engines.map { row in
+                ChartItem(
+                    id: itemID(prefix: "eng", name: row.name),
+                    label: StatsFormatter.displayOptionalName(row.name),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        case .profile:
+            items = usage.profiles.map { row in
+                ChartItem(
+                    id: itemID(prefix: "pro", name: row.name),
+                    label: StatsFormatter.displayProfileName(
+                        row.name,
+                        hasUnroutedInteractive: usage.hasUnroutedInteractive
+                    ),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        case .workspace:
+            items = usage.workspaces.map { row in
+                ChartItem(
+                    id: itemID(prefix: "ws", name: row.name),
+                    label: StatsFormatter.displayOptionalName(row.name),
+                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
+                    runs: row.metrics.totalRuns,
+                    isTrial: false
+                )
+            }
+        }
+        let tokenSlices = StatsAnalytics.breakdownDonutSlices(
+            from: items.map { (id: $0.id, label: $0.label, tokens: $0.tokens, isTrial: $0.isTrial) },
+            otherLabel: otherLabel
+        )
+        let runSlices = StatsAnalytics.breakdownRunDonutSlices(
+            from: items.map { (id: $0.id, label: $0.label, runs: $0.runs, tokens: $0.tokens) },
+            otherLabel: otherLabel
+        )
+        let colorOrdered = items.sorted { lhs, rhs in
+            let lhsTokens = lhs.tokens.isFinite ? lhs.tokens : 0
+            let rhsTokens = rhs.tokens.isFinite ? rhs.tokens : 0
+            if lhsTokens != rhsTokens {
+                return lhsTokens > rhsTokens
+            }
+            if lhs.runs != rhs.runs {
+                return lhs.runs > rhs.runs
+            }
+            if lhs.id != rhs.id {
+                return lhs.id < rhs.id
+            }
+            return lhs.label < rhs.label
+        }
+        var colorIndexById: [String: Int] = [:]
+        colorIndexById.reserveCapacity(colorOrdered.count)
+        for (index, item) in colorOrdered.enumerated() {
+            colorIndexById[item.id] = index
+        }
+        let snapshot = BreakdownDonutSnapshot(
+            tokenSlices: tokenSlices,
+            runSlices: runSlices,
+            colorIndexById: colorIndexById
+        )
+        cachedBreakdownDonuts[key] = snapshot
+        return snapshot
+    }
+
+    public func qualitySnapshot() -> StatsQualitySnapshot? {
+        guard let report else { return nil }
+        let generation = reportGeneration
+        if let cached = cachedQuality, cached.generation == generation {
+            return cached.snapshot
+        }
+        qualityComputationCount += 1
+        let snapshot = StatsAnalytics.buildQualitySnapshot(from: report)
+        cachedQuality = (generation, snapshot)
+        return snapshot
+    }
+
+    public func rhythmSnapshot(timeZone: TimeZone = .current) -> StatsRhythmSnapshot? {
+        guard let report else { return nil }
+        let generation = reportGeneration
+        let tzID = timeZone.identifier
+        if let cached = cachedRhythm, cached.generation == generation, cached.timeZoneID == tzID {
+            return cached.snapshot
+        }
+        rhythmComputationCount += 1
+        let snapshot = StatsAnalytics.buildRhythmSnapshot(from: report, timeZone: timeZone)
+        cachedRhythm = (generation, tzID, snapshot)
+        return snapshot
+    }
+
+    public func runsSearchIndex() -> StatsRunsSearchIndex? {
+        guard let report else { return nil }
+        let generation = reportGeneration
+        if let cached = cachedRunsIndex, cached.generation == generation {
+            return cached.index
+        }
+        runsIndexBuildCount += 1
+        let index = StatsAnalytics.buildRunsSearchIndex(from: report.runs)
+        cachedRunsIndex = (generation, index)
+        return index
+    }
+
+    public func filteredRunsSnapshot() -> [StatsRunInfo] {
+        guard let index = runsSearchIndex() else { return [] }
+        let normalizedQuery = StatsAnalytics.normalizeSearchQuery(runsSearchText)
+        let key = FilteredRunsCacheKey(
+            generation: reportGeneration,
+            status: runsStatusFilter,
+            normalizedQuery: normalizedQuery
+        )
+        if let cached = cachedFilteredRuns, cached.key == key {
+            return cached.runs
+        }
+        runsFilterComputationCount += 1
+        let filtered = StatsAnalytics.filterIndexedRuns(
+            index,
+            status: runsStatusFilter,
+            normalizedQuery: normalizedQuery
+        )
+        cachedFilteredRuns = (key, filtered)
+        return filtered
+    }
+
+    public func parsedTimestamp(forEventId eventId: String) -> Date? {
+        runsSearchIndex()?.parsedDatesByEventId[eventId]
     }
 
     public func reload() async {
@@ -307,10 +573,14 @@ public final class StatsStore {
         let filter = requestSelection.filter(now: now)
         lastRequest = (requestSelection, filter)
 
-        let task = Task.detached(priority: .userInitiated) { () -> Result<StatsReportInfo, Error> in
+        let task = Task.detached(priority: .userInitiated) { () -> Result<ReloadPayload, Error> in
             do {
                 try Task.checkCancellation()
-                return .success(try host.statsReportFiltered(filter: filter))
+                let loaded = try host.statsReportFiltered(filter: filter)
+                try Task.checkCancellation()
+                let overview = StatsAnalytics.buildOverviewSnapshot(from: loaded)
+                let runsIndex = StatsAnalytics.buildRunsSearchIndex(from: loaded.runs)
+                return .success(ReloadPayload(report: loaded, overview: overview, runsIndex: runsIndex))
             } catch {
                 return .failure(error)
             }
@@ -323,11 +593,14 @@ public final class StatsStore {
         isLoading = false
         guard selection == requestSelection else { return }
         switch result {
-        case let .success(loaded):
-            report = loaded
+        case let .success(payload):
+            report = payload.report
+            let currentGeneration = reportGeneration
+            cachedOverview = (currentGeneration, payload.overview)
+            cachedRunsIndex = (currentGeneration, payload.runsIndex)
             reportTimeRange = requestSelection.range
-            mergeFilterOptions(from: loaded)
-            if !didChooseInitialFamily, let first = loaded.byModelFamily.first {
+            mergeFilterOptions(from: payload.report)
+            if !didChooseInitialFamily, let first = payload.report.byModelFamily.first {
                 expandedFamilies.insert(first.name)
                 didChooseInitialFamily = true
             }
@@ -399,6 +672,10 @@ public final class StatsStore {
 
     /// Atomically writes generated export content to the chosen destination URL (decoupled from `NSSavePanel`).
     public nonisolated func writeExport(_ content: String, to url: URL) throws {
+        try Self.writeExportFile(content, to: url)
+    }
+
+    private nonisolated static func writeExportFile(_ content: String, to url: URL) throws {
         try Data(content.utf8).write(to: url, options: .atomic)
     }
 
@@ -407,7 +684,9 @@ public final class StatsStore {
         exportErrorMessage = nil
         do {
             let content = try await generateExportContent(format: format)
-            try writeExport(content, to: destination)
+            try await Task.detached(priority: .userInitiated) {
+                try Self.writeExportFile(content, to: destination)
+            }.value
             return true
         } catch {
             exportErrorMessage = L10n.string("stats.error.export")

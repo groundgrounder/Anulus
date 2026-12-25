@@ -127,20 +127,50 @@ private struct QualityBarSegment: Identifiable {
     let count: Int
 }
 
-private struct BreakdownData {
-    let families: [StatsFamilyStatsInfo]
-    let models: [StatsModelStatsInfo]
-    let engines: [StatsGroupStatsInfo]
-    let profiles: [StatsGroupStatsInfo]
-    let workspaces: [StatsGroupStatsInfo]
+private struct ResponsiveDonutMetrics: Equatable {
+    let compact: Bool
+    let donutSize: CGFloat
+
+    static let `default` = ResponsiveDonutMetrics(compact: false, donutSize: 148)
+
+    static func resolve(rowWidth: CGFloat) -> ResponsiveDonutMetrics {
+        guard rowWidth.isFinite, rowWidth > 0 else { return .default }
+        let detailWidth = rowWidth + 36
+        let compact = detailWidth < 760
+        if detailWidth <= 680 {
+            return ResponsiveDonutMetrics(compact: true, donutSize: 104)
+        }
+        if detailWidth >= 840 {
+            return ResponsiveDonutMetrics(compact: false, donutSize: 148)
+        }
+        let snapped = (detailWidth / 8.0).rounded() * 8.0
+        let t = min(max((snapped - 680.0) / (840.0 - 680.0), 0.0), 1.0)
+        return ResponsiveDonutMetrics(compact: compact, donutSize: (104.0 + (148.0 - 104.0) * t).rounded())
+    }
 }
 
-private struct BreakdownChartItem {
-    let id: String
-    let label: String
-    let tokens: Double
-    let runs: UInt64
-    let isTrial: Bool
+/// Scoped geometry container for two-column donut rows so window resizing only updates
+/// on layout breakpoint crossings or >= 8pt steps without invalidating the whole stats window.
+private struct ResponsiveDonutRow<Content: View>: View {
+    @State private var metrics: ResponsiveDonutMetrics = .default
+    let content: (ResponsiveDonutMetrics) -> Content
+
+    init(@ViewBuilder content: @escaping (ResponsiveDonutMetrics) -> Content) {
+        self.content = content
+    }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 14) {
+            content(metrics)
+        }
+        .onGeometryChange(for: ResponsiveDonutMetrics.self) { proxy in
+            ResponsiveDonutMetrics.resolve(rowWidth: proxy.size.width)
+        } action: { next in
+            if metrics != next {
+                metrics = next
+            }
+        }
+    }
 }
 
 /// Semantic value tinting for borderless dashboard KPI primary figures.
@@ -247,7 +277,6 @@ public struct StatsView: View {
     @Environment(\.anulusReduceTransparencyOverride) private var reduceTransparencyOverride
     @Bindable var model: StatsStore
     let autoLoad: Bool
-    @State private var detailWidth: CGFloat = 0
 
     public init(
         model: StatsStore,
@@ -281,20 +310,12 @@ public struct StatsView: View {
     }
 
     private var subtleFill: Color {
-        let reinforced = increasedContrast || reduceTransparency
+        if reduceTransparency {
+            return ChromePalette.codeSurface(dark: dark, increasedContrast: increasedContrast, reduceTransparency: true)
+        }
         return dark
-            ? Color.white.opacity(reinforced ? 0.08 : 0.04)
-            : Color.black.opacity(reinforced ? 0.045 : 0.022)
-    }
-
-    private var isCompactOverview: Bool {
-        detailWidth > 0 && detailWidth < 760
-    }
-
-    private var tokenDonutSize: CGFloat {
-        guard detailWidth > 0 else { return 148 }
-        let t = min(max((detailWidth - 680) / (840 - 680), 0), 1)
-        return (104 + (148 - 104) * t).rounded()
+            ? Color.white.opacity(increasedContrast ? 0.08 : 0.04)
+            : Color.black.opacity(increasedContrast ? 0.045 : 0.022)
     }
 
     public var body: some View {
@@ -308,11 +329,6 @@ public struct StatsView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width in
-            if abs(width - detailWidth) >= 0.5 {
-                detailWidth = width
-            }
-        }
         .task {
             if autoLoad {
                 await model.reload()
@@ -346,7 +362,11 @@ public struct StatsView: View {
         .background(ChromePalette.danger(dark: dark).opacity(dark ? 0.16 : 0.08))
         .overlay(alignment: .bottom) {
             Rectangle()
-                .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                .fill(ChromePalette.subtleDivider(
+                    dark: dark,
+                    increasedContrast: increasedContrast,
+                    reduceTransparency: reduceTransparency
+                ))
                 .frame(height: hairline)
         }
         .accessibilityIdentifier("stats-export-error-banner")
@@ -402,21 +422,19 @@ public struct StatsView: View {
     // MARK: - Module 1: Overview
 
     private func overviewModule(_ report: StatsReportInfo) -> some View {
-        let tokenSlices = StatsAnalytics.tokenComposition(from: report.overall.tokens)
-        let roleSlices = StatsAnalytics.roleBreakdown(from: report.runs)
-        let outcomeSlices = StatsAnalytics.outcomeBreakdown(from: report.runs)
+        let snapshot = model.overviewSnapshot() ?? StatsAnalytics.buildOverviewSnapshot(from: report)
 
         return VStack(alignment: .leading, spacing: 16) {
-            overviewKpiRow(report.overall, runs: report.runs)
+            overviewKpiRow(report.overall, execution: snapshot.executionSummary)
 
-            HStack(alignment: .top, spacing: 14) {
-                tokenCompositionCard(tokenSlices)
+            ResponsiveDonutRow { metrics in
+                tokenCompositionCard(snapshot.tokenSlices, metrics: metrics)
                     .frame(maxWidth: .infinity)
-                roleShareCard(roleSlices)
+                roleShareCard(snapshot.roleSlices, metrics: metrics)
                     .frame(maxWidth: .infinity)
             }
 
-            outcomeDistributionCard(outcomeSlices)
+            outcomeDistributionCard(snapshot.outcomeSlices)
         }
     }
 
@@ -427,6 +445,13 @@ public struct StatsView: View {
         runs: [StatsRunInfo] = []
     ) -> [StatsKpiItem] {
         let execution = StatsAnalytics.l3ExecutionSummary(from: runs, fallback: metrics)
+        return overviewKpiItems(for: metrics, execution: execution)
+    }
+
+    private static func overviewKpiItems(
+        for metrics: StatsMetricsInfo,
+        execution: StatsExecutionSummary
+    ) -> [StatsKpiItem] {
         let passRate = StatsFormatter.firstPassRate(passed: metrics.verifyPassed, rework: metrics.verifyRework)
         let passTone: StatsKpiTone = {
             guard let passRate else { return .secondary }
@@ -584,16 +609,19 @@ public struct StatsView: View {
         ]
     }
 
-    private func overviewKpiRow(_ metrics: StatsMetricsInfo, runs: [StatsRunInfo]) -> some View {
-        kpiStrip(Self.overviewKpiItems(for: metrics, runs: runs))
+    private func overviewKpiRow(_ metrics: StatsMetricsInfo, execution: StatsExecutionSummary) -> some View {
+        kpiStrip(Self.overviewKpiItems(for: metrics, execution: execution))
     }
 
-    private func tokenCompositionCard(_ slices: [StatsTokenCompositionSlice]) -> some View {
+    private func tokenCompositionCard(
+        _ slices: [StatsTokenCompositionSlice],
+        metrics: ResponsiveDonutMetrics
+    ) -> some View {
         let nonZero = slices.filter { $0.tokens > 0 }
         let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
         let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = isCompactOverview
-        let donutSize = tokenDonutSize
+        let compact = metrics.compact
+        let donutSize = metrics.donutSize
         return chartCard(title: L10n.string("stats.section.token_composition")) {
             if nonZero.isEmpty {
                 emptyChartPlaceholder
@@ -652,12 +680,15 @@ public struct StatsView: View {
         }
     }
 
-    private func roleShareCard(_ slices: [StatsRoleSlice]) -> some View {
+    private func roleShareCard(
+        _ slices: [StatsRoleSlice],
+        metrics: ResponsiveDonutMetrics
+    ) -> some View {
         let nonZero = slices.filter { $0.tokens > 0 }
         let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
         let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = isCompactOverview
-        let donutSize = tokenDonutSize
+        let compact = metrics.compact
+        let donutSize = metrics.donutSize
         return chartCard(title: L10n.string("stats.section.role_share")) {
             if nonZero.isEmpty {
                 emptyChartPlaceholder
@@ -774,10 +805,10 @@ public struct StatsView: View {
     // MARK: - Module 2: Usage
 
     private func usageModule(_ report: StatsReportInfo) -> some View {
-        let trend = StatsAnalytics.usageTrend(from: report.runs)
+        let usage = model.usageSnapshot() ?? StatsAnalytics.buildUsageSnapshot(from: report)
         return VStack(alignment: .leading, spacing: 16) {
-            usageTrendCard(trend)
-            breakdownSection(report)
+            usageTrendCard(usage.trend)
+            breakdownSection(report, usage: usage)
         }
     }
 
@@ -818,7 +849,11 @@ public struct StatsView: View {
                 .chartXAxis {
                     AxisMarks(values: .automatic(desiredCount: min(trend.points.count, 7))) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                            .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                            .foregroundStyle(ChromePalette.subtleDivider(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
                         if let date = value.as(Date.self) {
                             AxisValueLabel {
                                 Text(Self.shortMonthDay(date))
@@ -831,7 +866,11 @@ public struct StatsView: View {
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                            .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                            .foregroundStyle(ChromePalette.subtleDivider(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
                         if let num = value.as(Double.self) {
                             AxisValueLabel {
                                 Text(metric == .tokens
@@ -849,110 +888,6 @@ public struct StatsView: View {
         }
     }
 
-    private func breakdownChartID(prefix: String, name: String?) -> String {
-        guard let name else { return "\(prefix)-0-" }
-        return "\(prefix)-1-\(name)"
-    }
-
-    private func breakdownChartItems(
-        from data: BreakdownData,
-        hasUnroutedInteractive: Bool
-    ) -> [BreakdownChartItem] {
-        switch model.activeBreakdownTab {
-        case .modelFamily:
-            return data.families.map { family in
-                BreakdownChartItem(
-                    id: breakdownChartID(prefix: "fam", name: family.name),
-                    label: StatsFormatter.displayFamily(family.name),
-                    tokens: StatsFormatter.totalTokens(family.metrics.tokens),
-                    runs: family.metrics.totalRuns,
-                    isTrial: false
-                )
-            }
-        case .model:
-            return data.models.map { row in
-                BreakdownChartItem(
-                    id: breakdownChartID(prefix: "mod", name: row.name),
-                    label: StatsFormatter.displayOptionalName(row.name),
-                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: row.isTrial
-                )
-            }
-        case .engine:
-            return data.engines.map { row in
-                BreakdownChartItem(
-                    id: breakdownChartID(prefix: "eng", name: row.name),
-                    label: StatsFormatter.displayOptionalName(row.name),
-                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: false
-                )
-            }
-        case .profile:
-            return data.profiles.map { row in
-                BreakdownChartItem(
-                    id: breakdownChartID(prefix: "pro", name: row.name),
-                    label: StatsFormatter.displayProfileName(
-                        row.name,
-                        hasUnroutedInteractive: hasUnroutedInteractive
-                    ),
-                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: false
-                )
-            }
-        case .workspace:
-            return data.workspaces.map { row in
-                BreakdownChartItem(
-                    id: breakdownChartID(prefix: "ws", name: row.name),
-                    label: StatsFormatter.displayOptionalName(row.name),
-                    tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: false
-                )
-            }
-        }
-    }
-
-    private func breakdownDonutData(
-        from items: [BreakdownChartItem]
-    ) -> (
-        tokenSlices: [StatsBreakdownSlice],
-        runSlices: [StatsBreakdownRunSlice],
-        colorIndexById: [String: Int]
-    ) {
-        let otherLabel = L10n.string("stats.other")
-        let tokenSlices = StatsAnalytics.breakdownDonutSlices(
-            from: items.map { (id: $0.id, label: $0.label, tokens: $0.tokens, isTrial: $0.isTrial) },
-            otherLabel: otherLabel
-        )
-        let runSlices = StatsAnalytics.breakdownRunDonutSlices(
-            from: items.map { (id: $0.id, label: $0.label, runs: $0.runs, tokens: $0.tokens) },
-            otherLabel: otherLabel
-        )
-        let colorOrdered = items.sorted { lhs, rhs in
-            let lhsTokens = lhs.tokens.isFinite ? lhs.tokens : 0
-            let rhsTokens = rhs.tokens.isFinite ? rhs.tokens : 0
-            if lhsTokens != rhsTokens {
-                return lhsTokens > rhsTokens
-            }
-            if lhs.runs != rhs.runs {
-                return lhs.runs > rhs.runs
-            }
-            if lhs.id != rhs.id {
-                return lhs.id < rhs.id
-            }
-            return lhs.label < rhs.label
-        }
-        var colorIndexById: [String: Int] = [:]
-        colorIndexById.reserveCapacity(colorOrdered.count)
-        for (index, item) in colorOrdered.enumerated() {
-            colorIndexById[item.id] = index
-        }
-        return (tokenSlices, runSlices, colorIndexById)
-    }
-
     private func breakdownSliceColor(
         id: String,
         isOther: Bool,
@@ -965,13 +900,14 @@ public struct StatsView: View {
 
     private func breakdownTokenShareCard(
         _ slices: [StatsBreakdownSlice],
-        colorIndexById: [String: Int]
+        colorIndexById: [String: Int],
+        metrics: ResponsiveDonutMetrics
     ) -> some View {
         let nonZero = slices.filter { $0.tokens > 0 }
         let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
         let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = isCompactOverview
-        let donutSize = tokenDonutSize
+        let compact = metrics.compact
+        let donutSize = metrics.donutSize
 
         return chartCard(title: L10n.string("stats.column.token_share")) {
             if nonZero.isEmpty {
@@ -1050,13 +986,14 @@ public struct StatsView: View {
 
     private func breakdownRunShareCard(
         _ slices: [StatsBreakdownRunSlice],
-        colorIndexById: [String: Int]
+        colorIndexById: [String: Int],
+        metrics: ResponsiveDonutMetrics
     ) -> some View {
         let nonZero = slices.filter { $0.runs > 0 }
         let minVisualShare = nonZero.count > 1 ? min(0.03, 0.5 / Double(nonZero.count)) : 1.0
         let angularInset: CGFloat = nonZero.count > 1 ? 1.0 : 0
-        let compact = isCompactOverview
-        let donutSize = tokenDonutSize
+        let compact = metrics.compact
+        let donutSize = metrics.donutSize
 
         return chartCard(title: L10n.string("stats.section.run_share")) {
             if nonZero.isEmpty {
@@ -1133,18 +1070,10 @@ public struct StatsView: View {
         }
     }
 
-    private func breakdownSection(_ report: StatsReportInfo) -> some View {
-        let totalTokens = StatsFormatter.totalTokens(report.overall.tokens)
-        let hasUnroutedInteractive = StatsAnalytics.hasUnroutedInteractiveRuns(in: report.runs)
-        let data = BreakdownData(
-            families: StatsAnalytics.sortedBreakdownFamilies(report.byModelFamily),
-            models: StatsAnalytics.sortedBreakdownModels(report.byModel),
-            engines: StatsAnalytics.sortedBreakdownGroups(report.byEngine),
-            profiles: StatsAnalytics.sortedBreakdownGroups(report.byProfile),
-            workspaces: StatsAnalytics.sortedBreakdownGroups(report.byWorkspace)
-        )
-        let chartItems = breakdownChartItems(from: data, hasUnroutedInteractive: hasUnroutedInteractive)
-        let donut = breakdownDonutData(from: chartItems)
+    private func breakdownSection(_ report: StatsReportInfo, usage: StatsUsageSnapshot) -> some View {
+        let totalTokens = usage.totalTokens
+        let hasUnroutedInteractive = usage.hasUnroutedInteractive
+        let donut = model.breakdownDonutSnapshot(for: model.activeBreakdownTab)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -1163,16 +1092,18 @@ public struct StatsView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
 
-            if !donut.tokenSlices.isEmpty || !donut.runSlices.isEmpty {
-                HStack(alignment: .top, spacing: 14) {
+            if let donut, (!donut.tokenSlices.isEmpty || !donut.runSlices.isEmpty) {
+                ResponsiveDonutRow { metrics in
                     breakdownTokenShareCard(
                         donut.tokenSlices,
-                        colorIndexById: donut.colorIndexById
+                        colorIndexById: donut.colorIndexById,
+                        metrics: metrics
                     )
                     .frame(maxWidth: .infinity)
                     breakdownRunShareCard(
                         donut.runSlices,
-                        colorIndexById: donut.colorIndexById
+                        colorIndexById: donut.colorIndexById,
+                        metrics: metrics
                     )
                     .frame(maxWidth: .infinity)
                 }
@@ -1185,23 +1116,23 @@ public struct StatsView: View {
                 } else {
                     switch model.activeBreakdownTab {
                     case .modelFamily:
-                        ForEach(Array(data.families.enumerated()), id: \.offset) { _, family in
+                        ForEach(Array(usage.families.enumerated()), id: \.offset) { _, family in
                             familyRows(family, totalTokens: totalTokens)
                         }
                     case .model:
-                        ForEach(Array(data.models.enumerated()), id: \.offset) { _, row in
+                        ForEach(Array(usage.models.enumerated()), id: \.offset) { _, row in
                             modelRow(row, totalTokens: totalTokens)
                         }
                     case .engine:
-                        groupRows(data.engines, totalTokens: totalTokens)
+                        groupRows(usage.engines, totalTokens: totalTokens)
                     case .profile:
                         groupRows(
-                            data.profiles,
+                            usage.profiles,
                             totalTokens: totalTokens,
                             hasUnroutedInteractive: hasUnroutedInteractive
                         )
                     case .workspace:
-                        groupRows(data.workspaces, totalTokens: totalTokens)
+                        groupRows(usage.workspaces, totalTokens: totalTokens)
                     }
                 }
             }
@@ -1361,25 +1292,26 @@ public struct StatsView: View {
     // MARK: - Module 3: Quality
 
     private func qualityModule(_ report: StatsReportInfo) -> some View {
-        let summary = StatsAnalytics.qualitySummary(from: report)
-        let matrix = StatsAnalytics.efficiencyMatrix(from: report)
+        let quality = model.qualitySnapshot() ?? StatsAnalytics.buildQualitySnapshot(from: report)
 
         return VStack(alignment: .leading, spacing: 16) {
-            kpiStrip(Self.qualityKpiItems(for: summary))
+            kpiStrip(Self.qualityKpiItems(for: quality.summary))
 
             HStack(alignment: .top, spacing: 14) {
-                l3AttributionChartCard(matrix.points)
+                l3AttributionChartCard(quality.matrix.points, duplicateModels: quality.duplicateModelNames)
                     .frame(maxWidth: .infinity)
-                efficiencyQuadrantCard(matrix)
+                efficiencyQuadrantCard(quality.matrix, duplicateModels: quality.duplicateModelNames)
                     .frame(maxWidth: .infinity)
             }
 
-            modelComparisonTable(matrix.points)
+            modelComparisonTable(quality.matrix.points, duplicateModels: quality.duplicateModelNames)
         }
     }
 
-    private func l3AttributionChartCard(_ points: [StatsModelEfficiencyPoint]) -> some View {
-        let duplicateModels = duplicateModelNames(in: points)
+    private func l3AttributionChartCard(
+        _ points: [StatsModelEfficiencyPoint],
+        duplicateModels: Set<String>
+    ) -> some View {
         let segments: [QualityBarSegment] = points.flatMap { point -> [QualityBarSegment] in
             let label = pointDisplayName(point, duplicateModels: duplicateModels)
             let specRework = point.verifyRework >= point.techBug ? Int(point.verifyRework - point.techBug) : 0
@@ -1406,7 +1338,11 @@ public struct StatsView: View {
                     .chartXAxis {
                         AxisMarks(values: .automatic(desiredCount: 4)) { _ in
                             AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                                .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                .foregroundStyle(ChromePalette.subtleDivider(
+                                    dark: dark,
+                                    increasedContrast: increasedContrast,
+                                    reduceTransparency: reduceTransparency
+                                ))
                             AxisValueLabel()
                                 .font(.system(size: 10.5).monospacedDigit())
                         }
@@ -1437,7 +1373,10 @@ public struct StatsView: View {
         max(0, domainMax - durationSec)
     }
 
-    private func efficiencyQuadrantCard(_ matrix: StatsEfficiencyMatrix) -> some View {
+    private func efficiencyQuadrantCard(
+        _ matrix: StatsEfficiencyMatrix,
+        duplicateModels: Set<String>
+    ) -> some View {
         let plotted = matrix.plottedPoints
         let xDomainMax = Self.efficiencyChartDomainMax(for: plotted.compactMap(\.medianDurationSec))
         let xTicks = [0, xDomainMax / 3, 2 * xDomainMax / 3, xDomainMax]
@@ -1456,12 +1395,20 @@ public struct StatsView: View {
                                     Self.efficiencyPlottedX(durationSec: refDuration, domainMax: xDomainMax)
                                 ))
                                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                                    .foregroundStyle(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
+                                    .foregroundStyle(ChromePalette.guideLine(
+                                        dark: dark,
+                                        increasedContrast: increasedContrast,
+                                        reduceTransparency: reduceTransparency
+                                    ))
                             }
                             if let refPass = matrix.medianFirstPassReference {
                                 RuleMark(y: .value(L10n.string("stats.axis.first_pass"), refPass * 100))
                                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 4]))
-                                    .foregroundStyle(ChromePalette.guideLine(dark: dark, increasedContrast: increasedContrast))
+                                    .foregroundStyle(ChromePalette.guideLine(
+                                        dark: dark,
+                                        increasedContrast: increasedContrast,
+                                        reduceTransparency: reduceTransparency
+                                    ))
                             }
                             ForEach(Array(plotted.enumerated()), id: \.element.id) { index, point in
                                 if let dur = point.medianDurationSec {
@@ -1484,7 +1431,11 @@ public struct StatsView: View {
                         .chartXAxis {
                             AxisMarks(values: xTicks) { value in
                                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                                    .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                    .foregroundStyle(ChromePalette.subtleDivider(
+                                        dark: dark,
+                                        increasedContrast: increasedContrast,
+                                        reduceTransparency: reduceTransparency
+                                    ))
                                 if let plottedX = value.as(Double.self) {
                                     let anchor: UnitPoint = switch value.index {
                                     case 0: .topLeading
@@ -1502,7 +1453,11 @@ public struct StatsView: View {
                         .chartYAxis {
                             AxisMarks(position: .leading, values: [0, 25, 50, 75, 100]) { value in
                                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                                    .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                                    .foregroundStyle(ChromePalette.subtleDivider(
+                                        dark: dark,
+                                        increasedContrast: increasedContrast,
+                                        reduceTransparency: reduceTransparency
+                                    ))
                                 if let pct = value.as(Double.self) {
                                     AxisValueLabel {
                                         Text(String(format: "%.0f%%", pct))
@@ -1534,7 +1489,6 @@ public struct StatsView: View {
                     }
                     .frame(height: 174)
 
-                    let duplicateModels = duplicateModelNames(in: matrix.points)
                     LazyVGrid(
                         columns: [GridItem(.adaptive(minimum: 108), spacing: 8, alignment: .leading)],
                         alignment: .leading,
@@ -1559,7 +1513,10 @@ public struct StatsView: View {
             .lineLimit(1)
     }
 
-    private func modelComparisonTable(_ points: [StatsModelEfficiencyPoint]) -> some View {
+    private func modelComparisonTable(
+        _ points: [StatsModelEfficiencyPoint],
+        duplicateModels: Set<String>
+    ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             sectionTitle(L10n.string("stats.section.model_comparison"))
             table {
@@ -1577,7 +1534,6 @@ public struct StatsView: View {
                 if points.isEmpty {
                     emptyCardRow
                 } else {
-                    let duplicateModels = duplicateModelNames(in: points)
                     ForEach(points) { point in
                         rowDivider
                         comparisonColumns(
@@ -1636,8 +1592,9 @@ public struct StatsView: View {
     // MARK: - Module 4: Rhythm
 
     private func rhythmModule(_ report: StatsReportInfo) -> some View {
-        let rhythm = StatsAnalytics.rhythmSummary(from: report.runs)
-        let hosts = StatsAnalytics.hostDistribution(from: report.runs)
+        let snapshot = model.rhythmSnapshot() ?? StatsAnalytics.buildRhythmSnapshot(from: report)
+        let rhythm = snapshot.rhythm
+        let hosts = snapshot.hosts
 
         return VStack(alignment: .leading, spacing: 16) {
             kpiStrip(Self.rhythmKpiItems(for: rhythm))
@@ -1688,7 +1645,11 @@ public struct StatsView: View {
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { _ in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                            .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                            .foregroundStyle(ChromePalette.subtleDivider(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
                         AxisValueLabel()
                             .font(.system(size: 10.5).monospacedDigit())
                     }
@@ -1722,7 +1683,11 @@ public struct StatsView: View {
                 .chartYAxis {
                     AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { _ in
                         AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                            .foregroundStyle(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+                            .foregroundStyle(ChromePalette.subtleDivider(
+                                dark: dark,
+                                increasedContrast: increasedContrast,
+                                reduceTransparency: reduceTransparency
+                            ))
                         AxisValueLabel()
                             .font(.system(size: 10.5).monospacedDigit())
                     }
@@ -1824,11 +1789,7 @@ public struct StatsView: View {
     // MARK: - Module 5: Runs
 
     private func runsModule(_ report: StatsReportInfo) -> some View {
-        let filtered = StatsAnalytics.filteredRuns(
-            from: report.runs,
-            status: model.runsStatusFilter,
-            searchText: model.runsSearchText
-        )
+        let filtered = model.filteredRunsSnapshot()
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
@@ -1942,7 +1903,7 @@ public struct StatsView: View {
                 }
             }
             .frame(width: 10),
-            time: Text(Self.shortTimestamp(run.ts))
+            time: Text(Self.shortTimestamp(run.ts, cachedDate: model.parsedTimestamp(forEventId: run.eventId)))
                 .foregroundStyle(.secondary)
                 .monospacedDigit(),
             task: HStack(spacing: 4) {
@@ -2153,7 +2114,11 @@ public struct StatsView: View {
             ProgressView(value: min(max(fraction, 0), 1))
                 .progressViewStyle(StatsProgressStyle(
                     tint: tint,
-                    track: ChromePalette.inputSlot(dark: dark, increasedContrast: increasedContrast)
+                    track: ChromePalette.inputSlot(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    )
                 ))
                 .accessibilityLabel(StatsFormatter.formatPercent(fraction))
             Text(label)
@@ -2169,8 +2134,12 @@ public struct StatsView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background {
-                Capsule().fill(tint?.opacity(increasedContrast ? 0.22 : 0.13)
-                    ?? ChromePalette.badgeFill(dark: dark, increasedContrast: increasedContrast))
+                Capsule().fill(tint?.opacity((increasedContrast || reduceTransparency) ? 0.22 : 0.13)
+                    ?? ChromePalette.badgeFill(
+                        dark: dark,
+                        increasedContrast: increasedContrast,
+                        reduceTransparency: reduceTransparency
+                    ))
             }
     }
 
@@ -2189,16 +2158,6 @@ public struct StatsView: View {
             ChromePalette.danger(dark: dark),
         ]
         return palette[index % palette.count]
-    }
-
-    private func duplicateModelNames(in points: [StatsModelEfficiencyPoint]) -> Set<String> {
-        var counts: [String: Int] = [:]
-        for point in points {
-            if let model = point.model, !model.isEmpty {
-                counts[model, default: 0] += 1
-            }
-        }
-        return Set(counts.compactMap { $0.value > 1 ? $0.key : nil })
     }
 
     private func pointDisplayName(
@@ -2273,8 +2232,8 @@ public struct StatsView: View {
     }()
 
     @MainActor
-    private static func shortTimestamp(_ rfc3339: String) -> String {
-        guard let date = StatsAnalytics.parseTimestamp(rfc3339) else {
+    private static func shortTimestamp(_ rfc3339: String, cachedDate: Date? = nil) -> String {
+        guard let date = cachedDate ?? StatsAnalytics.parseTimestamp(rfc3339) else {
             return L10n.string("stats.unavailable")
         }
         let currentZone = TimeZone.current
@@ -2308,7 +2267,11 @@ public struct StatsView: View {
 
     private var rowDivider: some View {
         Rectangle()
-            .fill(ChromePalette.subtleDivider(dark: dark, increasedContrast: increasedContrast))
+            .fill(ChromePalette.subtleDivider(
+                dark: dark,
+                increasedContrast: increasedContrast,
+                reduceTransparency: reduceTransparency
+            ))
             .frame(height: hairline)
     }
 
