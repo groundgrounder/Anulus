@@ -1420,37 +1420,74 @@ pub fn matches_status_filter(event: EventKind, filter: StatsRunStatusFilter) -> 
     }
 }
 
-pub fn filtered_runs<'a>(
+/// Precomputed lowercase search key per `Run`, built once when a report loads so filtering
+/// performs zero per-record String allocations on each keystroke.
+pub struct RunSearchIndex {
+    keys: Vec<String>,
+}
+
+impl RunSearchIndex {
+    pub fn build(runs: &[Run]) -> Self {
+        const SEP: char = '\u{1f}';
+        let mut keys = Vec::with_capacity(runs.len());
+        for run in runs {
+            let mut key = String::with_capacity(64);
+            let mut push = |value: &str| {
+                if !value.is_empty() {
+                    if !key.is_empty() {
+                        key.push(SEP);
+                    }
+                    key.extend(value.chars().flat_map(char::to_lowercase));
+                }
+            };
+            push(&run.task_id);
+            if let Some(version) = run.brief_version {
+                push(&version.to_string());
+            }
+            push(&run.workspace);
+            push(&run.host);
+            if let Some(profile) = run.profile.as_deref() {
+                push(profile);
+            }
+            if let Some(model) = run.model.as_deref() {
+                push(model);
+            }
+            if let Some(engine) = run.engine.as_deref() {
+                push(engine);
+            }
+            if let Some(summary) = run.summary.as_deref() {
+                push(summary);
+            }
+            keys.push(key);
+        }
+        Self { keys }
+    }
+
+    pub fn matches(&self, index: usize, lowered_query: &str) -> bool {
+        if lowered_query.is_empty() {
+            return true;
+        }
+        self.keys.get(index).is_some_and(|key| {
+            key.split('\u{1f}')
+                .any(|field| field.contains(lowered_query))
+        })
+    }
+}
+
+pub fn filtered_runs_indexed<'a>(
     runs: &'a [Run],
+    search_index: &RunSearchIndex,
     status: StatsRunStatusFilter,
     search_text: &str,
 ) -> Vec<&'a Run> {
     let query = search_text.trim().to_lowercase();
     let mut matched: Vec<&Run> = runs
         .iter()
-        .filter(|run| {
-            if !matches_status_filter(run.latest_event, status) {
-                return false;
-            }
-            if query.is_empty() {
-                return true;
-            }
-            let brief_str = run.brief_version.map(|v| v.to_string());
-            let candidates: [Option<&str>; 8] = [
-                Some(run.task_id.as_str()),
-                brief_str.as_deref(),
-                Some(run.workspace.as_str()),
-                Some(run.host.as_str()),
-                run.profile.as_deref(),
-                run.model.as_deref(),
-                run.engine.as_deref(),
-                run.summary.as_deref(),
-            ];
-            candidates
-                .into_iter()
-                .flatten()
-                .any(|value| !value.is_empty() && value.to_lowercase().contains(&query))
+        .enumerate()
+        .filter(|(idx, run)| {
+            matches_status_filter(run.latest_event, status) && search_index.matches(*idx, &query)
         })
+        .map(|(_, run)| run)
         .collect();
 
     matched.sort_by(|lhs, rhs| {
@@ -1459,4 +1496,14 @@ pub fn filtered_runs<'a>(
             .then_with(|| rhs.event_id.cmp(&lhs.event_id))
     });
     matched
+}
+
+#[cfg(test)]
+pub fn filtered_runs<'a>(
+    runs: &'a [Run],
+    status: StatsRunStatusFilter,
+    search_text: &str,
+) -> Vec<&'a Run> {
+    let index = RunSearchIndex::build(runs);
+    filtered_runs_indexed(runs, &index, status, search_text)
 }

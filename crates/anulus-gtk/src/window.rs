@@ -25,11 +25,110 @@ use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct TreeFingerprint {
+    hash: u64,
+    workspace_count: usize,
+    batch_count: usize,
+    pending_count: usize,
+    receipt_count: usize,
+    session_count: usize,
+}
+
+fn compute_tree_fingerprint(
+    overview: &HostOverview,
+    active: Option<&str>,
+    collapsed: &BTreeSet<String>,
+) -> TreeFingerprint {
+    let mut hasher = DefaultHasher::new();
+    active.hash(&mut hasher);
+    collapsed.len().hash(&mut hasher);
+    for id in collapsed {
+        id.hash(&mut hasher);
+    }
+    for ws in &overview.workspaces {
+        ws.id.hash(&mut hasher);
+        ws.path.hash(&mut hasher);
+        std::mem::discriminant(&ws.role).hash(&mut hasher);
+        ws.parent.hash(&mut hasher);
+    }
+    for batch in &overview.batches {
+        batch.batch_id.hash(&mut hasher);
+        batch.parent_session_id.hash(&mut hasher);
+        batch.workspace.hash(&mut hasher);
+        batch.task_id.hash(&mut hasher);
+        batch.completed.hash(&mut hasher);
+        batch.total.hash(&mut hasher);
+    }
+    for pending in &overview.pending_dispatches {
+        pending.job_id.hash(&mut hasher);
+        pending.task_id.hash(&mut hasher);
+        pending.target.hash(&mut hasher);
+        std::mem::discriminant(&pending.role).hash(&mut hasher);
+        pending.parent_session_id.hash(&mut hasher);
+    }
+    for receipt in &overview.undelivered_receipts {
+        receipt.receipt_id.hash(&mut hasher);
+        receipt.workspace.hash(&mut hasher);
+        receipt.caller_session_id.hash(&mut hasher);
+        receipt.job_id.hash(&mut hasher);
+        receipt.batch_id.hash(&mut hasher);
+        std::mem::discriminant(&receipt.role).hash(&mut hasher);
+        receipt.task_id.hash(&mut hasher);
+        receipt.brief_version.is_some().hash(&mut hasher);
+        if let Some(version) = receipt.brief_version {
+            struct HashFmt<'a>(&'a mut DefaultHasher);
+            impl std::fmt::Write for HashFmt<'_> {
+                fn write_str(&mut self, s: &str) -> std::fmt::Result {
+                    self.0.write(s.as_bytes());
+                    Ok(())
+                }
+            }
+            use std::fmt::Write;
+            let _ = write!(HashFmt(&mut hasher), "{version}");
+        }
+        receipt.status.hash(&mut hasher);
+        std::mem::discriminant(&receipt.reason_code).hash(&mut hasher);
+        receipt.engine.hash(&mut hasher);
+        receipt.model.hash(&mut hasher);
+        receipt.report_path.hash(&mut hasher);
+        receipt.artifact_version.hash(&mut hasher);
+        receipt.execution_cwd.hash(&mut hasher);
+        receipt.summary.hash(&mut hasher);
+    }
+    for session in &overview.sessions {
+        session.session_id.hash(&mut hasher);
+        session.label.hash(&mut hasher);
+        session.title.hash(&mut hasher);
+        session.brief_version.hash(&mut hasher);
+        std::mem::discriminant(&session.role).hash(&mut hasher);
+        session.workspace.hash(&mut hasher);
+        session.engine.hash(&mut hasher);
+        session.handoff_origin.hash(&mut hasher);
+        session.batch_id.hash(&mut hasher);
+        session.parent_session_id.hash(&mut hasher);
+        std::mem::discriminant(&session.protocol.access_mode).hash(&mut hasher);
+        let state = sidebar::session_state(session);
+        std::mem::discriminant(&state.0).hash(&mut hasher);
+        state.1.hash(&mut hasher);
+        session.protocol.pending_inbox_count.hash(&mut hasher);
+    }
+    TreeFingerprint {
+        hash: hasher.finish(),
+        workspace_count: overview.workspaces.len(),
+        batch_count: overview.batches.len(),
+        pending_count: overview.pending_dispatches.len(),
+        receipt_count: overview.undelivered_receipts.len(),
+        session_count: overview.sessions.len(),
+    }
+}
 
 const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(8);
@@ -434,7 +533,7 @@ pub struct Window {
     history_request_in_flight: Cell<bool>,
     deferred_tree_render: Cell<bool>,
     active_toast: RefCell<Option<adw::Toast>>,
-    tree_state: RefCell<String>,
+    tree_state: RefCell<Option<TreeFingerprint>>,
     selecting: RefCell<Option<String>>,
     refreshing: Cell<bool>,
     refresh_pending: Cell<bool>,
@@ -611,7 +710,7 @@ impl Window {
             history_request_in_flight: Cell::new(false),
             deferred_tree_render: Cell::new(false),
             active_toast: RefCell::new(None),
-            tree_state: RefCell::new(String::new()),
+            tree_state: RefCell::new(None),
             selecting: RefCell::new(None),
             refreshing: Cell::new(false),
             refresh_pending: Cell::new(false),
@@ -2275,49 +2374,19 @@ impl Window {
         let Some(overview) = self.overview.borrow().clone() else {
             return;
         };
-        let status = overview
-            .sessions
-            .iter()
-            .map(|session| {
-                (
-                    (
-                        &session.session_id,
-                        &session.label,
-                        &session.title,
-                        &session.brief_version,
-                        session.role,
-                        &session.workspace,
-                        &session.engine,
-                    ),
-                    (
-                        &session.handoff_origin,
-                        &session.batch_id,
-                        &session.parent_session_id,
-                        session.protocol.access_mode,
-                        sidebar::session_state(session),
-                        session.protocol.pending_inbox_count,
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mark = format!(
-            "{:?}{:?}{:?}{:?}{:?}{:?}{:?}",
-            overview.workspaces,
-            overview.batches,
-            overview.pending_dispatches,
-            overview.undelivered_receipts,
-            status,
-            self.active.borrow(),
-            self.collapsed_workspaces.borrow()
-        );
-        if *self.tree_state.borrow() != mark {
+        let active = self.active.borrow();
+        let collapsed = self.collapsed_workspaces.borrow();
+        let mark = compute_tree_fingerprint(&overview, active.as_deref(), &collapsed);
+        drop(collapsed);
+        drop(active);
+        if *self.tree_state.borrow() != Some(mark) {
             if self.history_request_in_flight.get() || self.has_live_history_popover_for(&overview)
             {
                 self.deferred_tree_render.set(true);
             } else {
                 self.deferred_tree_render.set(false);
                 sidebar::render(self, &overview);
-                *self.tree_state.borrow_mut() = mark;
+                *self.tree_state.borrow_mut() = Some(mark);
             }
         }
         self.diagnostics

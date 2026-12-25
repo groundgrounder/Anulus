@@ -25,7 +25,7 @@ use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
     cell::{Cell, RefCell},
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     path::PathBuf,
     rc::{Rc, Weak},
 };
@@ -496,6 +496,7 @@ fn format_runs_value(runs: usize) -> String {
 
 pub(crate) const RUNS_PAGE_SIZE: usize = 80;
 const RUNS_AUTOLOAD_MARGIN: f64 = 160.0;
+const RUNS_SEARCH_DEBOUNCE_MS: u64 = 150;
 
 fn format_runs_count_badge(count: usize) -> String {
     match current_locale() {
@@ -628,12 +629,16 @@ pub struct StatsController {
     did_auto_expand: Cell<bool>,
     runs_status_filter: Cell<StatsRunStatusFilter>,
     runs_search_text: RefCell<String>,
+    runs_search_timer: RefCell<Option<glib::SourceId>>,
+    runs_search_index: RefCell<stats_analytics::RunSearchIndex>,
     runs_visible_limit: Cell<usize>,
     runs_rendered_count: Cell<usize>,
     runs_filtered_count: Cell<usize>,
     runs_appending_page: Cell<bool>,
     runs_last_scroll_value: Cell<f64>,
     expanded_run_ids: RefCell<BTreeSet<String>>,
+    run_row_controls: RefCell<HashMap<String, (gtk4::Image, gtk4::Revealer, gtk4::Box, Run)>>,
+    family_row_controls: RefCell<HashMap<String, FamilyRowControl>>,
     report: RefCell<Option<StatsReport>>,
     charts: RefCell<Vec<glib::WeakRef<StatsChartCanvas>>>,
     syncing_nav: Cell<bool>,
@@ -871,12 +876,16 @@ fn present_window(
         did_auto_expand: Cell::new(false),
         runs_status_filter: Cell::new(StatsRunStatusFilter::All),
         runs_search_text: RefCell::new(String::new()),
+        runs_search_timer: RefCell::new(None),
+        runs_search_index: RefCell::new(stats_analytics::RunSearchIndex::build(&[])),
         runs_visible_limit: Cell::new(RUNS_PAGE_SIZE),
         runs_rendered_count: Cell::new(0),
         runs_filtered_count: Cell::new(0),
         runs_appending_page: Cell::new(false),
         runs_last_scroll_value: Cell::new(0.0),
         expanded_run_ids: RefCell::new(BTreeSet::new()),
+        run_row_controls: RefCell::new(HashMap::new()),
+        family_row_controls: RefCell::new(HashMap::new()),
         report: RefCell::new(None),
         charts: RefCell::new(Vec::new()),
         syncing_nav: Cell::new(false),
@@ -996,7 +1005,9 @@ fn present_window(
             if let Some(sig) = dark_sig.borrow_mut().take() {
                 adw::StyleManager::default().disconnect(sig);
             }
-            let _ = owner.borrow_mut().take();
+            if let Some(ctrl) = owner.borrow_mut().take() {
+                ctrl.cancel_search_timer();
+            }
             if let Some(cb) = closed_cb.borrow_mut().take() {
                 cb();
             }
@@ -1060,6 +1071,7 @@ impl StatsController {
                 self,
                 move |btn| {
                     if btn.is_active() && this.runs_status_filter.get() != filter {
+                        this.flush_pending_search_query();
                         this.runs_status_filter.set(filter);
                         this.reset_runs_pagination_and_scroll();
                         this.render_runs_table();
@@ -1073,11 +1085,27 @@ impl StatsController {
             self,
             move |entry| {
                 let query = entry.text().to_string();
-                if *this.runs_search_text.borrow() != query {
-                    *this.runs_search_text.borrow_mut() = query;
-                    this.reset_runs_pagination_and_scroll();
-                    this.render_runs_table();
+                this.cancel_search_timer();
+                if *this.runs_search_text.borrow() == query {
+                    return;
                 }
+                let source = glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(RUNS_SEARCH_DEBOUNCE_MS),
+                    glib::clone!(
+                        #[weak]
+                        this,
+                        move || {
+                            this.runs_search_timer.borrow_mut().take();
+                            let latest = this.runs_search_entry.text().to_string();
+                            if *this.runs_search_text.borrow() != latest {
+                                *this.runs_search_text.borrow_mut() = latest;
+                                this.reset_runs_pagination_and_scroll();
+                                this.render_runs_table();
+                            }
+                        }
+                    ),
+                );
+                *this.runs_search_timer.borrow_mut() = Some(source);
             }
         ));
 
@@ -1118,6 +1146,18 @@ impl StatsController {
                 }
             }
         ));
+    }
+
+    fn cancel_search_timer(&self) {
+        if let Some(source) = self.runs_search_timer.borrow_mut().take() {
+            source.remove();
+        }
+    }
+
+    fn flush_pending_search_query(&self) {
+        self.cancel_search_timer();
+        let latest = self.runs_search_entry.text().to_string();
+        *self.runs_search_text.borrow_mut() = latest;
     }
 
     fn has_visible_popover(&self) -> bool {
@@ -1245,12 +1285,16 @@ impl StatsController {
                                     .insert(first.name.clone());
                                 this.did_auto_expand.set(true);
                             }
+                            *this.runs_search_index.borrow_mut() =
+                                stats_analytics::RunSearchIndex::build(&report.runs);
                             *this.report.borrow_mut() = Some(report);
                             this.reset_runs_pagination_and_scroll();
                             this.export_btn.set_sensitive(true);
                             this.render();
                         }
                         Err(error) => {
+                            *this.runs_search_index.borrow_mut() =
+                                stats_analytics::RunSearchIndex::build(&[]);
                             *this.report.borrow_mut() = None;
                             this.export_btn.set_sensitive(false);
                             this.detach_persistent_runs_widgets();
@@ -1458,6 +1502,8 @@ impl StatsController {
         self.detach_persistent_runs_widgets();
         clear(&self.page);
         self.charts.borrow_mut().clear();
+        self.family_row_controls.borrow_mut().clear();
+        self.run_row_controls.borrow_mut().clear();
 
         let Some(report) = self.report.borrow().clone() else {
             self.page.append(&message(Key::NoStats));
@@ -2140,21 +2186,62 @@ impl StatsController {
         ));
         card.append(&toggle_btn);
 
+        let children_box = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let revealer = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideDown)
+            .transition_duration(120)
+            .reveal_child(expanded)
+            .child(&children_box)
+            .build();
         if expanded {
             for model in &family.models {
-                append_model_row(card, model, overall_tokens, true, cols);
+                append_model_row(&children_box, model, overall_tokens, true, cols);
             }
         }
+        card.append(&revealer);
+        self.family_row_controls.borrow_mut().insert(
+            family.name.clone(),
+            FamilyRowControl {
+                chevron,
+                revealer,
+                children_box,
+                models: family.models.clone(),
+                overall_tokens,
+                cols: cols.clone(),
+            },
+        );
     }
 
     pub(crate) fn toggle_family(self: &Rc<Self>, family_name: &str) {
-        {
+        let now_expanded = {
             let mut set = self.expanded_families.borrow_mut();
-            if !set.remove(family_name) {
+            if set.remove(family_name) {
+                false
+            } else {
                 set.insert(family_name.to_owned());
+                true
             }
+        };
+        let control = self.family_row_controls.borrow().get(family_name).cloned();
+        if let Some(ctrl) = control {
+            if now_expanded && ctrl.children_box.first_child().is_none() {
+                for model in &ctrl.models {
+                    append_model_row(
+                        &ctrl.children_box,
+                        model,
+                        ctrl.overall_tokens,
+                        true,
+                        &ctrl.cols,
+                    );
+                }
+            }
+            ctrl.chevron.set_icon_name(Some(if now_expanded {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            }));
+            ctrl.revealer.set_reveal_child(now_expanded);
         }
-        self.render();
     }
 
     // MARK: - Module 3: Quality
@@ -2608,14 +2695,20 @@ impl StatsController {
         self.runs_columns.borrow_mut().take();
         self.runs_footer_box.borrow_mut().take();
         self.runs_load_more_btn.borrow_mut().take();
+        self.run_row_controls.borrow_mut().clear();
         self.runs_rendered_count.set(0);
         self.runs_filtered_count.set(0);
         let Some(report) = self.report.borrow().clone() else {
             return;
         };
         let query = self.runs_search_text.borrow().clone();
-        let filtered =
-            stats_analytics::filtered_runs(&report.runs, self.runs_status_filter.get(), &query);
+        let search_index = self.runs_search_index.borrow();
+        let filtered = stats_analytics::filtered_runs_indexed(
+            &report.runs,
+            &search_index,
+            self.runs_status_filter.get(),
+            &query,
+        );
         let total = filtered.len();
         self.runs_filtered_count.set(total);
         self.runs_count_badge
@@ -2685,8 +2778,13 @@ impl StatsController {
             return;
         };
         let query = self.runs_search_text.borrow().clone();
-        let filtered =
-            stats_analytics::filtered_runs(&report.runs, self.runs_status_filter.get(), &query);
+        let search_index = self.runs_search_index.borrow();
+        let filtered = stats_analytics::filtered_runs_indexed(
+            &report.runs,
+            &search_index,
+            self.runs_status_filter.get(),
+            &query,
+        );
         let total = filtered.len();
         self.runs_filtered_count.set(total);
         let already = self.runs_rendered_count.get();
@@ -2766,6 +2864,7 @@ impl StatsController {
         row.add_css_class("stats-table-row");
         row.set_hexpand(true);
 
+        let mut row_chevron: Option<gtk4::Image> = None;
         if interactive {
             let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
             spacer.set_width_request(14);
@@ -2782,6 +2881,7 @@ impl StatsController {
             chevron.add_css_class("dim-label");
             cols.chevron.add_widget(&chevron);
             row.append(&chevron);
+            row_chevron = Some(chevron);
         }
 
         let ts_text = stats_analytics::format_short_timestamp(run.ts, tz)
@@ -2917,37 +3017,25 @@ impl StatsController {
             card.append(&row_btn);
         }
 
-        if expanded {
+        if !interactive {
             let detail_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
             detail_box.add_css_class("stats-run-detail");
-            let summary_opt = run
-                .summary
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| sanitize_credentials_in_error(s.to_owned()));
-            let summary_lbl = match summary_opt {
-                Some(ref clean) => gtk4::Label::new(Some(clean)),
-                None => {
-                    let empty_lbl = gtk4::Label::new(Some(text(Key::StatsRunsNoSummary)));
-                    empty_lbl.add_css_class("dim-label");
-                    empty_lbl
-                }
-            };
-            summary_lbl.set_xalign(0.0);
-            summary_lbl.set_wrap(true);
-            crate::selection::enable_exclusive_selection(&summary_lbl);
-            detail_box.append(&summary_lbl);
-
-            if let Some(reason) = run.reason_code {
-                let badge_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                let reason_pill = gtk4::Label::new(Some(text(localize_reason_code(reason))));
-                reason_pill.add_css_class("kpi-badge");
-                reason_pill.add_css_class("kpi-badge-neutral");
-                badge_row.append(&reason_pill);
-                detail_box.append(&badge_row);
+            if expanded {
+                populate_run_detail_box(&detail_box, run);
             }
-            card.append(&detail_box);
+            let revealer = gtk4::Revealer::builder()
+                .transition_type(gtk4::RevealerTransitionType::SlideDown)
+                .transition_duration(120)
+                .reveal_child(expanded)
+                .child(&detail_box)
+                .build();
+            card.append(&revealer);
+            if let Some(chevron) = row_chevron {
+                self.run_row_controls.borrow_mut().insert(
+                    run.event_id.clone(),
+                    (chevron, revealer, detail_box, run.clone()),
+                );
+            }
         }
     }
 
@@ -2960,13 +3048,27 @@ impl StatsController {
         }) {
             return;
         }
-        {
+        let now_expanded = {
             let mut set = self.expanded_run_ids.borrow_mut();
-            if !set.remove(event_id) {
+            if set.remove(event_id) {
+                false
+            } else {
                 set.insert(event_id.to_owned());
+                true
             }
+        };
+        let control = self.run_row_controls.borrow().get(event_id).cloned();
+        if let Some((chevron, revealer, detail_box, run)) = control {
+            if now_expanded && detail_box.first_child().is_none() {
+                populate_run_detail_box(&detail_box, &run);
+            }
+            chevron.set_icon_name(Some(if now_expanded {
+                "pan-down-symbolic"
+            } else {
+                "pan-end-symbolic"
+            }));
+            revealer.set_reveal_child(now_expanded);
         }
-        self.render_runs_table();
     }
 
     // MARK: - Export & Error Banner
@@ -3067,6 +3169,36 @@ fn stats_menu_button(
     (button, popover)
 }
 
+fn populate_run_detail_box(detail_box: &gtk4::Box, run: &Run) {
+    let summary_opt = run
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| sanitize_credentials_in_error(s.to_owned()));
+    let summary_lbl = match summary_opt {
+        Some(ref clean) => gtk4::Label::new(Some(clean)),
+        None => {
+            let empty_lbl = gtk4::Label::new(Some(text(Key::StatsRunsNoSummary)));
+            empty_lbl.add_css_class("dim-label");
+            empty_lbl
+        }
+    };
+    summary_lbl.set_xalign(0.0);
+    summary_lbl.set_wrap(true);
+    crate::selection::enable_exclusive_selection(&summary_lbl);
+    detail_box.append(&summary_lbl);
+
+    if let Some(reason) = run.reason_code {
+        let badge_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let reason_pill = gtk4::Label::new(Some(text(localize_reason_code(reason))));
+        reason_pill.add_css_class("kpi-badge");
+        reason_pill.add_css_class("kpi-badge-neutral");
+        badge_row.append(&reason_pill);
+        detail_box.append(&badge_row);
+    }
+}
+
 fn wrap_table_in_card(inner: &gtk4::Box) -> gtk4::Box {
     let card = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     card.add_css_class("card");
@@ -3082,10 +3214,22 @@ fn wrap_table_in_card(inner: &gtk4::Box) -> gtk4::Box {
         .propagate_natural_height(true)
         .build();
     scroller.add_css_class("stats-table-scroller");
+    crate::markdown::install_vertical_scroll_passthrough(&scroller);
     card.append(&scroller);
     card
 }
 
+#[derive(Clone)]
+struct FamilyRowControl {
+    chevron: gtk4::Image,
+    revealer: gtk4::Revealer,
+    children_box: gtk4::Box,
+    models: Vec<ModelStats>,
+    overall_tokens: u128,
+    cols: BreakdownColumns,
+}
+
+#[derive(Clone)]
 struct BreakdownColumns {
     runs: gtk4::SizeGroup,
     rework: gtk4::SizeGroup,
