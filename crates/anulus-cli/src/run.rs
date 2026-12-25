@@ -1,8 +1,9 @@
 use anulus_core::{
     AnulusHost, HostSessionEvent, ProtocolPermissionMode, Role, StackCandidate,
     agent::{
-        AgentEvent, ApprovalDecision, ApprovalId, ItemId, SessionState, UserInputAnswer,
-        UserInputField, UserInputFieldKind, UserInputRequest, UserInputResponse,
+        AgentEvent, ApprovalDecision, ApprovalId, ItemId, SessionState, TerminationSignalGuard,
+        UserInputAnswer, UserInputField, UserInputFieldKind, UserInputId, UserInputRequest,
+        UserInputResponse,
     },
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest, TurnOrigin},
 };
@@ -81,12 +82,16 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     };
     let program = env::current_exe()?;
     let skills = skills_root(&program, opts.remove("--skills-root"))?;
+    let signals = TerminationSignalGuard::install()?;
     let host = AnulusHost::new(
         config,
         HostOptions::new(super::local_host(), program, skills).with_data_dir(data_dir()?),
     )?;
     let filter = host.runtime_output_filter();
     let result = (|| {
+        if signals.triggered() {
+            return Ok(());
+        }
         let saved = if let Some(id) = &resume {
             Some(
                 host.list_session_history(Some(&workspace))?
@@ -114,14 +119,20 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
         } else {
             request.model_override = model;
         }
+        if signals.triggered() {
+            return Ok(());
+        }
         let session = if let Some(id) = &resume {
             host.resume_history_session(id, request)?
         } else {
             host.open_session(request)?
         };
-        Terminal::new(&host, filter.clone(), workspace, session).run()
+        let stop = || signals.triggered();
+        Terminal::new(&host, filter.clone(), workspace, session, &stop).run()
     })();
     host.request_session_shutdown();
+    drop(host);
+    drop(signals);
     result.map_err(|error: Box<dyn Error>| safe(&filter, error.to_string(), false).into())
 }
 
@@ -226,16 +237,35 @@ impl Drop for TerminalEcho {
     }
 }
 
+struct EchoGuard {
+    _terminal: Option<TerminalEcho>,
+}
+
+impl EchoGuard {
+    fn disable() -> io::Result<Option<Self>> {
+        Ok(TerminalEcho::disable()?.map(|terminal| Self {
+            _terminal: Some(terminal),
+        }))
+    }
+
+    #[cfg(test)]
+    fn mock() -> Self {
+        Self { _terminal: None }
+    }
+}
+
 struct Terminal<'a> {
     host: &'a AnulusHost,
     filter: Arc<RuntimeOutputFilter>,
     workspace: String,
     session: String,
+    should_stop: &'a dyn Fn() -> bool,
     streams: BTreeMap<String, mpsc::Receiver<HostSessionEvent>>,
     seen: BTreeSet<String>,
     approvals: VecDeque<(Approval, String)>,
     user_inputs: VecDeque<PendingInput>,
-    echo: Option<TerminalEcho>,
+    echo: Option<EchoGuard>,
+    cancelling_secret: Option<(String, UserInputId)>,
     discard_answer: bool,
     tool_states: BTreeMap<(String, ItemId), String>,
     prompted: Option<Approval>,
@@ -247,17 +277,20 @@ impl<'a> Terminal<'a> {
         filter: Arc<RuntimeOutputFilter>,
         workspace: String,
         session: String,
+        should_stop: &'a dyn Fn() -> bool,
     ) -> Self {
         Self {
             host,
             filter,
             workspace,
             session,
+            should_stop,
             streams: BTreeMap::new(),
             seen: BTreeSet::new(),
             approvals: VecDeque::new(),
             user_inputs: VecDeque::new(),
             echo: None,
+            cancelling_secret: None,
             discard_answer: false,
             tool_states: BTreeMap::new(),
             prompted: None,
@@ -279,13 +312,27 @@ impl<'a> Terminal<'a> {
             "Session {} in {}. /help shows commands.",
             self.session, self.workspace
         ))?;
+        let mut stdin_closed = false;
+        let mut interrupted = false;
         loop {
+            if (self.should_stop)() {
+                interrupted = true;
+                break;
+            }
             self.poll()?;
             let Some(protocol) = self.host.session_protocol(&self.session) else {
                 break;
             };
             if protocol.state == SessionState::Exited {
                 break;
+            }
+            if stdin_closed {
+                if !self.host.has_running_work() {
+                    self.poll()?;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(30));
+                continue;
             }
             match input.recv_timeout(Duration::from_millis(30)) {
                 Ok(Ok(line)) => {
@@ -295,10 +342,21 @@ impl<'a> Terminal<'a> {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Ok(Err(error)) => return Err(error.into()),
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    stdin_closed = true;
+                    if !self.host.has_running_work() {
+                        self.poll()?;
+                        break;
+                    }
+                }
             }
         }
-        self.line("Session closed.")?;
+        let _ = self.restore_echo();
+        if interrupted {
+            let _ = self.line("Session closed.");
+        } else {
+            self.line("Session closed.")?;
+        }
         Ok(())
     }
 
@@ -378,12 +436,25 @@ impl<'a> Terminal<'a> {
             "/help" => self.line(COMMANDS)?,
             "/status" => self.status()?,
             "/cancel" => {
-                self.restore_echo()?;
+                let pending_secret = self
+                    .current_secret_input()
+                    .map(|(session, id)| (session.to_owned(), id));
+                if pending_secret.is_none() {
+                    self.restore_echo()?;
+                }
                 let session = self
                     .user_inputs
                     .front()
-                    .map_or(&self.session, |pending| &pending.session);
-                self.report(self.host.cancel_turn(session))?;
+                    .map_or(&self.session, |pending| &pending.session)
+                    .clone();
+                match self.host.cancel_turn(&session) {
+                    Ok(()) => {
+                        if let Some(secret) = pending_secret {
+                            self.cancelling_secret = Some(secret);
+                        }
+                    }
+                    Err(error) => self.line(&format!("[error] {error}"))?,
+                }
             }
             _ if command.starts_with("/dismiss ") => {
                 let id = command["/dismiss ".len()..].trim();
@@ -399,6 +470,7 @@ impl<'a> Terminal<'a> {
                 }
             }
             "/skip" if self.user_inputs.front().is_some() => {
+                self.cancelling_secret = None;
                 self.restore_echo()?;
                 self.submit_user_input(UserInputResponse::Decline)?;
             }
@@ -460,7 +532,7 @@ impl<'a> Terminal<'a> {
         }
         let field = &pending.request.fields[pending.index];
         if field.is_secret {
-            self.echo = TerminalEcho::disable()?;
+            self.echo = EchoGuard::disable()?;
         }
         pending.prompted = true;
         let mut lines = Vec::new();
@@ -534,6 +606,13 @@ impl<'a> Terminal<'a> {
         Ok(())
     }
 
+    fn current_secret_input(&self) -> Option<(&str, UserInputId)> {
+        self.user_inputs.front().and_then(|pending| {
+            (pending.prompted && pending.request.fields[pending.index].is_secret)
+                .then_some((pending.session.as_str(), pending.request.id))
+        })
+    }
+
     fn restore_echo(&mut self) -> io::Result<()> {
         if let Some(echo) = self.echo.take() {
             drop(echo);
@@ -543,6 +622,7 @@ impl<'a> Terminal<'a> {
     }
 
     fn answer_user_input(&mut self, mut line: String) -> io::Result<()> {
+        self.cancelling_secret = None;
         self.restore_echo()?;
         let pending = self.user_inputs.front_mut().unwrap();
         pending.prompted = false;
@@ -671,19 +751,29 @@ impl<'a> Terminal<'a> {
                 }
                 AgentEvent::UserInputRequested(request) => self.queue_user_input(id, request),
                 AgentEvent::UserInputResolved { id: input, .. } => {
-                    if self.echo.is_some()
-                        && self.user_inputs.front().is_some_and(|pending| {
-                            pending.session == id
-                                && pending.request.id == input
-                                && pending.prompted
-                                && pending.request.fields[pending.index].is_secret
-                        })
-                    {
-                        self.discard_answer = true;
-                        self.line("This question closed. Press Enter to continue.")?;
+                    let was_cancelling = self
+                        .cancelling_secret
+                        .as_ref()
+                        .is_some_and(|(session, pending_id)| session == id && *pending_id == input);
+                    if was_cancelling {
+                        self.cancelling_secret = None;
                     }
+                    let resolved_active_secret = self.echo.is_some()
+                        && self
+                            .current_secret_input()
+                            .is_some_and(|(session, pending_id)| {
+                                session == id && pending_id == input
+                            });
                     self.user_inputs
                         .retain(|pending| pending.session != id || pending.request.id != input);
+                    if resolved_active_secret {
+                        if was_cancelling {
+                            self.restore_echo()?;
+                        } else {
+                            self.discard_answer = true;
+                            self.line("This question closed. Press Enter to continue.")?;
+                        }
+                    }
                 }
                 AgentEvent::Error(error) => {
                     let message = error.to_string();
@@ -705,6 +795,16 @@ impl<'a> Terminal<'a> {
                 }
                 AgentEvent::TurnFinished { status, .. } => {
                     self.tool_states.retain(|(session, _), _| session != id);
+                    if self
+                        .cancelling_secret
+                        .as_ref()
+                        .is_some_and(|(session, _)| session == id)
+                    {
+                        self.cancelling_secret = None;
+                        if !self.discard_answer && self.current_secret_input().is_none() {
+                            self.restore_echo()?;
+                        }
+                    }
                     self.line(&format!("\n[turn {status:?}]"))?;
                 }
                 AgentEvent::Exited(outcome)
@@ -803,4 +903,149 @@ fn safe(filter: &RuntimeOutputFilter, text: String, multiline: bool) -> String {
         .chars()
         .filter(|ch| !ch.is_control() || (multiline && matches!(ch, '\n' | '\t')))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anulus_core::{Config, agent::TurnId};
+    use std::fs;
+
+    fn test_host(dir: &Path) -> AnulusHost {
+        let root = dir.join("root");
+        let area = dir.join("area");
+        let work = dir.join("work");
+        let skills = dir.join("skills");
+        for path in [
+            root.join("runs"),
+            area.join("runs"),
+            area.join("prompts"),
+            area.join("reports"),
+            area.join("handoffs"),
+            work.clone(),
+            skills.join("level2-core"),
+        ] {
+            fs::create_dir_all(&path).unwrap();
+        }
+        fs::write(skills.join("level2-core/SKILL.md"), "# skill\n").unwrap();
+        let config_path = dir.join("config.toml");
+        fs::write(
+            &config_path,
+            r#"
+evidence_root = "evidence"
+
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[[level3]]
+id = "area/work"
+path = "work"
+level2 = "area"
+
+[engines.acp]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{engine = "acp"}]
+build = [{engine = "acp"}]
+verify_strict = [{engine = "acp"}]
+verify_standard = [{engine = "acp"}]
+"#,
+        )
+        .unwrap();
+        let config = Config::load(&config_path, dir).unwrap();
+        AnulusHost::new(
+            config,
+            HostOptions::new("test-host", env::current_exe().unwrap(), skills)
+                .with_data_dir(dir.join("data")),
+        )
+        .unwrap()
+    }
+
+    fn secret_request(id: u64) -> UserInputRequest {
+        UserInputRequest {
+            id: UserInputId(id),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Credentials".into()),
+            fields: vec![UserInputField {
+                id: "secret".into(),
+                header: None,
+                label: "Enter passphrase".into(),
+                description: None,
+                kind: UserInputFieldKind::Text,
+                required: true,
+                allow_other: false,
+                is_secret: true,
+                options: Vec::new(),
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn cancel_preserves_hidden_echo_until_secret_user_input_resolves() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = test_host(dir.path());
+        let filter = host.runtime_output_filter();
+        let never_stop = || false;
+        let mut terminal =
+            Terminal::new(&host, filter, "area".into(), "sess-1".into(), &never_stop);
+
+        // Prompted secret input has terminal echo hidden.
+        terminal.queue_user_input("sess-1", secret_request(7));
+        terminal.user_inputs.front_mut().unwrap().prompted = true;
+        terminal.echo = Some(EchoGuard::mock());
+
+        // /cancel when cancel_turn fails must NOT prematurely restore echo.
+        assert!(!terminal.input("/cancel".into()).unwrap());
+        assert!(terminal.echo.is_some());
+        assert!(terminal.cancelling_secret.is_none());
+
+        // Even after /cancel succeeds and awaits UserInputResolved, echo stays hidden.
+        terminal.cancelling_secret = Some(("sess-1".into(), UserInputId(7)));
+        assert!(terminal.echo.is_some());
+
+        // Once UserInputResolved arrives for that cancelled secret prompt, echo is restored.
+        terminal
+            .event(
+                "sess-1",
+                HostSessionEvent::Agent(AgentEvent::UserInputResolved {
+                    id: UserInputId(7),
+                    disposition: anulus_core::agent::UserInputDisposition::Cancelled,
+                }),
+            )
+            .unwrap();
+        assert!(terminal.echo.is_none());
+        assert!(!terminal.discard_answer);
+        assert!(terminal.user_inputs.is_empty());
+
+        // Unsolicited UserInputResolved (not from /cancel) keeps echo hidden until Enter.
+        terminal.queue_user_input("sess-1", secret_request(8));
+        terminal.user_inputs.front_mut().unwrap().prompted = true;
+        terminal.echo = Some(EchoGuard::mock());
+        terminal
+            .event(
+                "sess-1",
+                HostSessionEvent::Agent(AgentEvent::UserInputResolved {
+                    id: UserInputId(8),
+                    disposition: anulus_core::agent::UserInputDisposition::Cancelled,
+                }),
+            )
+            .unwrap();
+        assert!(terminal.echo.is_some());
+        assert!(terminal.discard_answer);
+        assert!(!terminal.input("partial-secret".into()).unwrap());
+        assert!(terminal.echo.is_none());
+        assert!(!terminal.discard_answer);
+    }
 }

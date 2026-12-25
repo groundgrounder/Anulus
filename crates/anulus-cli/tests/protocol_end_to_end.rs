@@ -2202,3 +2202,163 @@ fn locked_ledger_reads_never_observe_partial_lines_during_concurrent_appends() {
         ""
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn run_terminal_signal_reaps_engine_process_group_and_eof_waits_for_running_turn() {
+    let mut fixture = Fixture::new();
+    drop(fixture.host.take());
+
+    for signal in ["INT", "TERM"] {
+        let mut terminal = Terminal::start(&fixture);
+        terminal.read_through("[ready]");
+        let marker = fixture.root().join(format!("grandchild-{signal}.marker"));
+        terminal.send(&format!("SPAWN_MARKER {}", marker.display()));
+        terminal.read_through("MARKER_SPAWNED");
+        assert!(
+            process_has_argument(&marker),
+            "expected spawned grandchild process to be running before SIG{signal}"
+        );
+        let status = Command::new("kill")
+            .args([format!("-{signal}"), terminal.child.id().to_string()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "kill -{signal} failed");
+        terminal.read_through("Session closed.");
+        let exit = wait(|| terminal.child.try_wait().unwrap());
+        assert!(
+            exit.success(),
+            "anulus run did not exit gracefully on SIG{signal}: {exit:?}"
+        );
+        wait(|| (!process_has_argument(&marker)).then_some(()));
+    }
+
+    // Piped stdin EOF while a turn is running waits for the turn to complete before closing.
+    let mut piped = Terminal::start(&fixture);
+    piped.read_through("[ready]");
+    piped.send("DELAY_ECHO pipeline-eof");
+    drop(piped.child.stdin.take());
+    piped.read_through("DELAYED pipeline-eof");
+    piped.read_through("[turn Completed]");
+    piped.read_through("Session closed.");
+    assert!(wait(|| piped.child.try_wait().unwrap()).success());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_read_only_allows_dev_null_truncate_and_blocks_target_and_tty() {
+    let dir = tempfile::tempdir().unwrap();
+    let writable = dir.path().join("writable");
+    let blocked = dir.path().join("blocked");
+    let symlink_dir = dir.path().join("writable-link");
+    fs::create_dir_all(&writable).unwrap();
+    fs::create_dir_all(&blocked).unwrap();
+    std::os::unix::fs::symlink(&writable, &symlink_dir).unwrap();
+
+    // Reject root, parent-dir traversal, and symlink writable roots before exec.
+    for invalid in [
+        PathBuf::from("/"),
+        writable.join("..").join("writable"),
+        symlink_dir,
+    ] {
+        let output = Command::new(BIN)
+            .arg("__exec-read-only")
+            .arg(&invalid)
+            .args(["--", "/bin/sh", "-c", "exit 0"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "expected __exec-read-only to reject {}",
+            invalid.display()
+        );
+    }
+
+    // Inside Landlock: >/dev/null (O_TRUNC) and explicit O_WRONLY|O_TRUNC on /dev/null succeed,
+    // writing to the allowed directory succeeds, and writing to the target directory fails.
+    let output = Command::new(BIN)
+        .arg("__exec-read-only")
+        .arg(&writable)
+        .args([
+            "--",
+            "python3",
+            "-c",
+            r#"
+import errno, os, pathlib, subprocess, sys
+writable, blocked = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+subprocess.run(["sh", "-c", "printf ok >/dev/null"], check=True)
+fd = os.open("/dev/null", os.O_WRONLY | os.O_TRUNC)
+os.write(fd, b"ok")
+os.close(fd)
+(writable / "allowed.txt").write_text("ok", encoding="utf-8")
+try:
+    (blocked / "denied.txt").write_text("no", encoding="utf-8")
+except PermissionError:
+    pass
+else:
+    sys.exit("write outside writable root unexpectedly succeeded")
+"#,
+        ])
+        .arg(&writable)
+        .arg(&blocked)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "landlock /dev/null + target test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(writable.join("allowed.txt")).unwrap(),
+        "ok"
+    );
+    assert!(!blocked.join("denied.txt").exists());
+
+    // Under a real controlling terminal (/dev/tty), Landlock blocks writing to /dev/tty.
+    let tty_check = Command::new("python3")
+        .args([
+            "-c",
+            r#"
+import errno, fcntl, os, pty, subprocess, sys, termios
+bin_path, writable = sys.argv[1], sys.argv[2]
+master, slave = pty.openpty()
+def setup_ctty():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+proc = subprocess.run(
+    [
+        bin_path, "__exec-read-only", writable, "--", "python3", "-c",
+        "import errno, os, sys\n"
+        "try:\n"
+        "    fd = os.open('/dev/tty', os.O_WRONLY)\n"
+        "    os.close(fd)\n"
+        "    sys.exit(2)\n"
+        "except PermissionError:\n"
+        "    sys.exit(0)\n"
+        "except OSError as exc:\n"
+        "    sys.exit(f'unexpected errno {exc.errno}')\n"
+    ],
+    stdin=slave,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    preexec_fn=setup_ctty,
+)
+os.close(master)
+os.close(slave)
+if proc.returncode != 0:
+    sys.stderr.write(proc.stderr.decode("utf-8", "replace"))
+    sys.exit(proc.returncode)
+"#,
+            BIN,
+        ])
+        .arg(&writable)
+        .output()
+        .unwrap();
+    assert!(
+        tty_check.status.success(),
+        "landlock /dev/tty write block failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&tty_check.stdout),
+        String::from_utf8_lossy(&tty_check.stderr)
+    );
+}

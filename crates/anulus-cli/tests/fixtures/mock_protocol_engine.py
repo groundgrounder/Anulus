@@ -450,6 +450,17 @@ def turn(text):
     elif text == "hold":
         say("HELD")
         return
+    elif text.startswith("SPAWN_MARKER "):
+        marker = text[len("SPAWN_MARKER "):].strip()
+        subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", marker])
+        say("MARKER_SPAWNED")
+        finish()
+        return
+    elif text.startswith("DELAY_ECHO "):
+        time.sleep(0.25)
+        say("DELAYED " + text[len("DELAY_ECHO "):])
+        finish()
+        return
     elif text.startswith("[ANULUS START]"):
         say("STARTED")
         if MODE == "scope":
