@@ -26013,6 +26013,7 @@ fn anl_lnx_14_xvfb_exclusive_readonly_selection() {
         };
 
         // 1. Same-window mutual exclusion within win1.
+        label_a.grab_focus();
         label_a.select_region(0, 5);
         pump_gtk_for(std::time::Duration::from_millis(15));
         assert_eq!(label_a.selection_bounds(), Some((0, 5)));
@@ -26021,6 +26022,7 @@ fn anl_lnx_14_xvfb_exclusive_readonly_selection() {
             Some(label_a.clone())
         );
 
+        label_b.grab_focus();
         label_b.select_region(0, 5);
         pump_gtk_for(std::time::Duration::from_millis(15));
         assert!(
@@ -26036,6 +26038,7 @@ fn anl_lnx_14_xvfb_exclusive_readonly_selection() {
         // 2. Cross-window per-Root isolation:
         // On X11/Xvfb, GTK4's display-wide PRIMARY clipboard clears visual highlights
         // across windows on its own; verify our coordinator never clears or overwrites win1.
+        label_c.grab_focus();
         label_c.select_region(0, 5);
         pump_gtk_for(std::time::Duration::from_millis(15));
         assert_eq!(
@@ -26071,6 +26074,7 @@ fn anl_lnx_14_xvfb_exclusive_readonly_selection() {
         drop(win2);
         pump_gtk_for(std::time::Duration::from_millis(20));
 
+        label_b.grab_focus();
         label_b.select_region(0, 5);
         pump_gtk_for(std::time::Duration::from_millis(15));
         assert_eq!(
@@ -28159,4 +28163,561 @@ done
         });
         assert!(close_done.borrow_mut().take().unwrap().is_ok());
     });
+}
+
+#[test]
+fn anl_lnx_19_streaming_incremental_freeze_and_tool_truncation() {
+    use anulus_core::agent::{ItemId, StructuredContent, ToolUpdate, TurnId, TurnStatus};
+    use std::time::Duration;
+
+    // 1. Pure prefix splitter freezes closed blocks without splitting inside unclosed fences or frontmatter.
+    assert_eq!(
+        chat::cards::split_stable_markdown_prefix("第一段说明内容。"),
+        ("", "第一段说明内容。")
+    );
+    assert_eq!(
+        chat::cards::split_stable_markdown_prefix("第一段说明内容。\n\n```rust\nlet x = 1;\n"),
+        ("第一段说明内容。\n\n", "```rust\nlet x = 1;\n")
+    );
+    assert_eq!(
+        chat::cards::split_stable_markdown_prefix("---\ntitle: demo\n"),
+        ("", "---\ntitle: demo\n")
+    );
+    assert_eq!(
+        chat::cards::split_stable_markdown_prefix(
+            "---\ntitle: demo\n---\n\n段落一\n\n```rust\nfn a() {}\n```\n\n段落二\n"
+        ),
+        (
+            "---\ntitle: demo\n---\n\n段落一\n\n```rust\nfn a() {}\n```\n\n",
+            "段落二\n"
+        )
+    );
+
+    // 2. Tool output preview truncation respects line cap (200), byte cap (16 KiB), and UTF-8 boundaries.
+    let many_lines = (0..260)
+        .map(|i| format!("line-{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (preview_lines, trunc_lines) = chat::cards::truncate_tool_output_preview(&many_lines);
+    assert!(trunc_lines);
+    assert!(preview_lines.lines().count() <= 200);
+    let long_utf8 = "你好世界".repeat(3_000); // > 16 KiB UTF-8
+    let (preview_bytes, trunc_bytes) = chat::cards::truncate_tool_output_preview(&long_utf8);
+    assert!(trunc_bytes);
+    assert!(preview_bytes.len() <= 16 * 1024);
+
+    // 3. Xvfb: frozen prefix GTK widget stays identical across streaming deltas, and ToolRow truncates/expands.
+    run_on_test_gtk(move || {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let card = chat::cards::AssistantTurnCard::new(
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            560.0,
+            Rc::new(|_| {}),
+            Rc::new(|_, _| {}),
+        );
+        let win = gtk4::Window::builder()
+            .default_width(640)
+            .default_height(480)
+            .child(&card.widget)
+            .build();
+        win.present();
+
+        card.append_text_item(ItemId(1), "第一段说明内容。\n\n```rust\nlet x = 1;\n");
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            card.text_segments()
+                .first()
+                .is_some_and(|seg| !seg.frozen_surfaces().is_empty())
+        });
+        let seg = card.text_segments().pop().unwrap();
+        let frozen_before = seg.frozen_surfaces()[0].widget.clone();
+
+        card.append_text_item(ItemId(1), "let y = 2;\n```\n\n收尾段落内容\n");
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            seg.frozen_surfaces().len() >= 2
+        });
+        assert_eq!(
+            seg.frozen_surfaces()[0].widget,
+            frozen_before,
+            "frozen prefix widget must be reused without clear() rebuild"
+        );
+        card.finalize(TurnStatus::Completed, None, None);
+        pump_gtk_for(Duration::from_millis(80));
+        assert_eq!(
+            seg.frozen_surfaces()[0].widget,
+            frozen_before,
+            "finalize without reference defs must keep frozen prefix widget intact"
+        );
+
+        let tool_row = chat::cards::ToolRow::new(
+            &ToolUpdate {
+                turn: TurnId(1),
+                item: ItemId(9),
+                kind: Some("command".into()),
+                title: Some("cat big.log".into()),
+                status: Some("completed".into()),
+                structured_content: Vec::<StructuredContent>::new(),
+                content: vec![many_lines.clone()],
+                subagent: None,
+            },
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
+            false,
+            Rc::new(|_| {}),
+        );
+        assert!(tool_row.is_output_truncated());
+        assert!(!tool_row.is_output_expanded());
+        assert!(tool_row.expand_output_button().is_visible());
+        let preview_len = tool_row.displayed_output_len();
+        assert!(preview_len < many_lines.len());
+        assert_eq!(
+            tool_row.snapshot().output.as_deref(),
+            Some(many_lines.as_str())
+        );
+        tool_row.expand_output_button().emit_clicked();
+        pump_gtk_for(Duration::from_millis(20));
+        assert!(tool_row.is_output_expanded());
+        assert_eq!(tool_row.displayed_output_len(), many_lines.len());
+
+        card.teardown();
+        win.close();
+    });
+}
+
+#[test]
+fn anl_lnx_19_xvfb_idle_session_zero_wakeups_and_lazy_history() {
+    use anulus_core::{
+        Config, Role,
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let mock_engine =
+            repo_root.join("crates/anulus-cli/tests/fixtures/mock_protocol_engine.py");
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            format!(
+                "[level1]\nid = \"root\"\npath = \"{}\"\n\n[engines.mock]\nprotocol = \"acp\"\nprogram = \"python3\"\nprotocol_args = [\"{}\", \"--protocol\", \"acp\"]\n\n[profiles]\ngeneral = [{{ engine = \"mock\" }}]\n",
+                ws.display(),
+                mock_engine.display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path, &home).unwrap();
+        let host = Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "zero-hz-host",
+                    PathBuf::from("/usr/bin/false"),
+                    repo_root.join("workflow/skills"),
+                ),
+            )
+            .unwrap(),
+        );
+        let mut req = SessionRequest::new(Role::L1, "root", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "mock".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let sid = host.open_session(req).unwrap();
+
+        let worker = worker::Worker::new();
+        let attached = Rc::new(Cell::new(false));
+        let attached_flag = attached.clone();
+        let host_clone = host.clone();
+        worker.call(
+            move |state| {
+                state.host = Some(host_clone);
+            },
+            move |()| attached_flag.set(true),
+        );
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(10));
+            attached.get()
+        });
+
+        let view = chat::ChatSessionView::new(
+            &worker,
+            sid.clone(),
+            ws.clone(),
+            home.clone(),
+            chat::ChatSessionCallbacks::noop(),
+        );
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(15));
+            view.test_has_poll_source()
+        });
+        pump_gtk_for(Duration::from_millis(50));
+        let idle_baseline = view.test_wake_count();
+        pump_gtk_for(Duration::from_millis(180));
+        assert_eq!(
+            view.test_wake_count(),
+            idle_baseline,
+            "idle ChatSessionView must produce 0 Hz main-loop wakeups"
+        );
+
+        // Long transcript restores only the latest 32 entries initially and lazy-loads older batches.
+        let entries: Vec<chat::transcript::TranscriptEntry> = (0..60)
+            .map(|i| chat::transcript::TranscriptEntry::User {
+                text: format!("history item {i}"),
+            })
+            .collect();
+        let raw = chat::transcript::serialize_transcript(&entries);
+        assert!(view.restore_from_transcript_json(&raw));
+        assert_eq!(view.test_mounted_entry_count(), 32);
+        assert_eq!(view.test_pending_older_count(), 28);
+        assert!(
+            view.transcript_json_snapshot().contains("history item 0"),
+            "snapshot must retain unmounted older history"
+        );
+        assert_eq!(view.test_load_older_history_batch(), 24);
+        assert_eq!(view.test_mounted_entry_count(), 56);
+        assert_eq!(view.test_pending_older_count(), 4);
+        pump_gtk_for(Duration::from_millis(20));
+        assert_eq!(view.test_load_older_history_batch(), 4);
+        assert_eq!(view.test_mounted_entry_count(), 60);
+        assert_eq!(view.test_pending_older_count(), 0);
+
+        view.teardown_resources();
+        assert!(!view.test_has_poll_source());
+        let _ = host.kill_session(&sid);
+    });
+}
+
+#[test]
+fn anl_lnx_19_xvfb_wide_table_bounded_and_narrow_zero_warnings() {
+    use std::fmt::Write;
+    use std::time::Duration;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let mut md = String::from("| C1 | C2 | C3 | C4 | C5 | C6 |\n|---|---|---|---|---|---|\n");
+        for r in 0..500 {
+            let _ = writeln!(
+                md,
+                "| R{r}-1 | R{r}-2 | R{r}-3 | R{r}-4 | R{r}-5 | R{r}-6 |"
+            );
+        }
+        let prepared = markdown::prepare_markdown(
+            &md,
+            false,
+            markdown::RenderOptions {
+                style: markdown::RenderStyle::Document,
+                dark: false,
+                content_width: 260.0,
+                base_dir: None,
+            },
+            None,
+        );
+        let surface =
+            markdown::mount_prepared(prepared, None, markdown::MarkdownCallbacks::default());
+        let scroller = window::scroll(&surface.widget);
+        let win = gtk4::Window::builder()
+            .default_width(260)
+            .default_height(420)
+            .child(&scroller)
+            .build();
+        win.present();
+        pump_gtk_for(Duration::from_millis(60));
+
+        assert_eq!(surface.tables().len(), 1);
+        let table = &surface.tables()[0];
+        assert_eq!(table.total_row_count(), 500);
+        assert_eq!(
+            table.rendered_row_count(),
+            markdown::table::TABLE_INITIAL_ROWS
+        );
+        assert_eq!(
+            table.materialized_cell_count(),
+            (markdown::table::TABLE_INITIAL_ROWS + 1) * 6
+        );
+        assert_eq!(table.append_next_batch(), markdown::table::TABLE_ROW_BATCH);
+        assert_eq!(
+            table.rendered_row_count(),
+            markdown::table::TABLE_INITIAL_ROWS + markdown::table::TABLE_ROW_BATCH
+        );
+
+        // O(1) active selection tracking on table cells.
+        let mut labels = Vec::new();
+        collect_labels_in_widget(table.widget.upcast_ref(), &mut labels);
+        assert!(labels.len() >= 2);
+        let root = labels[0].root().expect("table window root");
+        labels[0].grab_focus();
+        labels[0].select_region(0, 2);
+        pump_gtk_for(Duration::from_millis(15));
+        assert_eq!(selection::tracked_root_count(), 1);
+        assert_eq!(
+            selection::active_label_for_root(&root),
+            Some(labels[0].clone())
+        );
+        labels[1].grab_focus();
+        labels[1].select_region(0, 2);
+        pump_gtk_for(Duration::from_millis(15));
+        assert_eq!(selection::tracked_root_count(), 1);
+        assert_eq!(
+            selection::active_label_for_root(&root),
+            Some(labels[1].clone())
+        );
+        assert!(
+            labels[0].selection_bounds().is_none_or(|(s, e)| s == e),
+            "selecting second cell must clear first cell in O(1)"
+        );
+        win.close();
+    });
+}
+
+#[test]
+fn anl_lnx_19_xvfb_editor_large_file_and_long_line_viewport_highlight() {
+    use libadwaita::prelude::AdwWindowExt;
+    use std::fmt::Write;
+    use std::time::Duration;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let big_rs = dir.path().join("big_sample.rs");
+        let mut src = String::with_capacity(3 * 1024 * 1024 + 32_768);
+        src.push_str("pub fn top_fn() -> u32 { 42 }\n");
+        let long_line = format!("let minified = \"{}\";\n", "a".repeat(24 * 1024));
+        src.push_str(&long_line);
+        let mut line_no = 2usize;
+        while src.len() < 3 * 1024 * 1024 {
+            let _ = writeln!(src, "pub fn generated_{line_no}() -> usize {{ {line_no} }}");
+            line_no += 1;
+        }
+        src.push_str("pub fn bottom_fn() -> u32 { 99 }\n");
+        std::fs::write(&big_rs, &src).unwrap();
+        assert!(src.len() > 2 * 1024 * 1024 && src.len() < 5 * 1024 * 1024);
+
+        let worker = worker::Worker::new();
+        let win = libadwaita::Window::builder()
+            .default_width(520)
+            .default_height(480)
+            .build();
+        let editor = editor::Editor::new(&worker, &win, &gtk4::ToggleButton::new());
+        win.set_content(Some(&editor.widget));
+        win.present();
+        editor.open(location::Location {
+            path: big_rs.clone(),
+            line: None,
+            col: None,
+        });
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(25));
+            editor.test_document_path().as_deref() == Some(big_rs.as_path())
+                && editor.test_highlight_window().is_some()
+        });
+        assert_eq!(editor.test_mode_stack_name().as_deref(), Some("source"));
+        assert!(
+            editor.test_is_read_only(),
+            "2–5 MB file must open in smooth read-only mode instead of hard rejecting"
+        );
+        let (win_start, win_end) = editor.test_highlight_window().unwrap();
+        assert!(
+            win_end - win_start < 400,
+            "viewport highlight window must stay bounded, got {win_start}..{win_end}"
+        );
+        let stamp_before = editor.test_file_stamp();
+        editor.test_poll_file();
+        pump_gtk_for(Duration::from_millis(40));
+        assert_eq!(editor.test_file_stamp(), stamp_before);
+        win.close();
+    });
+}
+
+#[test]
+fn anl_lnx_19_xvfb_stats_inplace_expand_search_debounce_and_passthrough() {
+    use crate::stats::StatsTestHandle;
+    use crate::stats_analytics::StatsSection;
+    use anulus_core::ledger::Timestamp;
+    use std::cell::Cell;
+    use std::fs;
+    use std::time::Duration;
+
+    fn has_vertical_scroll_controller(widget: &gtk4::Widget) -> bool {
+        let ctrls = widget.observe_controllers();
+        for idx in 0..ctrls.n_items() {
+            if let Some(obj) = ctrls.item(idx)
+                && let Ok(scroll) = obj.downcast::<gtk4::EventControllerScroll>()
+                && scroll
+                    .flags()
+                    .contains(gtk4::EventControllerScrollFlags::VERTICAL)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn find_first_hscroller(root: &gtk4::Widget) -> Option<gtk4::ScrolledWindow> {
+        if let Some(sc) = root.downcast_ref::<gtk4::ScrolledWindow>()
+            && sc.vscrollbar_policy() == gtk4::PolicyType::Never
+            && sc.has_css_class("stats-table-scroller")
+        {
+            return Some(sc.clone());
+        }
+        let mut child = root.first_child();
+        while let Some(node) = child {
+            if let Some(found) = find_first_hscroller(&node) {
+                return Some(found);
+            }
+            child = node.next_sibling();
+        }
+        None
+    }
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        fs::create_dir_all(home.join("root/runs")).unwrap();
+
+        let mut lines = String::new();
+        for i in 0..180usize {
+            let day = 1 + (i / 30);
+            let rec = serde_json::json!({
+                "ts": format!("2026-12-{day:02}T10:00:00Z"),
+                "event_id": format!("ev-inplace-{i:04}"),
+                "host": "ws-a",
+                "task_id": if i == 10 { "DEBOUNCE-HIT".to_owned() } else { format!("TASK-{i:04}") },
+                "job_id": format!("job-inplace-{i:04}"),
+                "brief_version": "v1",
+                "event": "delivered",
+                "role": "L3",
+                "engine": "eng-a",
+                "model": "model-a",
+                "model_family": "alpha",
+                "profile": "code",
+                "duration_sec": 5,
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+                "summary": format!("summary {i}")
+            });
+            lines.push_str(&rec.to_string());
+            lines.push('\n');
+        }
+        fs::write(home.join("root/runs/all.jsonl"), lines).unwrap();
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            "[level1]\nid = \"daily\"\npath = \"home/root\"\n\n[engines.eng-a]\nprogram = \"/bin/sh\"\nprotocol = \"acp\"\n\n[profiles]\ngeneral = [{ engine = \"eng-a\" }]\n",
+        )
+        .unwrap();
+
+        let worker = worker::Worker::new();
+        let started = Rc::new(Cell::new(false));
+        let cfg_clone = config_path.clone();
+        let home_clone = home.clone();
+        worker.call::<worker::Outcome<worker::Choices>>(
+            move |state| state.start(cfg_clone, &home_clone),
+            {
+                let started = started.clone();
+                move |res| {
+                    res.expect("start host");
+                    started.set(true);
+                }
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(16));
+            started.get()
+        });
+
+        let now_secs = Timestamp::parse_from_rfc3339("2026-12-21T00:00:00Z")
+            .unwrap()
+            .timestamp();
+        let handle = StatsTestHandle::open_with_options(
+            worker,
+            vec!["daily".into()],
+            StatsSection::Runs,
+            now_secs,
+            Some(glib::TimeZone::utc()),
+            |_| {},
+        );
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(20));
+            handle
+                .controller()
+                .is_some_and(|c| !c.is_loading() && c.current_report().is_some())
+        });
+        let ctrl = handle.controller().unwrap();
+        let win = handle.window().unwrap();
+        win.present();
+        pump_gtk_for(Duration::from_millis(40));
+
+        // 1. Horizontal stats table scroller installs vertical scroll passthrough.
+        let hscroll = find_first_hscroller(ctrl.page_widget().upcast_ref())
+            .expect("expected stats table scroller");
+        assert!(
+            has_vertical_scroll_controller(hscroll.upcast_ref()),
+            "stats table scroller must forward vertical wheel scrolling"
+        );
+
+        // 2. Expanding a run row toggles in place without replacing runs_inner_box.
+        let inner_before = ctrl.runs_inner_box().expect("runs inner box");
+        ctrl.toggle_run_expanded("ev-inplace-0000");
+        assert_eq!(
+            ctrl.runs_inner_box().as_ref(),
+            Some(&inner_before),
+            "toggle_run_expanded must not rebuild runs table"
+        );
+
+        // 3. Search input debounces (~150 ms) instead of synchronously filtering per keystroke.
+        ctrl.set_runs_search_text("DEBOUNCE-HIT");
+        pump_gtk_for(Duration::from_millis(20));
+        assert_eq!(
+            ctrl.filtered_runs_count(),
+            180,
+            "search must debounce before rebuilding table"
+        );
+        wait_until(|| {
+            pump_gtk_for(Duration::from_millis(25));
+            ctrl.filtered_runs_count() == 1
+        });
+
+        // 4. Usage family expand toggles in place without rebuilding the page card tree.
+        ctrl.select_section(StatsSection::Usage);
+        pump_gtk_for(Duration::from_millis(30));
+        let usage_last_child = ctrl.page_widget().last_child().expect("usage card");
+        ctrl.toggle_family("alpha");
+        assert_eq!(
+            ctrl.page_widget().last_child(),
+            Some(usage_last_child),
+            "toggle_family must not rebuild usage page"
+        );
+
+        drop(ctrl);
+        win.close();
+        pump_gtk_for(Duration::from_millis(20));
+    });
+}
+
+#[test]
+fn anl_lnx_19_composer_pasted_png_size_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let oversized = vec![0u8; chat::composer::MAX_PASTED_PNG_BYTES + 1];
+    assert!(chat::composer::save_pasted_png_bytes(&oversized, dir.path()).is_err());
 }
