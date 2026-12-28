@@ -32,10 +32,11 @@ pub(crate) fn within_budget(params: &Value) -> bool {
     consume(params, &mut budget).is_some()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum UserInputRoute {
     Form,
     CodexTool,
+    AcpPermissionChoice { reject_option_id: Option<String> },
 }
 
 pub(crate) struct InputForm {
@@ -51,18 +52,27 @@ impl UserInputRequest {
 }
 
 impl UserInputRoute {
-    pub fn result(self, disposition: UserInputDisposition) -> Value {
+    pub fn result(&self, disposition: UserInputDisposition) -> Value {
         match self {
             Self::CodexTool => json!({"answers":{}}),
             Self::Form if disposition == UserInputDisposition::Cancelled => {
                 json!({"action":"cancel"})
             }
             Self::Form => json!({"action":"decline"}),
+            Self::AcpPermissionChoice { reject_option_id } => {
+                if disposition == UserInputDisposition::Cancelled {
+                    json!({"outcome":{"outcome":"cancelled"}})
+                } else if let Some(reject_id) = reject_option_id {
+                    json!({"outcome":{"outcome":"selected","optionId":reject_id}})
+                } else {
+                    json!({"outcome":{"outcome":"cancelled"}})
+                }
+            }
         }
     }
 
     pub fn submit(
-        self,
+        &self,
         fields: &[UserInputField],
         answers: &[UserInputAnswer],
     ) -> RuntimeResult<Value> {
@@ -72,6 +82,14 @@ impl UserInputRoute {
                 json!({"answers":content.into_iter().map(|(key, value)| (key, json!({"answers":[value]}))).collect::<Map<_, _>>()})
             }
             Self::Form => json!({"action":"accept","content":content}),
+            Self::AcpPermissionChoice { .. } => {
+                let chosen = fields
+                    .first()
+                    .and_then(|field| content.get(&field.id))
+                    .and_then(Value::as_str)
+                    .ok_or_else(invalid)?;
+                json!({"outcome":{"outcome":"selected","optionId":chosen}})
+            }
         })
     }
 }
@@ -121,7 +139,13 @@ fn encode(field: &UserInputField, answer: &UserInputAnswer) -> Option<Value> {
     let offered = |value: &str| field.options.iter().any(|option| option.value == value);
     match (field.kind, values, answer.bool_value) {
         (Boolean, [], Some(value)) => Some(json!(value)),
-        (SingleSelect, [value], None) if field.allow_other || offered(value) => Some(json!(value)),
+        (SingleSelect, [value], None)
+            if offered(value)
+                || (field.allow_other
+                    && !(field.required && !field.is_secret && value.trim().is_empty())) =>
+        {
+            Some(json!(value))
+        }
         (MultiSelect, values, None)
             if values.len() >= field.min_items.unwrap_or(0)
                 && values.len() <= field.max_items.unwrap_or(MAX_OPTIONS)
@@ -185,30 +209,37 @@ fn schema_field(key: &str, property: &Value, required: bool) -> Option<UserInput
     if key.is_empty() || key.len() > MAX_TEXT {
         return None;
     }
-    let mut options = Vec::new();
-    let (mut min_items, mut max_items) = (None, None);
-    let kind = match property["type"].as_str()? {
-        "string"
-            if ["enum", "anyOf", "oneOf"]
-                .iter()
-                .any(|key| property.get(*key).is_some()) =>
-        {
-            options = schema_options(property)?;
-            SingleSelect
-        }
-        "array" => {
-            options = schema_options(&property["items"])?;
-            min_items = item_limit(property, "minItems")?;
-            max_items = item_limit(property, "maxItems")?;
-            if min_items.unwrap_or(0) > max_items.unwrap_or(MAX_OPTIONS).min(options.len()) {
-                return None;
+    let (kind, options, allow_other, min_items, max_items) = match property.get("type") {
+        Some(Value::String(kind)) => match kind.as_str() {
+            "string"
+                if ["enum", "anyOf", "oneOf"]
+                    .iter()
+                    .any(|key| property.get(*key).is_some()) =>
+            {
+                let (options, allow_other) = single_select_options(property)?;
+                (SingleSelect, options, allow_other, None, None)
             }
-            MultiSelect
+            "array" => {
+                let options = schema_options(&property["items"])?;
+                let min_items = item_limit(property, "minItems")?;
+                let max_items = item_limit(property, "maxItems")?;
+                if min_items.unwrap_or(0) > max_items.unwrap_or(MAX_OPTIONS).min(options.len()) {
+                    return None;
+                }
+                (MultiSelect, options, false, min_items, max_items)
+            }
+            "string" => (Text, Vec::new(), false, None, None),
+            "boolean" => (Boolean, Vec::new(), false, None, None),
+            "integer" => (Integer, Vec::new(), false, None, None),
+            "number" => (Number, Vec::new(), false, None, None),
+            _ => return None,
+        },
+        None if property.get("oneOf").is_some_and(Value::is_array)
+            || property.get("anyOf").is_some_and(Value::is_array) =>
+        {
+            let (options, allow_other) = single_select_options(property)?;
+            (SingleSelect, options, allow_other, None, None)
         }
-        "string" => Text,
-        "boolean" => Boolean,
-        "integer" => Integer,
-        "number" => Number,
         _ => return None,
     };
     let default = &property["default"];
@@ -220,7 +251,7 @@ fn schema_field(key: &str, property: &Value, required: bool) -> Option<UserInput
         description: text(&property["description"]),
         kind,
         required,
-        allow_other: false,
+        allow_other,
         is_secret,
         options,
         default_values: Vec::new(),
@@ -256,6 +287,51 @@ fn item_limit(property: &Value, name: &str) -> Option<Option<usize>> {
     property.get(name).map_or(Some(None), |limit| {
         Some(Some(limit.as_u64()?.try_into().ok()?))
     })
+}
+
+fn single_select_options(schema: &Value) -> Option<(Vec<UserInputOption>, bool)> {
+    if schema.get("enum").is_some() {
+        return schema_options(schema).map(|options| (options, false));
+    }
+    let entries = schema
+        .get("oneOf")
+        .or_else(|| schema.get("anyOf"))?
+        .as_array()?;
+    if entries.is_empty() || entries.len() > MAX_OPTIONS + 1 {
+        return None;
+    }
+    let mut options = Vec::new();
+    let mut allow_other = false;
+    for entry in entries {
+        if entry.get("const").is_some() {
+            let value = text(&entry["const"])?;
+            let label = text(&entry["title"]).unwrap_or_else(|| value.clone());
+            let description = text(&entry["description"]);
+            options.push(UserInputOption {
+                value,
+                label,
+                description,
+            });
+        } else if entry["type"] == "string"
+            && ["enum", "oneOf", "anyOf"]
+                .iter()
+                .all(|nested| entry.get(*nested).is_none())
+        {
+            allow_other = true;
+        } else {
+            return None;
+        }
+    }
+    if options.is_empty() || options.len() > MAX_OPTIONS {
+        return None;
+    }
+    (options
+        .iter()
+        .map(|option| &option.value)
+        .collect::<BTreeSet<_>>()
+        .len()
+        == options.len())
+    .then_some((options, allow_other))
 }
 
 fn schema_options(schema: &Value) -> Option<Vec<UserInputOption>> {

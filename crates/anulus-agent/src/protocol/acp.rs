@@ -300,8 +300,24 @@ pub(super) fn finished(result: &Value) -> RuntimeResult<Finish> {
     })
 }
 
+pub(crate) fn is_permission_choice(params: &Value) -> bool {
+    if params["toolCall"]["rawInput"]["questions"]
+        .as_array()
+        .is_some_and(|questions| !questions.is_empty())
+    {
+        return true;
+    }
+    params["options"].as_array().is_some_and(|options| {
+        options
+            .iter()
+            .filter(|option| option["kind"].as_str() == Some("allow_once"))
+            .count()
+            >= 2
+    })
+}
+
 pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
-    if method != "session/request_permission" {
+    if method != "session/request_permission" || is_permission_choice(params) {
         return None;
     }
     let tool = &params["toolCall"];
@@ -362,11 +378,110 @@ pub(super) fn approval(method: &str, params: &Value) -> Option<Approval> {
     })
 }
 
-pub(super) fn user_input(params: &Value) -> Option<user_input::InputForm> {
-    if params.get("mode").is_some_and(|mode| mode != "form") {
+pub(super) fn user_input(
+    method: &str,
+    params: &Value,
+) -> Option<(user_input::UserInputRoute, user_input::InputForm)> {
+    match method {
+        "elicitation/create" => {
+            if params.get("mode").is_some_and(|mode| mode != "form") {
+                return None;
+            }
+            user_input::form(params).map(|form| (user_input::UserInputRoute::Form, form))
+        }
+        "session/request_permission" if is_permission_choice(params) => permission_choice(params),
+        _ => None,
+    }
+}
+
+fn permission_choice(
+    params: &Value,
+) -> Option<(user_input::UserInputRoute, user_input::InputForm)> {
+    use std::collections::BTreeSet;
+    use user_input::{InputForm, MAX_OPTIONS, UserInputRoute, text};
+
+    let options = params["options"].as_array()?;
+    if options.len() > MAX_OPTIONS {
         return None;
     }
-    user_input::form(params)
+    let mut reject_once_id: Option<String> = None;
+    let mut reject_always_id: Option<String> = None;
+    let mut choices = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+
+    for option in options {
+        let id = option["optionId"]
+            .as_str()
+            .filter(|id| !id.is_empty() && id.len() <= MAX_APPROVAL_TEXT)
+            .map(str::to_owned)?;
+        match option["kind"].as_str() {
+            Some("reject_once") => {
+                reject_once_id.get_or_insert(id);
+            }
+            Some("reject_always") => {
+                reject_always_id.get_or_insert(id);
+            }
+            _ => {
+                if !seen_ids.insert(id.clone()) {
+                    continue;
+                }
+                let label =
+                    super::bounded_optional_text(option["name"].as_str(), MAX_APPROVAL_TEXT)
+                        .unwrap_or_else(|| id.clone());
+                choices.push(UserInputOption {
+                    value: id,
+                    label,
+                    description: text(&option["description"]),
+                });
+            }
+        }
+    }
+
+    if choices.is_empty() {
+        return None;
+    }
+
+    let tool = &params["toolCall"];
+    let first_question = tool["rawInput"]["questions"]
+        .as_array()
+        .and_then(|arr| arr.first());
+    let title = super::bounded_optional_text(tool["title"].as_str(), MAX_APPROVAL_TEXT);
+    let field_header = first_question
+        .and_then(|q| super::bounded_optional_text(q["header"].as_str(), MAX_APPROVAL_TEXT));
+    let field_label = first_question
+        .and_then(|q| super::bounded_optional_text(q["question"].as_str(), MAX_APPROVAL_TEXT))
+        .or_else(|| title.clone())
+        .unwrap_or_default();
+    let field_id = first_question
+        .and_then(|q| super::bounded_optional_text(q["id"].as_str(), MAX_APPROVAL_TEXT))
+        .unwrap_or_else(|| "choice".into());
+
+    let field = UserInputField {
+        id: field_id,
+        header: field_header,
+        label: field_label,
+        description: None,
+        kind: UserInputFieldKind::SingleSelect,
+        required: true,
+        allow_other: false,
+        is_secret: false,
+        options: choices,
+        default_values: Vec::new(),
+        default_bool: None,
+        min_items: None,
+        max_items: None,
+    };
+
+    Some((
+        UserInputRoute::AcpPermissionChoice {
+            reject_option_id: reject_once_id.or(reject_always_id),
+        },
+        InputForm {
+            title,
+            item: string(&tool["toolCallId"]).filter(|id| id.len() <= MAX_APPROVAL_TEXT),
+            fields: vec![field],
+        },
+    ))
 }
 
 pub(crate) fn text_chunks(content: &Value) -> impl Iterator<Item = &str> {

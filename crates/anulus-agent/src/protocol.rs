@@ -315,9 +315,13 @@ impl Protocol {
         }
     }
 
-    pub fn user_input(&self, method: &str, params: &Value) -> Option<user_input::InputForm> {
+    pub fn user_input(
+        &self,
+        method: &str,
+        params: &Value,
+    ) -> Option<(user_input::UserInputRoute, user_input::InputForm)> {
         match self.adapter {
-            Adapter::Acp => acp::user_input(params),
+            Adapter::Acp => acp::user_input(method, params),
             Adapter::Codex => codex::user_input(method, params),
         }
     }

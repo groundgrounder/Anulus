@@ -442,15 +442,22 @@ struct PendingUserInput {
     request: UserInputRequest,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum RequestRoute {
     Approval(ApprovalRoute),
     UserInput(UserInputRoute),
 }
 
 impl RequestRoute {
-    fn for_method(adapter: Adapter, method: &str) -> Option<Self> {
+    fn for_method(adapter: Adapter, method: &str, params: &Value) -> Option<Self> {
         Some(match (adapter, method) {
+            (Adapter::Acp, "session/request_permission")
+                if protocol::acp::is_permission_choice(params) =>
+            {
+                Self::UserInput(UserInputRoute::AcpPermissionChoice {
+                    reject_option_id: None,
+                })
+            }
             (Adapter::Acp, "session/request_permission") => {
                 Self::Approval(ApprovalRoute::AcpPermission)
             }
@@ -469,7 +476,7 @@ impl RequestRoute {
         })
     }
 
-    fn decline(self) -> Value {
+    fn decline(&self) -> Value {
         match self {
             Self::Approval(route) => route.result(None),
             Self::UserInput(route) => route.result(UserInputDisposition::Declined),
@@ -827,7 +834,8 @@ impl Worker {
     }
 
     fn refuse_opening_request(&mut self, id: &Value, method: &str) -> RuntimeResult<()> {
-        let Some(route) = RequestRoute::for_method(self.protocol.adapter, method) else {
+        let Some(route) = RequestRoute::for_method(self.protocol.adapter, method, &Value::Null)
+        else {
             return self.unsupported(id);
         };
         self.respond(id, route.decline())
@@ -1762,7 +1770,7 @@ impl Worker {
     }
 
     fn inbound_request(&mut self, id: Value, method: &str, params: &Value) -> RuntimeResult<()> {
-        let Some(route) = RequestRoute::for_method(self.protocol.adapter, method) else {
+        let Some(route) = RequestRoute::for_method(self.protocol.adapter, method, params) else {
             return self.unsupported(&id);
         };
         if self.protocol.session_of(params) != Some(self.session().0.as_str()) {
@@ -1880,7 +1888,7 @@ impl Worker {
             active.handled_requests += 1;
             return self.respond(&wire_id, route.result(disposition));
         }
-        let Some(form) = self.protocol.user_input(method, params) else {
+        let Some((route, form)) = self.protocol.user_input(method, params) else {
             active.handled_requests += 1;
             return self.respond(&wire_id, route.result(UserInputDisposition::Declined));
         };

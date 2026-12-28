@@ -5208,3 +5208,430 @@ fn long_approval_wait_is_deducted_from_total_turn_timeout() {
     assert_eq!(session.state(), SessionState::Ready);
     peer.close_acp(&session);
 }
+
+#[test]
+fn acp_user_input_supports_one_of_and_any_of_free_string_branch_and_rejects_blank_required_other() {
+    let (session, peer) = acp();
+    let turn = started(&session, "free text select");
+    let prompt = peer.call("session/prompt");
+
+    // Outer type omitted with anyOf, outer type "string" with oneOf + custom default,
+    // plus an optional oneOf with free string branch.
+    acp_input(
+        &peer,
+        "free-select",
+        json!({
+            "type":"object",
+            "required":["q1","q2"],
+            "properties":{
+                "q1":{
+                    "title":"Choice A",
+                    "anyOf":[
+                        {"const":"a","title":"Alpha"},
+                        {"const":"b","title":"Beta"},
+                        {"type":"string","title":"Other","description":"Custom"}
+                    ]
+                },
+                "q2":{
+                    "type":"string",
+                    "title":"Choice B",
+                    "default":"preset-custom",
+                    "oneOf":[
+                        {"const":"x","title":"Ex"},
+                        {"type":"string"}
+                    ]
+                },
+                "q3":{
+                    "anyOf":[
+                        {"const":"opt","title":"Opt"},
+                        {"type":"string"}
+                    ]
+                }
+            }
+        }),
+    );
+    let request = user_input(&session, turn);
+    assert_eq!(request.fields.len(), 3);
+    for field in &request.fields {
+        assert_eq!(field.kind, UserInputFieldKind::SingleSelect);
+        assert!(field.allow_other);
+    }
+    assert_eq!(request.fields[0].options.len(), 2);
+    assert_eq!(request.fields[1].options.len(), 1);
+    assert_eq!(request.fields[1].default_values, ["preset-custom"]);
+    assert!(request.fields[0].required);
+    assert!(request.fields[1].required);
+    assert!(!request.fields[2].required);
+
+    // Pure whitespace custom answer on required SingleSelect with allow_other must be rejected
+    // without clearing the pending request.
+    assert_eq!(
+        session
+            .respond_user_input(
+                request.id,
+                UserInputResponse::Submit(vec![answer("q1", &["   "]), answer("q2", &["x"])])
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+    assert_eq!(session.state(), SessionState::AwaitingApproval);
+    assert!(peer.outbound.try_recv().is_err());
+
+    // Submit preset option for q1, custom text for q2, blank custom for optional q3.
+    session
+        .respond_user_input(
+            request.id,
+            UserInputResponse::Submit(vec![
+                answer("q1", &["a"]),
+                answer("q2", &["my custom value"]),
+                answer("q3", &["  "]),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap(),
+        json!({
+            "jsonrpc":"2.0",
+            "id":"free-select",
+            "result":{
+                "action":"accept",
+                "content":{"q1":"a","q2":"my custom value","q3":"  "}
+            }
+        })
+    );
+    user_input_resolved(&session, request.id, UserInputDisposition::Submitted);
+
+    // Invalid free-text branch forms must fail closed with {"action":"decline"}.
+    let mut sixty_four_plus_other: Vec<Value> =
+        (0..64).map(|i| json!({"const": format!("o{i}")})).collect();
+    sixty_four_plus_other.push(json!({"type":"string"}));
+    let sixty_five_consts: Vec<Value> =
+        (0..65).map(|i| json!({"const": format!("o{i}")})).collect();
+    let invalid_schemas = [
+        // Illegal branch type
+        json!({"properties":{"q":{"anyOf":[{"const":"a"},{"type":"integer"}]}}}),
+        // Non-string const
+        json!({"properties":{"q":{"oneOf":[{"const":1},{"type":"string"}]}}}),
+        // Nested enum in string branch
+        json!({"properties":{"q":{"anyOf":[{"const":"a"},{"type":"string","enum":["b"]}]}}}),
+        // Only free string branch with no fixed options
+        json!({"properties":{"q":{"oneOf":[{"type":"string"}]}}}),
+        // Duplicate const values
+        json!({"properties":{"q":{"anyOf":[{"const":"a"},{"const":"a"},{"type":"string"}]}}}),
+        // 65 const options (exceeds MAX_OPTIONS)
+        json!({"properties":{"q":{"oneOf": sixty_five_consts}}}),
+        // Array MultiSelect must not accept free string branch
+        json!({"properties":{"q":{"type":"array","items":{"anyOf":[{"const":"a"},{"type":"string"}]}}}}),
+    ];
+    for (idx, schema) in invalid_schemas.into_iter().enumerate() {
+        acp_input(&peer, format!("bad-{idx}"), schema);
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+            json!({"action":"decline"}),
+            "schema {idx} should decline"
+        );
+    }
+
+    // Boundary: 64 const options + 1 free string branch is accepted.
+    acp_input(
+        &peer,
+        "boundary-64",
+        json!({"properties":{"q":{"oneOf": sixty_four_plus_other}}}),
+    );
+    let boundary = user_input(&session, turn);
+    assert_eq!(boundary.fields[0].options.len(), 64);
+    assert!(boundary.fields[0].allow_other);
+    session
+        .respond_user_input(
+            boundary.id,
+            UserInputResponse::Submit(vec![answer("q", &["custom-65"])]),
+        )
+        .unwrap();
+    assert_eq!(
+        peer.outbound.recv_timeout(WAIT).unwrap()["result"],
+        json!({"action":"accept","content":{"q":"custom-65"}})
+    );
+    user_input_resolved(&session, boundary.id, UserInputDisposition::Submitted);
+
+    peer.acp_finish(&prompt, "end_turn", None);
+    finished(&session, turn, TurnStatus::Completed);
+    peer.close_acp(&session);
+}
+
+#[test]
+fn acp_permission_choice_waits_in_auto_approve_and_read_only_and_keeps_acp_outcome_wire_format() {
+    for access_scope in [AccessScope::Write, AccessScope::ReadOnly] {
+        let (engine, peer) = mock(ACP);
+        let mut cfg = config(Adapter::Acp);
+        cfg.access_scope = access_scope;
+        cfg.permission_mode = PermissionMode::AutoApprove;
+        let session = runtime([engine]).start(cfg).unwrap();
+        peer.init(Adapter::Acp, "session/new");
+        ready(&session);
+
+        let turn = started(&session, "permission choice test");
+        let prompt = peer.call("session/prompt");
+
+        // 1. Multiple allow_once options (with reject_once + reject_always): must NOT auto-approve.
+        peer.frame(json!({
+            "jsonrpc":"2.0",
+            "method":"session/request_permission",
+            "id":"perm-multi",
+            "params":{
+                "sessionId":"acp-engine",
+                "toolCall":{"toolCallId":"tc-1","title":"Pick target","kind":"edit","locations":[{"path":"/outside/forbidden"}]},
+                "options":[
+                    {"optionId":"opt-a","name":"Option A","kind":"allow_once"},
+                    {"optionId":"opt-b","name":"Option B","kind":"allow_once"},
+                    {"optionId":"rej-1","name":"Skip","kind":"reject_once"},
+                    {"optionId":"rej-all","name":"Never","kind":"reject_always"}
+                ]
+            }
+        }));
+        let req = user_input(&session, turn);
+        assert_eq!(req.title.as_deref(), Some("Pick target"));
+        assert_eq!(req.fields.len(), 1);
+        assert_eq!(req.fields[0].id, "choice");
+        assert_eq!(req.fields[0].label, "Pick target");
+        assert_eq!(req.fields[0].kind, UserInputFieldKind::SingleSelect);
+        assert!(req.fields[0].required);
+        assert!(!req.fields[0].allow_other);
+        assert_eq!(
+            req.fields[0]
+                .options
+                .iter()
+                .map(|o| (o.value.as_str(), o.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("opt-a", "Option A"), ("opt-b", "Option B")]
+        );
+        assert!(peer.outbound.try_recv().is_err());
+
+        session
+            .respond_user_input(
+                req.id,
+                UserInputResponse::Submit(vec![answer("choice", &["opt-b"])]),
+            )
+            .unwrap();
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap(),
+            json!({
+                "jsonrpc":"2.0",
+                "id":"perm-multi",
+                "result":{"outcome":{"outcome":"selected","optionId":"opt-b"}}
+            })
+        );
+        user_input_resolved(&session, req.id, UserInputDisposition::Submitted);
+
+        // 2. toolCall.rawInput.questions non-empty with reject_once: decline selects reject_once.
+        peer.frame(json!({
+            "jsonrpc":"2.0",
+            "method":"session/request_permission",
+            "id":"perm-q-reject",
+            "params":{
+                "sessionId":"acp-engine",
+                "toolCall":{
+                    "toolCallId":"tc-2",
+                    "title":"Fallback title",
+                    "rawInput":{"questions":[{"id":"env","header":"Env","question":"Which env?"}]}
+                },
+                "options":[
+                    {"optionId":"staging","name":"Staging","kind":"allow_once"},
+                    {"optionId":"skip","name":"Skip","kind":"reject_once"}
+                ]
+            }
+        }));
+        let req2 = user_input(&session, turn);
+        assert_eq!(req2.fields[0].id, "env");
+        assert_eq!(req2.fields[0].header.as_deref(), Some("Env"));
+        assert_eq!(req2.fields[0].label, "Which env?");
+        session
+            .respond_user_input(req2.id, UserInputResponse::Decline)
+            .unwrap();
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap(),
+            json!({
+                "jsonrpc":"2.0",
+                "id":"perm-q-reject",
+                "result":{"outcome":{"outcome":"selected","optionId":"skip"}}
+            })
+        );
+        user_input_resolved(&session, req2.id, UserInputDisposition::Declined);
+
+        // 3. reject_always fallback when reject_once is absent, and cancelled when no reject option exists.
+        peer.frame(json!({
+            "jsonrpc":"2.0",
+            "method":"session/request_permission",
+            "id":"perm-reject-always",
+            "params":{
+                "sessionId":"acp-engine",
+                "toolCall":{"toolCallId":"tc-3a","title":"Choose always"},
+                "options":[
+                    {"optionId":"one","name":"One","kind":"allow_once"},
+                    {"optionId":"two","name":"Two","kind":"allow_once"},
+                    {"optionId":"never","name":"Never","kind":"reject_always"}
+                ]
+            }
+        }));
+        let req_always = user_input(&session, turn);
+        session
+            .respond_user_input(req_always.id, UserInputResponse::Decline)
+            .unwrap();
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap(),
+            json!({
+                "jsonrpc":"2.0",
+                "id":"perm-reject-always",
+                "result":{"outcome":{"outcome":"selected","optionId":"never"}}
+            })
+        );
+        user_input_resolved(&session, req_always.id, UserInputDisposition::Declined);
+
+        peer.frame(json!({
+            "jsonrpc":"2.0",
+            "method":"session/request_permission",
+            "id":"perm-no-reject",
+            "params":{
+                "sessionId":"acp-engine",
+                "toolCall":{"toolCallId":"tc-3","title":"Choose"},
+                "options":[
+                    {"optionId":"one","name":"One","kind":"allow_once"},
+                    {"optionId":"two","name":"Two","kind":"allow_once"}
+                ]
+            }
+        }));
+        let req3 = user_input(&session, turn);
+        session
+            .respond_user_input(req3.id, UserInputResponse::Decline)
+            .unwrap();
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap(),
+            json!({
+                "jsonrpc":"2.0",
+                "id":"perm-no-reject",
+                "result":{"outcome":{"outcome":"cancelled"}}
+            })
+        );
+        user_input_resolved(&session, req3.id, UserInputDisposition::Declined);
+
+        // 4. Error / over-budget / mismatch cases on session/request_permission must return ACP cancelled,
+        //    never elicitation {"action":"decline"}.
+        let too_many: Vec<Value> = (0..65)
+            .map(|i| json!({"optionId": format!("o{i}"),"name": format!("O{i}"),"kind":"allow_once"}))
+            .collect();
+        let huge_title = "x".repeat(130 * 1024);
+        for (id, session_id, title, options) in [
+            (
+                "err-session",
+                "wrong",
+                "Q",
+                json!([
+                    {"optionId":"a","kind":"allow_once"},
+                    {"optionId":"b","kind":"allow_once"}
+                ]),
+            ),
+            (
+                "err-empty-choices",
+                "acp-engine",
+                "Q",
+                json!([
+                    {"optionId":"r1","kind":"reject_once"},
+                    {"optionId":"r2","kind":"reject_always"}
+                ]),
+            ),
+            ("err-too-many", "acp-engine", "Q", Value::Array(too_many)),
+            (
+                "err-oversize-id",
+                "acp-engine",
+                "Q",
+                json!([
+                    {"optionId":"a".repeat(4097),"kind":"allow_once"},
+                    {"optionId":"b","kind":"allow_once"}
+                ]),
+            ),
+            (
+                "err-budget",
+                "acp-engine",
+                huge_title.as_str(),
+                json!([
+                    {"optionId":"a","kind":"allow_once"},
+                    {"optionId":"b","kind":"allow_once"}
+                ]),
+            ),
+        ] {
+            let mut params = json!({
+                "sessionId": session_id,
+                "toolCall":{"toolCallId":"tc-err","title":title},
+                "options": options
+            });
+            if id == "err-empty-choices" {
+                params["toolCall"]["rawInput"] = json!({"questions":[{"question":"pick"}]});
+            }
+            peer.frame(json!({
+                "jsonrpc":"2.0",
+                "method":"session/request_permission",
+                "id":id,
+                "params":params
+            }));
+            assert_eq!(
+                peer.outbound.recv_timeout(WAIT).unwrap(),
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "result":{"outcome":{"outcome":"cancelled"}}
+                }),
+                "case {id} must respond with ACP cancelled"
+            );
+        }
+
+        // 5. Regular single allow_once tool approval in AutoApprove still auto-allows without regression.
+        peer.approval(json!("normal-approval"), "tool-ok");
+        let approval_req = approval(&session, turn);
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap(),
+            json!({
+                "jsonrpc":"2.0",
+                "id":"normal-approval",
+                "result":{"outcome":{"outcome":"selected","optionId":"approve-example"}}
+            })
+        );
+        assert_eq!(
+            next(&session),
+            AgentEvent::ApprovalResolved {
+                id: approval_req.id,
+                disposition: ApprovalDisposition::Allowed
+            }
+        );
+
+        // 6. Pending permission choice cancelled when turn is cancelled.
+        peer.frame(json!({
+            "jsonrpc":"2.0",
+            "method":"session/request_permission",
+            "id":"perm-cancel",
+            "params":{
+                "sessionId":"acp-engine",
+                "toolCall":{"toolCallId":"tc-cancel","title":"Cancel me"},
+                "options":[
+                    {"optionId":"a","name":"A","kind":"allow_once"},
+                    {"optionId":"b","name":"B","kind":"allow_once"},
+                    {"optionId":"rej","name":"Reject","kind":"reject_once"}
+                ]
+            }
+        }));
+        let req_cancel = user_input(&session, turn);
+        session.cancel(turn).unwrap();
+        assert_eq!(
+            peer.outbound.recv_timeout(WAIT).unwrap(),
+            json!({
+                "jsonrpc":"2.0",
+                "id":"perm-cancel",
+                "result":{"outcome":{"outcome":"cancelled"}}
+            })
+        );
+        peer.call("session/cancel");
+        peer.acp_finish(&prompt, "cancelled", None);
+        user_input_resolved(&session, req_cancel.id, UserInputDisposition::Cancelled);
+        finished(&session, turn, TurnStatus::Cancelled);
+        peer.close_acp(&session);
+    }
+}

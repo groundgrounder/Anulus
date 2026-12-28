@@ -1,9 +1,14 @@
 use super::*;
 
-pub(super) fn user_input(method: &str, params: &Value) -> Option<user_input::InputForm> {
-    use user_input::{InputForm, MAX_FIELDS, MAX_OPTIONS, text};
+pub(super) fn user_input(
+    method: &str,
+    params: &Value,
+) -> Option<(user_input::UserInputRoute, user_input::InputForm)> {
+    use user_input::{InputForm, MAX_FIELDS, MAX_OPTIONS, UserInputRoute, text};
     if method == "mcpServer/elicitation/request" {
-        return (params["mode"] == "form").then(|| user_input::form(params))?;
+        return (params["mode"] == "form")
+            .then(|| user_input::form(params))?
+            .map(|form| (UserInputRoute::Form, form));
     }
     let questions = params["questions"].as_array()?;
     if questions.is_empty() || questions.len() > MAX_FIELDS {
@@ -58,11 +63,14 @@ pub(super) fn user_input(method: &str, params: &Value) -> Option<user_input::Inp
             })
         })
         .collect::<Option<_>>()?;
-    Some(InputForm {
-        title: None,
-        item: Some(text(&params["itemId"]).filter(|id| !id.is_empty())?),
-        fields,
-    })
+    Some((
+        UserInputRoute::CodexTool,
+        InputForm {
+            title: None,
+            item: Some(text(&params["itemId"]).filter(|id| !id.is_empty())?),
+            fields,
+        },
+    ))
 }
 
 pub(super) fn open(protocol: &Protocol, resume: Option<&EngineSessionId>) -> (&'static str, Value) {
