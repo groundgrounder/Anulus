@@ -3185,12 +3185,6 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "Token" } }
       }
     },
-    "stats.trial_badge": {
-      "localizations": {
-        "en": { "stringUnit": { "state": "translated", "value": "Trial" } },
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "试跑中" } }
-      }
-    },
     "stats.unavailable": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "—" } },

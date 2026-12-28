@@ -2866,15 +2866,15 @@ struct MarkdownEditorSettingsStatsTests {
     @Test("statsUsage: breakdown donut groups tail beyond top 5 into Other with 100% conservation and labels unrouted interactive profiles")
     func breakdownDonutAndInteractiveProfileLabel() throws {
         defer { L10n.resetConfigurationForTesting() }
-        let items: [(id: String, label: String, tokens: Double, isTrial: Bool)] = [
-            ("g1", "alpha", 500, false),
-            ("g2", "beta", 250, false),
-            ("g3", "gamma", 100, false),
-            ("g4", "delta", 75, true),
-            ("g5", "epsilon", 40, false),
-            ("g6", "zeta", 25, false),
-            ("g7", "eta", 10, false),
-            ("g0", "zero", 0, false),
+        let items: [(id: String, label: String, tokens: Double)] = [
+            ("g1", "alpha", 500),
+            ("g2", "beta", 250),
+            ("g3", "gamma", 100),
+            ("g4", "delta", 75),
+            ("g5", "epsilon", 40),
+            ("g6", "zeta", 25),
+            ("g7", "eta", 10),
+            ("g0", "zero", 0),
         ]
         let slices = StatsAnalytics.breakdownDonutSlices(from: items, otherLabel: "其他")
         #expect(slices.count == 6)
@@ -3011,10 +3011,10 @@ struct MarkdownEditorSettingsStatsTests {
                 name: "alpha",
                 metrics: makeMetrics(tokens: 100, runs: 8),
                 models: [
-                    StatsModelStatsInfo(name: "z", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 1)),
-                    StatsModelStatsInfo(name: "a", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 3)),
-                    StatsModelStatsInfo(name: "b", isTrial: true, metrics: makeMetrics(tokens: 100, runs: 3)),
-                    StatsModelStatsInfo(name: "high", isTrial: false, metrics: makeMetrics(tokens: 200, runs: 1)),
+                    StatsModelStatsInfo(name: "z", metrics: makeMetrics(tokens: 100, runs: 1)),
+                    StatsModelStatsInfo(name: "a", metrics: makeMetrics(tokens: 100, runs: 3)),
+                    StatsModelStatsInfo(name: "b", metrics: makeMetrics(tokens: 100, runs: 3)),
+                    StatsModelStatsInfo(name: "high", metrics: makeMetrics(tokens: 200, runs: 1)),
                 ]
             ),
         ])
@@ -3023,10 +3023,10 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(alphaFamily.models.map(\.name) == ["high", "a", "b", "z"])
 
         let models = StatsAnalytics.sortedBreakdownModels([
-            StatsModelStatsInfo(name: "b", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 4)),
-            StatsModelStatsInfo(name: "a", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 4)),
-            StatsModelStatsInfo(name: "big", isTrial: false, metrics: makeMetrics(tokens: 200, runs: 1)),
-            StatsModelStatsInfo(name: "more-runs", isTrial: false, metrics: makeMetrics(tokens: 100, runs: 9)),
+            StatsModelStatsInfo(name: "b", metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsModelStatsInfo(name: "a", metrics: makeMetrics(tokens: 100, runs: 4)),
+            StatsModelStatsInfo(name: "big", metrics: makeMetrics(tokens: 200, runs: 1)),
+            StatsModelStatsInfo(name: "more-runs", metrics: makeMetrics(tokens: 100, runs: 9)),
         ])
         #expect(models.map(\.name) == ["big", "more-runs", "a", "b"])
 
@@ -3626,10 +3626,10 @@ struct MarkdownEditorSettingsStatsTests {
             ),
             byModelFamily: [],
             byModel: [
-                StatsModelStatsInfo(name: "m-fast-good", isTrial: false, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
-                StatsModelStatsInfo(name: "m-slow-good", isTrial: false, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
-                StatsModelStatsInfo(name: "m-fast-bad", isTrial: true, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
-                StatsModelStatsInfo(name: "m-slow-bad", isTrial: false, metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-fast-good", metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-slow-good", metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-fast-bad", metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
+                StatsModelStatsInfo(name: "m-slow-bad", metrics: sampleMetrics(median: 999, tokens: 1, cost: 999, cacheHit: 0.01)),
             ],
             byEngine: [], byProfile: [], byWorkspace: [],
             runs: cohortRuns,
@@ -3663,7 +3663,6 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(matrix.quadrant(for: try #require(byName["m-slow-bad"])) == .slowRisky)
         #expect(abs((byName["m-fast-good"]?.costPerMillionUsd ?? 0) - 2.0) < 0.0001)
         #expect(abs((byName["m-fast-good"]?.cacheHitRate ?? 0) - (1_800_000.0 / 1_900_000.0)) < 0.0001)
-        #expect(byName["m-fast-bad"]?.isTrial == true)
 
         // 7. Runs filtering: reverse chronological order, status filter, keyword search
         let allFiltered = StatsAnalytics.filteredRuns(from: runs, status: .all, searchText: "")
@@ -3836,7 +3835,7 @@ struct MarkdownEditorSettingsStatsTests {
         let verifyOnlyReport = StatsReportInfo(
             overall: makeMetrics(count: 1, pass: 1),
             byModelFamily: [],
-            byModel: [StatsModelStatsInfo(name: "shared", isTrial: false, metrics: makeMetrics(count: 1, pass: 1, duration: 900))],
+            byModel: [StatsModelStatsInfo(name: "shared", metrics: makeMetrics(count: 1, pass: 1, duration: 900))],
             byEngine: [],
             byProfile: [],
             byWorkspace: [],
@@ -3853,7 +3852,7 @@ struct MarkdownEditorSettingsStatsTests {
         let cohortReport = StatsReportInfo(
             overall: makeMetrics(count: 3),
             byModelFamily: [],
-            byModel: [StatsModelStatsInfo(name: "shared", isTrial: false, metrics: makeMetrics(count: 3, tokens: 300, cache: 900, cost: 22.0, duration: 300))],
+            byModel: [StatsModelStatsInfo(name: "shared", metrics: makeMetrics(count: 3, tokens: 300, cache: 900, cost: 22.0, duration: 300))],
             byEngine: [],
             byProfile: [],
             byWorkspace: [],
@@ -4037,7 +4036,6 @@ struct MarkdownEditorSettingsStatsTests {
         #expect(StatsRunStatusFilter.allCases.filter {
             StatsAnalytics.matchesStatusFilter(.interactiveTurn, filter: $0)
         } == [.all, .interactive])
-        #expect(showcase.byModel.first { $0.name == "alpha-mini" }?.isTrial == true)
         #expect(showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.verifyPassed } == showcase.overall.verifyPassed)
         #expect(showcase.l3AttributedQuality.reduce(UInt64(0)) { $0 + $1.verifyRework } == showcase.overall.verifyRework)
         let showcaseQuality = StatsAnalytics.qualitySummary(from: showcase)

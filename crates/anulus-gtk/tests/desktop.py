@@ -2617,7 +2617,7 @@ def verify_stats_light(desktop, stwid):
     assert "[redacted]" in raw_csv, "expected [redacted] marker in report.csv"
     csv_rows = list(csv.reader(raw_csv.splitlines()))
     assert len(csv_rows) > 4, len(csv_rows)
-    assert csv_rows[0][:4] == ["view", "group", "family", "is_trial"], csv_rows[0]
+    assert csv_rows[0][:3] == ["view", "group", "family"] and "is_trial" not in csv_rows[0], csv_rows[0]
     assert all(len(r) == len(csv_rows[0]) for r in csv_rows[1:]), "inconsistent CSV column counts"
     assert any(r[0] == "overall" for r in csv_rows[1:]), "CSV missing overall row"
     assert any(r[0] == "run" for r in csv_rows[1:]), "CSV missing run rows"

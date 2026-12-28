@@ -1255,6 +1255,7 @@ impl StatsController {
                     host: host.as_deref(),
                     start,
                     end: None,
+                    engines: None,
                 };
                 state.stats_report(&filter)
             },
@@ -3472,15 +3473,6 @@ fn append_model_row(
         false,
         pango::EllipsizeMode::End,
     ));
-    if model.is_trial {
-        let trial = ui::label(
-            Some(text(Key::TrialLabel)),
-            &["kpi-badge", "kpi-badge-warn"],
-            0.5,
-        );
-        trial.set_valign(gtk4::Align::Center);
-        name_box.append(&trial);
-    }
     let row = build_breakdown_row(&name_box, &model.metrics, overall_tokens, cols);
     if indented {
         row.add_css_class("stats-sub-row");
@@ -3603,15 +3595,6 @@ fn build_model_comparison_table(matrix: &StatsEfficiencyMatrix) -> gtk4::Box {
             };
             name_lbl.set_tooltip_text(Some(&name_tip));
             name_box.append(&name_lbl);
-            if pt.is_trial {
-                let trial = ui::label(
-                    Some(text(Key::TrialLabel)),
-                    &["kpi-badge", "kpi-badge-warn"],
-                    0.5,
-                );
-                trial.set_valign(gtk4::Align::Center);
-                name_box.append(&trial);
-            }
             row.append(&name_box);
 
             append_sized_col(

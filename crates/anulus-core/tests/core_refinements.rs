@@ -204,7 +204,7 @@ fn verification_quality_is_attributed_to_the_actual_l3_family_and_model() {
             event,
         });
     }
-    let report = aggregate(&rows, Default::default(), 5).unwrap();
+    let report = aggregate(&rows, Default::default()).unwrap();
     assert_eq!(report.overall.total_runs, 4);
     assert_eq!(report.l3_attributed_quality.len(), 1);
     let quality = &report.l3_attributed_quality[0];

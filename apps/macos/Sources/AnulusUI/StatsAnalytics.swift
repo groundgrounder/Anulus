@@ -41,22 +41,19 @@ public struct StatsBreakdownSlice: Equatable, Identifiable, Sendable {
     public let tokens: Double
     public let share: Double
     public let isOther: Bool
-    public let isTrial: Bool
 
     public nonisolated init(
         id: String,
         label: String,
         tokens: Double,
         share: Double,
-        isOther: Bool = false,
-        isTrial: Bool = false
+        isOther: Bool = false
     ) {
         self.id = id
         self.label = label
         self.tokens = tokens
         self.share = share
         self.isOther = isOther
-        self.isTrial = isTrial
     }
 }
 
@@ -225,7 +222,6 @@ public struct StatsModelEfficiencyPoint: Equatable, Identifiable, Sendable {
     public let medianDurationSec: Double?
     public let cacheHitRate: Double?
     public let costPerMillionUsd: Double?
-    public let isTrial: Bool
 
     public nonisolated init(
         id: String,
@@ -240,8 +236,7 @@ public struct StatsModelEfficiencyPoint: Equatable, Identifiable, Sendable {
         techBugReworkRate: Double,
         medianDurationSec: Double?,
         cacheHitRate: Double?,
-        costPerMillionUsd: Double?,
-        isTrial: Bool
+        costPerMillionUsd: Double?
     ) {
         self.id = id
         self.modelFamily = modelFamily
@@ -256,7 +251,6 @@ public struct StatsModelEfficiencyPoint: Equatable, Identifiable, Sendable {
         self.medianDurationSec = medianDurationSec
         self.cacheHitRate = cacheHitRate
         self.costPerMillionUsd = costPerMillionUsd
-        self.isTrial = isTrial
     }
 }
 
@@ -747,7 +741,7 @@ public enum StatsAnalytics {
     }
 
     public nonisolated static func breakdownDonutSlices(
-        from items: [(id: String, label: String, tokens: Double, isTrial: Bool)],
+        from items: [(id: String, label: String, tokens: Double)],
         otherLabel: String,
         maxPrimarySlices: Int = 5
     ) -> [StatsBreakdownSlice] {
@@ -770,8 +764,7 @@ public enum StatsAnalytics {
                     label: item.label,
                     tokens: item.tokens,
                     share: item.tokens / total,
-                    isOther: false,
-                    isTrial: item.isTrial
+                    isOther: false
                 )
             }
             let otherTokens = positive.dropFirst(limit).reduce(0.0) { $0 + $1.tokens }
@@ -781,8 +774,7 @@ public enum StatsAnalytics {
                     label: otherLabel,
                     tokens: otherTokens,
                     share: otherTokens / total,
-                    isOther: true,
-                    isTrial: false
+                    isOther: true
                 )
             ]
         }
@@ -793,8 +785,7 @@ public enum StatsAnalytics {
                 label: item.label,
                 tokens: item.tokens,
                 share: item.tokens / total,
-                isOther: false,
-                isTrial: item.isTrial
+                isOther: false
             )
         }
     }
@@ -1195,29 +1186,6 @@ public enum StatsAnalytics {
             l3RunsByKey[key, default: []].append(run)
         }
 
-        var familyModelTrialLookup: [FamilyModelKey: Bool] = [:]
-        var knownFamilies: Set<String> = []
-        for family in report.byModelFamily {
-            knownFamilies.insert(family.name)
-            for modelEntry in family.models {
-                let key = FamilyModelKey(family: family.name, model: modelEntry.name)
-                familyModelTrialLookup[key] = modelEntry.isTrial
-            }
-        }
-        let modelTrialLookup = Dictionary(
-            report.byModel.compactMap { entry -> (String, Bool)? in
-                guard let name = entry.name else { return nil }
-                return (name, entry.isTrial)
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
-        var attributedModelCounts: [String: Int] = [:]
-        for record in report.l3AttributedQuality {
-            if let model = record.model {
-                attributedModelCounts[model, default: 0] += 1
-            }
-        }
-
         var points: [StatsModelEfficiencyPoint] = []
         points.reserveCapacity(report.l3AttributedQuality.count)
 
@@ -1261,17 +1229,6 @@ public enum StatsAnalytics {
                 ? StatsFormatter.costPerMillion(cost: cohortCostSum, tokens: cohortTokens)
                 : nil
 
-            let isTrial: Bool
-            if let familyTrial = familyModelTrialLookup[key] {
-                isTrial = familyTrial
-            } else if !knownFamilies.contains(record.modelFamily),
-                      let model = record.model,
-                      attributedModelCounts[model] == 1 {
-                isTrial = modelTrialLookup[model] ?? false
-            } else {
-                isTrial = false
-            }
-
             let pointID = "\(record.modelFamily)::\(record.model ?? "")"
             points.append(
                 StatsModelEfficiencyPoint(
@@ -1287,8 +1244,7 @@ public enum StatsAnalytics {
                     techBugReworkRate: record.techBugReworkRate,
                     medianDurationSec: medianDuration,
                     cacheHitRate: cacheHitRate,
-                    costPerMillionUsd: costPerMillion,
-                    isTrial: isTrial
+                    costPerMillionUsd: costPerMillion
                 )
             )
         }

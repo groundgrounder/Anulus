@@ -601,9 +601,9 @@ impl State {
                 &selected,
                 StatsFilter {
                     host: request.host.as_deref(),
+                    engines: Some(&self.config.engines),
                     ..StatsFilter::default()
                 },
-                self.config.trial_min_samples,
             )
             .map_err(HostError::operation)?;
             let report = json!(report);

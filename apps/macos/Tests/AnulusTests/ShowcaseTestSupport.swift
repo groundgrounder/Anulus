@@ -340,8 +340,6 @@ enum ShowcaseTestSupport {
             )
         }
 
-        let trialMinSamples = 5
-
         func buildModels(_ subset: [StatsRunInfo]) -> [StatsModelStatsInfo] {
             var grouped: [String?: [StatsRunInfo]] = [:]
             for run in subset {
@@ -351,7 +349,6 @@ enum ShowcaseTestSupport {
                 let metrics = summarize(rows)
                 return StatsModelStatsInfo(
                     name: name,
-                    isTrial: name != nil && metrics.totalRuns < trialMinSamples,
                     metrics: metrics
                 )
             }.sorted { lhs, rhs in

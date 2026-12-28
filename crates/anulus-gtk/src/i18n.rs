@@ -275,7 +275,6 @@ resources! {
     EnginesTitle => ("工具", "Tools"),
     ProfilesTitle => ("路由画像", "Profiles"),
     WorkspacesTitle => ("工作区", "Workspaces"),
-    TrialLabel => ("试跑中", "Trial"),
     UnknownLabel => ("未知", "Unknown"),
     DurationLabel => ("平均耗时", "Avg Duration"),
     TokensLabel => ("用量", "Usage"),

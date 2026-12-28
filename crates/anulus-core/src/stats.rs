@@ -10,7 +10,10 @@ use crate::{
     ledger::{EventKind, ReasonCode, ScopedEvent, Timestamp, Usage, event_order},
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 /// Times filter the latest event of each run, inclusive at start and exclusive at end.
 #[derive(Clone, Copy, Debug, Default)]
@@ -19,6 +22,7 @@ pub struct StatsFilter<'a> {
     pub host: Option<&'a str>,
     pub start: Option<Timestamp>,
     pub end: Option<Timestamp>,
+    pub engines: Option<&'a BTreeMap<String, crate::config::EngineConfig>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -55,7 +59,6 @@ pub struct FamilyStats {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ModelStats {
     pub name: Option<String>,
-    pub is_trial: bool,
     #[serde(flatten)]
     pub metrics: Metrics,
 }
@@ -145,7 +148,6 @@ pub enum StatsError {
 pub fn aggregate(
     events: &[ScopedEvent],
     filter: StatsFilter<'_>,
-    trial_min_samples: usize,
 ) -> Result<StatsReport, StatsError> {
     if matches!((filter.start, filter.end), (Some(start), Some(end)) if start >= end) {
         return Err(StatsError::InvalidInterval);
@@ -154,7 +156,7 @@ pub fn aggregate(
     let deduped = dedup_sorted_events(events, filter.workspace);
     let runs = collect_runs(&deduped, filter);
     let overall = summarize(runs.iter().collect())?;
-    let by_model = models(&runs.iter().collect::<Vec<_>>(), trial_min_samples)?;
+    let by_model = models(&runs.iter().collect::<Vec<_>>())?;
     let by_engine = groups(&runs, |run| run.engine.as_deref())?;
     let by_profile = groups(&runs, |run| run.profile.as_deref())?;
     let by_workspace = groups(&runs, |run| Some(&run.workspace))?;
@@ -174,12 +176,12 @@ pub fn aggregate(
         .map(|(name, family)| {
             Ok(FamilyStats {
                 name: name.into(),
-                models: models(&family, trial_min_samples)?,
+                models: models(&family)?,
                 metrics: summarize(family)?,
             })
         })
         .collect::<Result<_, StatsError>>()?;
-    let l3_attributed_quality = attributed_quality(&deduped, &runs);
+    let l3_attributed_quality = attributed_quality(&deduped, &runs, filter.engines);
     Ok(StatsReport {
         overall,
         by_model_family,
@@ -213,7 +215,31 @@ fn dedup_sorted_events<'a>(
     sorted
 }
 
-fn attributed_quality(events: &[&ScopedEvent], runs: &[Run]) -> Vec<AttributedQuality> {
+fn is_known_family(family: Option<&str>) -> bool {
+    family.map(str::trim).is_some_and(|value| {
+        !value.is_empty() && !value.eq_ignore_ascii_case(crate::routing::UNKNOWN_FAMILY)
+    })
+}
+
+fn engine_default_family(
+    engine: Option<&str>,
+    engines: Option<&BTreeMap<String, crate::config::EngineConfig>>,
+) -> Option<String> {
+    let engine = engine?.trim();
+    let default_family = engines?.get(engine)?.default_family.as_deref()?.trim();
+    if default_family.is_empty()
+        || default_family.eq_ignore_ascii_case(crate::routing::UNKNOWN_FAMILY)
+    {
+        return None;
+    }
+    Some(default_family.to_ascii_lowercase())
+}
+
+fn attributed_quality(
+    events: &[&ScopedEvent],
+    runs: &[Run],
+    engines: Option<&BTreeMap<String, crate::config::EngineConfig>>,
+) -> Vec<AttributedQuality> {
     let by_event: BTreeMap<_, _> = events
         .iter()
         .map(|row| (row.event.event_id.as_str(), &row.event))
@@ -256,10 +282,20 @@ fn attributed_quality(events: &[&ScopedEvent], runs: &[Run]) -> Vec<AttributedQu
         else {
             continue;
         };
-        let family = parent
-            .model_family
-            .as_deref()
-            .unwrap_or(crate::routing::UNKNOWN_FAMILY);
+        let family = if is_known_family(parent.model_family.as_deref()) {
+            Cow::Borrowed(parent.model_family.as_deref().unwrap())
+        } else if let Some(default_family) =
+            engine_default_family(parent.engine.as_deref(), engines)
+        {
+            Cow::Owned(default_family)
+        } else {
+            Cow::Borrowed(
+                parent
+                    .model_family
+                    .as_deref()
+                    .unwrap_or(crate::routing::UNKNOWN_FAMILY),
+            )
+        };
         let (passed, rework, bugs) = counts.entry((family, parent.model.as_deref())).or_default();
         if matches!(event.event, EventKind::VerifyPassed | EventKind::NeedsHuman) {
             *passed += 1;
@@ -273,7 +309,7 @@ fn attributed_quality(events: &[&ScopedEvent], runs: &[Run]) -> Vec<AttributedQu
         .map(|((family, model), (passed, rework, bugs))| {
             let decided = (passed + rework) as f64;
             AttributedQuality {
-                model_family: family.into(),
+                model_family: family.into_owned(),
                 model: model.map(str::to_owned),
                 verify_passed: passed,
                 verify_rework: rework,
@@ -367,6 +403,13 @@ fn collect_runs(events: &[&ScopedEvent], filter: StatsFilter<'_>) -> Vec<Run> {
                 && filter.end.is_none_or(|end| run.ts < end)
         })
         .collect();
+    for run in &mut runs {
+        if !is_known_family(run.model_family.as_deref())
+            && let Some(family) = engine_default_family(run.engine.as_deref(), filter.engines)
+        {
+            run.model_family = Some(family);
+        }
+    }
     runs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.event_id.cmp(&b.event_id)));
     runs
 }
@@ -400,14 +443,13 @@ fn buckets<'a>(
     groups
 }
 
-fn models(runs: &[&Run], trial_min_samples: usize) -> Result<Vec<ModelStats>, StatsError> {
+fn models(runs: &[&Run]) -> Result<Vec<ModelStats>, StatsError> {
     buckets(runs.iter().copied(), |run| run.model.as_deref())
         .into_iter()
         .map(|(name, rows)| {
             let metrics = summarize(rows)?;
             Ok(ModelStats {
                 name: name.map(str::to_owned),
-                is_trial: name.is_some() && metrics.total_runs < trial_min_samples,
                 metrics,
             })
         })

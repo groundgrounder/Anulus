@@ -78,9 +78,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             let filter = StatsFilter {
                 workspace: workspace.as_deref(),
                 host: host.as_deref(),
+                engines: Some(&config.engines),
                 ..StatsFilter::default()
             };
-            let report = aggregate(&events, filter, config.trial_min_samples)?;
+            let report = aggregate(&events, filter)?;
             let output = match format.as_deref().unwrap_or("json") {
                 "json" => export_json(&report)?,
                 "csv" => export_csv(&report)?,

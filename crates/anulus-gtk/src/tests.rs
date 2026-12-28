@@ -5643,13 +5643,11 @@ HTTPS_PROXY = "{proxy_url}"
             metrics: Metrics::default(),
             models: vec![ModelStats {
                 name: Some(format!("mod-{proxy_url}")),
-                is_trial: false,
                 metrics: Metrics::default(),
             }],
         }],
         by_model: vec![ModelStats {
             name: Some(format!("mod-{secret_v1}")),
-            is_trial: false,
             metrics: Metrics::default(),
         }],
         by_engine: vec![GroupStats {
@@ -12411,8 +12409,6 @@ fn xvfb_stats_dashboard_time_window_filters_kpis_breakdowns_and_export() {
             &config_path,
             format!(
                 r#"
-trial_min_samples = 2
-
 [level1]
 id = "daily"
 path = "home/root"
@@ -12492,7 +12488,7 @@ general = [{{ engine = "eng-a" }}]
         wait_loaded();
 
         let ctrl = handle.controller().unwrap();
-        // 1. All Time loads all 6 runs, with cache hit rate, first-pass rate (50.0%), trial badge, and validator tooltip!
+        // 1. All Time loads all 6 runs, with cache hit rate, first-pass rate (50.0%), and validator tooltip!
         let all_report = ctrl.current_report().unwrap();
         assert_eq!(all_report.overall.total_runs, 6);
         assert!(all_report.overall.cache_hit_rate.is_some());
@@ -12530,16 +12526,12 @@ general = [{{ engine = "eng-a" }}]
             !label_texts.iter().any(|t| t.contains(secret)),
             "secret leaked into stats UI!"
         );
-        // Switch to Usage module to verify trial badge, breakdown columns, and validator tooltip!
+        // Switch to Usage module to verify breakdown columns and validator tooltip!
         ctrl.select_section(StatsSection::Usage);
         pump_gtk_for(std::time::Duration::from_millis(20));
         let mut usage_labels = Vec::new();
         collect_labels_in_widget(ctrl.page_widget().upcast_ref(), &mut usage_labels);
         let usage_texts: Vec<String> = usage_labels.iter().map(|l| l.text().to_string()).collect();
-        assert!(
-            usage_texts.iter().any(|t| t == text(Key::TrialLabel)),
-            "is_trial badge missing on expanded family: {usage_texts:?}"
-        );
         assert!(
             usage_labels.iter().any(|l| {
                 l.tooltip_text().as_deref() == Some(text(Key::StatsVerifyReworkTooltip))
@@ -20371,7 +20363,6 @@ fn anl_lnx_04_stats_analytics_quality_l3_and_cross_family_isolation() {
                 metrics: Metrics::default(),
                 models: vec![ModelStats {
                     name: Some("shared-model".into()),
-                    is_trial: true,
                     metrics: Metrics::default(),
                 }],
             },
@@ -20380,14 +20371,12 @@ fn anl_lnx_04_stats_analytics_quality_l3_and_cross_family_isolation() {
                 metrics: Metrics::default(),
                 models: vec![ModelStats {
                     name: Some("shared-model".into()),
-                    is_trial: false,
                     metrics: Metrics::default(),
                 }],
             },
         ],
         by_model: vec![ModelStats {
             name: Some("shared-model".into()),
-            is_trial: false,
             metrics: Metrics::default(),
         }],
         by_engine: Vec::new(),
@@ -20551,12 +20540,10 @@ fn anl_lnx_04_stats_analytics_quality_l3_and_cross_family_isolation() {
     assert_eq!(alpha.median_duration_sec, Some(20.0));
     assert!((alpha.cache_hit_rate.unwrap() - (1_000_000.0 / 1_500_000.0)).abs() < 1e-9);
     assert!((alpha.cost_per_million_usd.unwrap() - 2.0).abs() < 1e-9);
-    assert!(alpha.is_trial);
 
     assert_eq!(beta.median_duration_sec, Some(120.0));
     assert_eq!(beta.cache_hit_rate, Some(0.0));
     assert!((beta.cost_per_million_usd.unwrap() - 10.0).abs() < 1e-9);
-    assert!(!beta.is_trial);
 
     assert_eq!(matrix.median_duration_reference, Some(70.0));
     assert_eq!(matrix.median_first_pass_reference, Some(0.75));
@@ -24145,12 +24132,10 @@ fn anl_lnx_12_stats_kpi_and_usage_dual_donuts() {
             ModelStats {
                 name: Some("small".into()),
                 metrics: metrics_with(1, 20, 0, 0.01),
-                is_trial: false,
             },
             ModelStats {
                 name: Some("big".into()),
                 metrics: metrics_with(1, 80, 0, 0.09),
-                is_trial: false,
             },
         ],
     };

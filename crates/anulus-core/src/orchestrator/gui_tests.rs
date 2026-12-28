@@ -4014,3 +4014,148 @@ fn hot_reload_blocks_data_dir_overlap_active_job_engine_and_path_changes_and_ref
         Duration::from_secs(515)
     );
 }
+
+#[test]
+fn job_event_falls_back_for_start_and_early_exit_without_overwriting_replied() {
+    let fixture = Fixture::new();
+    let mut engines = fixture.host.configured_engines();
+    engines.get_mut("mock").unwrap().default_family = Some("Gemini".into());
+    fixture.host.update_engines(engines, None).unwrap();
+    let state = fixture.host.state.lock().unwrap();
+    let mut job = Job {
+        id: "job-fallback".into(),
+        session_id: "sess-fallback".into(),
+        caller_session: fixture.parent.clone(),
+        workspace: "area".into(),
+        target: "area/worker".into(),
+        role: Role::L3,
+        task: "TASK-FB".into(),
+        version: BriefVersion::FIRST,
+        tier: Tier::Standard,
+        kind: DispatchKind::Initial,
+        access: AccessMode::Write,
+        cwd: fixture.root.path().to_path_buf(),
+        lock_path: fixture.root.path().to_path_buf(),
+        paths: state
+            .config
+            .resolve_task_paths("area", "TASK-FB", BriefVersion::FIRST)
+            .unwrap(),
+        chain: vec!["L2".into()],
+        stack: SelectedStack {
+            engine: "mock".into(),
+            model: Some("gemini-test".into()),
+            model_family: "gemini".into(),
+            thought_level: None,
+        },
+        profile: "general".into(),
+        proxy: ProxyOverride::default(),
+        batch: None,
+        parent: None,
+        auto_verify: false,
+        verify_profile: None,
+        phase: Phase::Running,
+        started: None,
+        summary: None,
+        result: None,
+        gap_replies: 0,
+        gap_notified_turn: None,
+        startup_retries: 0,
+        handoff: None,
+        created_worktree: None,
+        worktree_branch: None,
+        read_only_snapshot: None,
+    };
+
+    for kind in [
+        EventKind::Dispatched,
+        EventKind::VerifyStarted,
+        EventKind::HandoffStarted,
+        EventKind::Failed,
+        EventKind::Aborted,
+    ] {
+        let ev = state.job_event(&job, kind, None).unwrap();
+        assert_eq!(ev.model.as_deref(), Some("gemini-test"), "{kind:?}");
+        assert_eq!(ev.model_family.as_deref(), Some("gemini"), "{kind:?}");
+    }
+    let pre_handshake_fail = state
+        .job_event(&job, EventKind::Failed, Some(Observability::default()))
+        .unwrap();
+    assert_eq!(pre_handshake_fail.model.as_deref(), Some("gemini-test"));
+    assert_eq!(pre_handshake_fail.model_family.as_deref(), Some("gemini"));
+
+    let replied = state.job_event(&job, EventKind::Replied, None).unwrap();
+    assert_eq!(replied.model, None);
+    assert_eq!(replied.model_family, None);
+
+    // Unknown/blank family keeps event.model_family as None.
+    job.stack.model_family = crate::routing::UNKNOWN_FAMILY.into();
+    let unknown_ev = state.job_event(&job, EventKind::Dispatched, None).unwrap();
+    assert_eq!(unknown_ev.model.as_deref(), Some("gemini-test"));
+    assert_eq!(unknown_ev.model_family, None);
+
+    // Observed model overrides static fallback.
+    let observed_ev = state
+        .job_event(
+            &job,
+            EventKind::Failed,
+            Some(Observability {
+                model: Some("observed-model".into()),
+                ..Observability::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(observed_ev.model.as_deref(), Some("observed-model"));
+    assert_eq!(observed_ev.model_family.as_deref(), Some("gemini"));
+
+    // Legacy null-family record in ledger is attributed to engine default_family via both
+    // host.stats_report and status(stats=true).
+    let mut legacy = Event::new(
+        "test-host".into(),
+        "TASK-LEG".into(),
+        Role::L3,
+        EventKind::Failed,
+    )
+    .unwrap();
+    legacy.job_id = Some("job-legacy".into());
+    legacy.engine = Some("mock".into());
+    state.append("area", &legacy).unwrap();
+    let status_val = state
+        .status(
+            &Identity {
+                session_id: fixture.parent.clone(),
+                role: Role::L2Interactive,
+                workspace: "area".into(),
+            },
+            Status {
+                workspace: None,
+                job_id: None,
+                batch_id: None,
+                task_id: None,
+                host: None,
+                events_limit: Some(0),
+                stats: true,
+                group_by: None,
+            },
+        )
+        .unwrap();
+    drop(state);
+
+    let report = fixture
+        .host
+        .stats_report(&crate::StatsFilter::default())
+        .unwrap();
+    let legacy_run = report
+        .runs
+        .iter()
+        .find(|r| r.job_id.as_deref() == Some("job-legacy"))
+        .unwrap();
+    assert_eq!(legacy_run.model_family.as_deref(), Some("gemini"));
+    assert_eq!(report.by_model_family[0].name, "gemini");
+
+    let status_runs = status_val["stats"]["runs"].as_array().unwrap();
+    let status_legacy = status_runs
+        .iter()
+        .find(|r| r["job_id"] == "job-legacy")
+        .unwrap();
+    assert_eq!(status_legacy["model_family"], "gemini");
+}

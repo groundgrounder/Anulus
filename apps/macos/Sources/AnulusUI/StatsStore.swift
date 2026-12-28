@@ -402,7 +402,6 @@ public final class StatsStore {
             let label: String
             let tokens: Double
             let runs: UInt64
-            let isTrial: Bool
         }
         func itemID(prefix: String, name: String?) -> String {
             guard let name else { return "\(prefix)-0-" }
@@ -416,8 +415,7 @@ public final class StatsStore {
                     id: itemID(prefix: "fam", name: family.name),
                     label: StatsFormatter.displayFamily(family.name),
                     tokens: StatsFormatter.totalTokens(family.metrics.tokens),
-                    runs: family.metrics.totalRuns,
-                    isTrial: false
+                    runs: family.metrics.totalRuns
                 )
             }
         case .model:
@@ -426,8 +424,7 @@ public final class StatsStore {
                     id: itemID(prefix: "mod", name: row.name),
                     label: StatsFormatter.displayOptionalName(row.name),
                     tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: row.isTrial
+                    runs: row.metrics.totalRuns
                 )
             }
         case .engine:
@@ -436,8 +433,7 @@ public final class StatsStore {
                     id: itemID(prefix: "eng", name: row.name),
                     label: StatsFormatter.displayOptionalName(row.name),
                     tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: false
+                    runs: row.metrics.totalRuns
                 )
             }
         case .profile:
@@ -449,8 +445,7 @@ public final class StatsStore {
                         hasUnroutedInteractive: usage.hasUnroutedInteractive
                     ),
                     tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: false
+                    runs: row.metrics.totalRuns
                 )
             }
         case .workspace:
@@ -459,13 +454,12 @@ public final class StatsStore {
                     id: itemID(prefix: "ws", name: row.name),
                     label: StatsFormatter.displayOptionalName(row.name),
                     tokens: StatsFormatter.totalTokens(row.metrics.tokens),
-                    runs: row.metrics.totalRuns,
-                    isTrial: false
+                    runs: row.metrics.totalRuns
                 )
             }
         }
         let tokenSlices = StatsAnalytics.breakdownDonutSlices(
-            from: items.map { (id: $0.id, label: $0.label, tokens: $0.tokens, isTrial: $0.isTrial) },
+            from: items.map { (id: $0.id, label: $0.label, tokens: $0.tokens) },
             otherLabel: otherLabel
         )
         let runSlices = StatsAnalytics.breakdownRunDonutSlices(

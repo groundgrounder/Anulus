@@ -1212,10 +1212,10 @@ struct Wave2ConvergenceTests {
                 StatsFamilyStatsInfo(
                     name: "family-a",
                     metrics: metrics,
-                    models: [StatsModelStatsInfo(name: "model-a", isTrial: false, metrics: metrics)]
+                    models: [StatsModelStatsInfo(name: "model-a", metrics: metrics)]
                 ),
             ],
-            byModel: [StatsModelStatsInfo(name: "model-a", isTrial: false, metrics: metrics)],
+            byModel: [StatsModelStatsInfo(name: "model-a", metrics: metrics)],
             byEngine: [StatsGroupStatsInfo(name: "mock", metrics: metrics)],
             byProfile: [StatsGroupStatsInfo(name: "general", metrics: metrics)],
             byWorkspace: [StatsGroupStatsInfo(name: "ws-alpha", metrics: metrics)],

@@ -7,7 +7,7 @@ use anulus_core::{
     stats::{CostTotals, FamilyStats, GroupStats, Metrics, ModelStats, Run, TokenTotals},
 };
 use gtk4::glib;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Navigation modules in the independent statistics dashboard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
@@ -969,7 +969,6 @@ pub struct StatsModelEfficiencyPoint {
     pub median_duration_sec: Option<f64>,
     pub cache_hit_rate: Option<f64>,
     pub cost_per_million_usd: Option<f64>,
-    pub is_trial: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1020,32 +1019,6 @@ pub fn efficiency_matrix(report: &StatsReport) -> StatsEfficiencyMatrix {
             .entry((family, run.model.as_deref()))
             .or_default()
             .push(run);
-    }
-
-    let mut family_model_trial: BTreeMap<FamilyModelKey<'_>, bool> = BTreeMap::new();
-    let mut known_families: BTreeSet<&str> = BTreeSet::new();
-    for family in &report.by_model_family {
-        known_families.insert(family.name.as_str());
-        for model_entry in &family.models {
-            family_model_trial.insert(
-                (family.name.as_str(), model_entry.name.as_deref()),
-                model_entry.is_trial,
-            );
-        }
-    }
-
-    let mut model_trial_fallback: BTreeMap<&str, bool> = BTreeMap::new();
-    for entry in &report.by_model {
-        if let Some(name) = entry.name.as_deref() {
-            model_trial_fallback.entry(name).or_insert(entry.is_trial);
-        }
-    }
-
-    let mut attributed_model_counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for record in &report.l3_attributed_quality {
-        if let Some(model) = record.model.as_deref() {
-            *attributed_model_counts.entry(model).or_default() += 1;
-        }
     }
 
     let mut points = Vec::with_capacity(report.l3_attributed_quality.len());
@@ -1104,17 +1077,6 @@ pub fn efficiency_matrix(report: &StatsReport) -> StatsEfficiencyMatrix {
             None
         };
 
-        let is_trial = if let Some(&trial) = family_model_trial.get(&key) {
-            trial
-        } else if !known_families.contains(record.model_family.as_str())
-            && let Some(model) = record.model.as_deref()
-            && attributed_model_counts.get(model).copied() == Some(1)
-        {
-            model_trial_fallback.get(model).copied().unwrap_or(false)
-        } else {
-            false
-        };
-
         let id = format!(
             "{}::{}",
             record.model_family,
@@ -1134,7 +1096,6 @@ pub fn efficiency_matrix(report: &StatsReport) -> StatsEfficiencyMatrix {
             median_duration_sec,
             cache_hit_rate,
             cost_per_million_usd,
-            is_trial,
         });
     }
 

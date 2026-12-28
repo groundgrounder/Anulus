@@ -984,13 +984,8 @@ public struct StatsView: View {
         Group {
             rowDivider
             breakdownRow(
-                name: HStack(spacing: 6) {
-                    Text(StatsFormatter.displayOptionalName(row.name))
-                    if row.isTrial {
-                        badge(L10n.string("stats.trial_badge"), tint: ChromePalette.amber(dark: dark))
-                    }
-                }
-                .padding(.leading, indented ? 17 : 0),
+                name: Text(StatsFormatter.displayOptionalName(row.name))
+                    .padding(.leading, indented ? 17 : 0),
                 metrics: row.metrics,
                 totalTokens: totalTokens
             )
@@ -1310,12 +1305,7 @@ public struct StatsView: View {
                     ForEach(points) { point in
                         rowDivider
                         comparisonColumns(
-                            model: HStack(spacing: 6) {
-                                Text(pointDisplayName(point, duplicateModels: duplicateModels)).fontWeight(.medium)
-                                if point.isTrial {
-                                    badge(L10n.string("stats.trial_badge"), tint: ChromePalette.amber(dark: dark))
-                                }
-                            },
+                            model: Text(pointDisplayName(point, duplicateModels: duplicateModels)).fontWeight(.medium),
                             samples: Text(StatsFormatter.groupedInteger(point.sampleCount)),
                             firstPass: bar(
                                 point.firstPassRate,

@@ -86,7 +86,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 每行一条不可变 JSON 事件，默认位于项目治理目录 `runs/<host>.jsonl`（路径模板在 `config.toml` 可配）。读取侧由程序自动合并所有工作区的 `runs/*.jsonl`、按 `event_id` 去重并按 `ts` 排序，基于单一事实账本支持多维度切片聚合与导出（JSON / CSV / Markdown，不再由 L1 人工翻日志统计）：
 
 - **按 `model_family`（默认总览）**：跨小版本连续统计不碎片化，可展开下钻各真实 `model` 版本明细以定位新版本退步；
-- **按 `model`（真实模型名称）**：精准对比具体版本或双盲试跑表现（低样本自动标「试跑中」）；
+- **按 `model`（真实模型名称）**：精准对比具体版本或双盲试跑表现；
 - **按 `engine`（工具）**：观察各 CLI 工具层的耗时、返工与环境异常比例；
 - **按 `profile` / `workspace`**：辅助评估并调优本地 `config.toml` 路由链。
 
@@ -131,7 +131,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 
 **事件类型 `event`**：`dispatched` | `replied` | `aborted` | `delivered` | `gap_blocked` | `external_blocked` | `verify_started` | `verify_passed` | `verify_rework` | `needs_human` | `human_signed_off` | `light_done` | `manual_override` | `handoff_started` | `handoff_delivered` | `handoff_escalated` | `failed` | `interactive_turn`。
 
-宿主在 `L1` 或 `L2_INTERACTIVE` 会话的回合结束时自动追加 `interactive_turn`，条件是引擎上报了真实的回合用量。每条事件独立计入 Token、费用、耗时、角色占比、节律和明细。`task_id` 取会话 ID，`job_id`、`profile` 和 `summary` 留空。任务派生状态、派发运行数、质量指标和试跑样本数均跳过此事件。该事件只接受宿主自动记录。
+宿主在 `L1` 或 `L2_INTERACTIVE` 会话的回合结束时自动追加 `interactive_turn`，条件是引擎上报了真实的回合用量。每条事件独立计入 Token、费用、耗时、角色占比、节律和明细。`task_id` 取会话 ID，`job_id`、`profile` 和 `summary` 留空。任务派生状态、派发运行数和质量指标均跳过此事件。该事件只接受宿主自动记录。
 
 **任务派生状态**（结合 `runs/*.jsonl` 最新事件与当前活跃结构化会话）：
 - 无事件 → `待执行`
@@ -321,7 +321,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 
 所有角色的成功响应均带顶层 `caller`，提供调用会话自己的 `session_id`、`role`、`workspace`、`skill_path` 与 `job_id`。无关联作业时 `job_id` 为 `null`。查询筛选条件只作用于查询结果。
 
-查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置的 `available_stacks` / `profile_descriptions` / `available_engines` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含低样本试跑标注与家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置的 `available_stacks` / `profile_descriptions` / `available_engines` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 `events_limit` 是可选非负整数，默认 200。宿主按时间顺序返回最新事件，`events_total` 给出筛选后的总数，`events_truncated` 指示是否省略了较旧事件。传 0 可仅查状态或统计汇总。总线帧预算不足时进一步裁剪事件与统计明细，`stats_runs_truncated` 指示 `stats.runs` 已缩短，汇总口径仍基于完整筛选结果。其他区块因体积被省略时返回 `response_truncated`。无法读取的规划单独列入 `diagnostics`。
 

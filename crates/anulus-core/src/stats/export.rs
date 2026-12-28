@@ -51,7 +51,7 @@ pub fn export_csv(report: &StatsReport) -> Result<String, csv::Error> {
         .terminator(csv::Terminator::CRLF)
         .from_writer(&mut bytes);
     writer.write_record(
-        ["view", "group", "family", "is_trial"]
+        ["view", "group", "family"]
             .into_iter()
             .chain(METRIC_COLUMNS)
             .chain(DETAILS_COLUMNS),
@@ -62,9 +62,6 @@ pub fn export_csv(report: &StatsReport) -> Result<String, csv::Error> {
                 row.view.to_owned(),
                 csv_safe_cell(row.group),
                 csv_safe_cell(row.family),
-                row.trial
-                    .map_or("", |trial| if trial { "true" } else { "false" })
-                    .to_owned(),
             ]
             .into_iter()
             .chain(metric_values(row.metrics).map(|value| csv_safe_cell(&value)))
@@ -79,7 +76,6 @@ pub fn export_csv(report: &StatsReport) -> Result<String, csv::Error> {
                 "run".to_owned(),
                 csv_safe_cell(&run.event_id),
                 csv_safe_cell(run.model_family.as_deref().unwrap_or("")),
-                String::new(),
             ]
             .into_iter()
             .chain(METRIC_COLUMNS.map(|_| String::new()))
@@ -151,22 +147,12 @@ pub fn export_markdown(report: &StatsReport) -> String {
 }
 
 fn markdown_table<'a>(output: &mut String, rows: impl IntoIterator<Item = &'a MetricRow<'a>>) {
-    write!(
-        output,
-        "| 分组 | 试跑 | {} |\n|",
-        METRIC_COLUMNS.join(" | ")
-    )
-    .expect("write to String");
-    for _ in 0..METRIC_COLUMNS.len() + 2 {
+    write!(output, "| 分组 | {} |\n|", METRIC_COLUMNS.join(" | ")).expect("write to String");
+    for _ in 0..METRIC_COLUMNS.len() + 1 {
         output.push_str(" --- |");
     }
     output.push('\n');
     for row in rows {
-        let trial = if row.trial == Some(true) {
-            "试跑中"
-        } else {
-            ""
-        };
         let values = metric_values(row.metrics).map(|value| {
             if value.is_empty() {
                 "—".into()
@@ -176,7 +162,7 @@ fn markdown_table<'a>(output: &mut String, rows: impl IntoIterator<Item = &'a Me
         });
         writeln!(
             output,
-            "| {} | {trial} | {} |",
+            "| {} | {} |",
             markdown_text(row.group),
             values.join(" | ")
         )
@@ -207,7 +193,6 @@ struct MetricRow<'a> {
     view: &'static str,
     group: &'a str,
     family: &'a str,
-    trial: Option<bool>,
     metrics: &'a Metrics,
 }
 
@@ -216,7 +201,6 @@ fn metric_rows(report: &StatsReport) -> Vec<MetricRow<'_>> {
         view: "overall",
         group: "全部",
         family: "",
-        trial: None,
         metrics: &report.overall,
     }];
     for family in &report.by_model_family {
@@ -224,14 +208,12 @@ fn metric_rows(report: &StatsReport) -> Vec<MetricRow<'_>> {
             view: "by_model_family",
             group: &family.name,
             family: &family.name,
-            trial: None,
             metrics: &family.metrics,
         });
         rows.extend(family.models.iter().map(|model| MetricRow {
             view: "family_model",
             group: model.name.as_deref().unwrap_or("unknown"),
             family: &family.name,
-            trial: Some(model.is_trial),
             metrics: &model.metrics,
         }));
     }
@@ -239,7 +221,6 @@ fn metric_rows(report: &StatsReport) -> Vec<MetricRow<'_>> {
         view: "by_model",
         group: model.name.as_deref().unwrap_or("unknown"),
         family: "",
-        trial: Some(model.is_trial),
         metrics: &model.metrics,
     }));
     for (view, groups) in [
@@ -251,7 +232,6 @@ fn metric_rows(report: &StatsReport) -> Vec<MetricRow<'_>> {
             view,
             group: group.name.as_deref().unwrap_or("unknown"),
             family: "",
-            trial: None,
             metrics: &group.metrics,
         }));
     }

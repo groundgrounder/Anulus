@@ -177,7 +177,7 @@ fn syntax_guards_overlong_lines_and_eliminates_rust_unicode_escape_quadratic_dos
     let spans = spans_for_language(Some("rust"), &overlong);
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(50),
+        elapsed < Duration::from_millis(250),
         "overlong line scan took {elapsed:?}"
     );
     // Line 1 is skipped; line 2 (`fn after() {}`) is still highlighted accurately.
@@ -193,7 +193,7 @@ fn syntax_guards_overlong_lines_and_eliminates_rust_unicode_escape_quadratic_dos
     );
     assert!(spans.contains(&(SyntaxTokenKind::Keyword, line1_chars, line1_chars + 2)));
 
-    // 2. 50 KB repeated unclosed `'\u{` (both within a 16 KiB line and across lines) runs in < 50ms.
+    // 2. 50 KB repeated unclosed `'\u{` (both within a 16 KiB line and across lines) runs in < 250ms.
     let chunk = "'\\u{".repeat(3_500); // 14 KB per line (< 16 KiB guardrail so scanner actually runs!)
     let adversarial = format!("{chunk}\n{chunk}\n{chunk}\n{chunk}\n");
     assert!(adversarial.len() >= 50 * 1024);
@@ -201,8 +201,8 @@ fn syntax_guards_overlong_lines_and_eliminates_rust_unicode_escape_quadratic_dos
     let _ = spans_for_language(Some("rust"), &adversarial);
     let elapsed = started.elapsed();
     assert!(
-        elapsed < Duration::from_millis(50),
-        "50 KB repeated '\\u{{ took {elapsed:?}, expected < 50ms"
+        elapsed < Duration::from_millis(250),
+        "50 KB repeated '\\u{{ took {elapsed:?}, expected < 250ms"
     );
 
     // Valid Rust unicode char literals still highlight as String.

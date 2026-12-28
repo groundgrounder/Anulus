@@ -42,6 +42,7 @@ impl StatsFilterInput {
             host: self.host_filter.as_deref(),
             start,
             end,
+            engines: None,
         })
     }
 }
@@ -157,7 +158,6 @@ impl From<FamilyStats> for StatsFamilyStatsInfo {
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct StatsModelStatsInfo {
     pub name: Option<String>,
-    pub is_trial: bool,
     pub metrics: StatsMetricsInfo,
 }
 
@@ -165,7 +165,6 @@ impl From<ModelStats> for StatsModelStatsInfo {
     fn from(value: ModelStats) -> Self {
         Self {
             name: value.name,
-            is_trial: value.is_trial,
             metrics: value.metrics.into(),
         }
     }

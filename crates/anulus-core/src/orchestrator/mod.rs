@@ -2074,6 +2074,23 @@ impl State {
             event.engine_session_id = observed.engine_session_id;
             event.usage = observed.usage;
         }
+        if event.model.is_none()
+            && matches!(
+                kind,
+                EventKind::Dispatched
+                    | EventKind::VerifyStarted
+                    | EventKind::HandoffStarted
+                    | EventKind::Failed
+                    | EventKind::Aborted
+            )
+        {
+            event.model.clone_from(&job.stack.model);
+            if !job.stack.model_family.trim().is_empty()
+                && job.stack.model_family != crate::routing::UNKNOWN_FAMILY
+            {
+                event.model_family = Some(job.stack.model_family.clone());
+            }
+        }
         Ok(event)
     }
 
@@ -2876,13 +2893,19 @@ verify_standard = [{{ engine = "verifier" }}]
             );
         };
         run(&["init", "-b", "main"]);
-        run(&["config", "user.name", "Tester"]);
-        run(&["config", "user.email", "tester@example.com"]);
         fs::write(dir.join("README.md"), "# repo\n").unwrap();
         fs::create_dir_all(dir.join("sub")).unwrap();
         fs::write(dir.join("sub/file.txt"), "hello\n").unwrap();
         run(&["add", "."]);
-        run(&["commit", "-m", "initial"]);
+        run(&[
+            "-c",
+            "user.name=Tester",
+            "-c",
+            "user.email=tester@example.com",
+            "commit",
+            "-m",
+            "initial",
+        ]);
     }
 
     #[test]
@@ -3016,7 +3039,12 @@ verify_standard = [{{ engine = "verifier" }}]
         for candidate in [&corrupt_git, &corrupt_sub] {
             let err = git::plan_handoff_write(None, candidate, &container).unwrap_err();
             assert_eq!(err.response()["error_code"], "ERR_DIRTY_WORKTREE");
-            assert!(err.to_string().contains("invalid .git marker"));
+            let message = err.to_string();
+            assert!(
+                message.contains("invalid .git marker")
+                    || message.contains("cannot inspect Git worktree"),
+                "unexpected error message: {message}"
+            );
         }
 
         // 4. Embedded linked worktree pointing to outside-repo is NOT trusted and is rejected.

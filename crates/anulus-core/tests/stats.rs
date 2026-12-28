@@ -173,7 +173,7 @@ fn check_sums(report: &StatsReport) {
 fn interactive_turns_add_usage_without_changing_dispatch_metrics() {
     let temp = tempfile::tempdir().unwrap();
     let mut rows = fixture(temp.path());
-    let baseline = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let baseline = aggregate(&rows, StatsFilter::default()).unwrap();
     for (index, role, cache) in [(7, Role::L1, 0), (8, Role::L2Interactive, 5)] {
         let mut turn = event(
             &format!("e-{index:02}"),
@@ -201,7 +201,7 @@ fn interactive_turns_add_usage_without_changing_dispatch_metrics() {
             event: turn,
         });
     }
-    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let report = aggregate(&rows, StatsFilter::default()).unwrap();
     let metrics = &report.overall;
     assert_eq!(report.runs.len(), baseline.runs.len() + 2);
     assert_eq!(report.l3_attributed_quality, baseline.l3_attributed_quality);
@@ -251,14 +251,13 @@ fn interactive_turns_add_usage_without_changing_dispatch_metrics() {
     assert_eq!(metrics.mean_duration_sec, Some(51.25));
     assert_eq!(metrics.median_duration_sec, Some(45.0));
     assert_eq!(metrics.p90_duration_sec, Some(100));
-    let trial = report
+    let model = report
         .by_model
         .iter()
         .find(|row| row.name.as_deref() == Some("family-b-new"))
         .unwrap();
-    assert!(trial.is_trial);
-    assert_eq!(trial.metrics.total_runs, 2);
-    assert_eq!(trial.metrics.tokens.input, 160);
+    assert_eq!(model.metrics.total_runs, 2);
+    assert_eq!(model.metrics.tokens.input, 160);
     check_sums(&report);
 
     let json = export_json(&report).unwrap();
@@ -277,7 +276,7 @@ fn interactive_turns_add_usage_without_changing_dispatch_metrics() {
     let last = reader.records().last().unwrap().unwrap();
     assert_eq!(&last[role_column], "L2_INTERACTIVE");
     rows.reverse();
-    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let reversed = aggregate(&rows, StatsFilter::default()).unwrap();
     assert_eq!(export_json(&reversed).unwrap(), json);
     assert_eq!(export_csv(&reversed).unwrap(), csv);
     assert_eq!(export_markdown(&reversed), markdown);
@@ -287,7 +286,7 @@ fn interactive_turns_add_usage_without_changing_dispatch_metrics() {
 fn calculates_quality_latency_tokens_cost_and_all_groupings() {
     let temp = tempfile::tempdir().unwrap();
     let rows = fixture(temp.path());
-    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let report = aggregate(&rows, StatsFilter::default()).unwrap();
     let overall = &report.overall;
     assert_eq!(overall.total_runs, 6);
     assert_eq!(overall.deliveries, 2);
@@ -330,13 +329,9 @@ fn calculates_quality_latency_tokens_cost_and_all_groupings() {
         report
             .by_model
             .iter()
-            .map(|model| (model.name.as_deref().unwrap(), model.is_trial))
+            .map(|model| model.name.as_deref().unwrap())
             .collect::<Vec<_>>(),
-        [
-            ("family-a-1", false),
-            ("family-a-2", true),
-            ("family-b-new", true)
-        ]
+        ["family-a-1", "family-a-2", "family-b-new"]
     );
     assert_eq!(report.by_engine[1].name.as_deref(), Some("engine-b"));
     assert_eq!(report.by_engine[1].metrics.env_issues, 1);
@@ -353,8 +348,9 @@ fn filters_whole_runs_and_has_defined_empty_results() {
         host: Some("host-b"),
         start: Some(timestamp("2026-05-12T12:00:02+02:00")),
         end: Some(timestamp("2026-05-12T06:00:04-04:00")),
+        engines: None,
     };
-    let report = aggregate(&rows, filter, 5).unwrap();
+    let report = aggregate(&rows, filter).unwrap();
     assert_eq!(report.overall.total_runs, 1);
     assert_eq!(report.runs[0].job_id.as_deref(), Some("job-2"));
     let no_rows = aggregate(
@@ -363,7 +359,6 @@ fn filters_whole_runs_and_has_defined_empty_results() {
             workspace: Some("none"),
             ..filter
         },
-        5,
     )
     .unwrap();
     assert_eq!(no_rows.overall.total_runs, 0);
@@ -379,7 +374,6 @@ fn filters_whole_runs_and_has_defined_empty_results() {
                 end: filter.start,
                 ..filter
             },
-            5
         ),
         Err(StatsError::InvalidInterval)
     ));
@@ -389,12 +383,12 @@ fn filters_whole_runs_and_has_defined_empty_results() {
 fn exports_are_deterministic_and_csv_preserves_original_fields() {
     let temp = tempfile::tempdir().unwrap();
     let mut rows = fixture(temp.path());
-    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let report = aggregate(&rows, StatsFilter::default()).unwrap();
     let json = export_json(&report).unwrap();
     let csv = export_csv(&report).unwrap();
     let markdown = export_markdown(&report);
     rows.reverse();
-    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let reversed = aggregate(&rows, StatsFilter::default()).unwrap();
     assert_eq!(export_json(&reversed).unwrap(), json);
     assert_eq!(export_csv(&reversed).unwrap(), csv);
     assert_eq!(export_markdown(&reversed), markdown);
@@ -437,7 +431,13 @@ fn exports_are_deterministic_and_csv_preserves_original_fields() {
         Some("host-b")
     );
     assert!(markdown.contains("### family-a 家族模型明细"));
-    assert!(markdown.contains("| family-a-2 | 试跑中 |"));
+    assert!(!markdown.contains("试跑"));
+    assert!(!json.contains("is_trial"));
+    assert!(!headers.iter().any(|column| column == "is_trial"));
+    assert_eq!(
+        headers.iter().take(3).collect::<Vec<_>>(),
+        ["view", "group", "family"]
+    );
     assert!(markdown.contains("## 按引擎"));
     assert!(markdown.contains("| cache_hit_rate |"));
     if let Some(directory) = std::env::var_os("ANULUS_TEST_EXPORT_DIR") {
@@ -496,7 +496,7 @@ fn imported_shard_is_read_in_place_and_cache_rate_uses_only_reported_inputs() {
         end: Some(timestamp("2026-05-12T10:00:03Z")),
         ..StatsFilter::default()
     };
-    let metrics = |filter| aggregate(&rows, filter, 3).unwrap().overall;
+    let metrics = |filter| aggregate(&rows, filter).unwrap().overall;
     let all = metrics(filter);
     assert_eq!(all.total_runs, 3);
     assert_eq!(all.tokens.input, 10_115);
@@ -528,7 +528,6 @@ fn imported_shard_is_read_in_place_and_cache_rate_uses_only_reported_inputs() {
                 event: row
             }],
             filter,
-            3
         )
         .unwrap()
         .overall
@@ -553,11 +552,10 @@ fn groups_missing_identity_and_uses_nearest_rank_p90() {
             }
         })
         .collect();
-    let report = aggregate(&rows, StatsFilter::default(), 20).unwrap();
+    let report = aggregate(&rows, StatsFilter::default()).unwrap();
     assert_eq!(report.overall.p90_duration_sec, Some(9));
     assert_eq!(report.overall.median_duration_sec, Some(5.5));
     assert_eq!(report.by_model_family[0].name, "unknown");
-    assert!(!report.by_model[0].is_trial);
     assert_eq!(report.by_model[0].name, None);
 }
 
@@ -602,7 +600,7 @@ fn counts_needs_human_as_passed_in_overall_and_attributed_quality() {
         });
     }
 
-    let report = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let report = aggregate(&rows, StatsFilter::default()).unwrap();
     let overall = &report.overall;
     assert_eq!(overall.total_runs, 21);
     assert_eq!(overall.deliveries, 1);
@@ -629,7 +627,7 @@ fn counts_needs_human_as_passed_in_overall_and_attributed_quality() {
     let csv = export_csv(&report).unwrap();
     let markdown = export_markdown(&report);
     rows.reverse();
-    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let reversed = aggregate(&rows, StatsFilter::default()).unwrap();
     assert_eq!(export_json(&reversed).unwrap(), json);
     assert_eq!(export_csv(&reversed).unwrap(), csv);
     assert_eq!(export_markdown(&reversed), markdown);
@@ -649,7 +647,6 @@ fn counts_needs_human_as_passed_in_overall_and_attributed_quality() {
             event: only_human_gate,
         }],
         StatsFilter::default(),
-        3,
     )
     .unwrap();
     assert_eq!(single.overall.verify_passed, 1);
@@ -744,9 +741,9 @@ fn exports_include_cache_write_tokens_neutralize_csv_formulas_and_dedup_attribut
     ];
     rows.extend(formula_rows);
 
-    let forward = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let forward = aggregate(&rows, StatsFilter::default()).unwrap();
     rows.reverse();
-    let reversed = aggregate(&rows, StatsFilter::default(), 3).unwrap();
+    let reversed = aggregate(&rows, StatsFilter::default()).unwrap();
     assert_eq!(
         forward.l3_attributed_quality, reversed.l3_attributed_quality,
         "attributed_quality must be order-independent on duplicate event_ids"
@@ -801,5 +798,133 @@ fn exports_include_cache_write_tokens_neutralize_csv_formulas_and_dedup_attribut
             .unwrap();
         assert_eq!(&run_row[task_col], &format!("'-TASK-{idx}"));
         assert_eq!(&run_row[summary_col], expected_summary);
+    }
+}
+
+#[test]
+fn missing_family_falls_back_to_engine_default_family_in_runs_groups_and_quality() {
+    use anulus_core::config::EngineConfig;
+    use std::collections::BTreeMap;
+
+    let engine = |default_family: Option<&str>| EngineConfig {
+        program: "bin".into(),
+        adapter: None,
+        home_mode: None,
+        read_only_args: Vec::new(),
+        enforce_landlock: None,
+        model_arg: None,
+        default_family: default_family.map(str::to_owned),
+        protocol: None,
+        protocol_args: Vec::new(),
+        protocol_read_only_args: Vec::new(),
+        protocol_model_arg: None,
+        protocol_env: BTreeMap::new(),
+        protocol_env_unset: Vec::new(),
+        protocol_permission_mode: None,
+        codex_sandbox: None,
+        codex_approval_policy: None,
+    };
+    let engines = BTreeMap::from([
+        ("agy".into(), engine(Some("Gemini"))),
+        ("codex".into(), engine(Some("OpenAI"))),
+        ("blank".into(), engine(Some("  "))),
+        ("unk".into(), engine(Some("unknown"))),
+    ]);
+
+    let mut start_only = event("e-start", "2026-05-12T10:00:00Z", EventKind::Dispatched);
+    start_only.job_id = Some("job-start".into());
+    start_only.engine = Some("agy".into());
+
+    let mut early_fail = event("e-fail", "2026-05-12T10:00:01Z", EventKind::Failed);
+    early_fail.job_id = Some("job-fail".into());
+    early_fail.engine = Some("codex".into());
+    early_fail.model_family = Some("unknown".into());
+
+    let mut delivery = event("e-del", "2026-05-12T10:00:02Z", EventKind::Delivered);
+    delivery.job_id = Some("job-del".into());
+    delivery.role = Role::L3;
+    delivery.engine = Some("agy".into());
+    delivery.model_family = Some("".into());
+    delivery.brief_version = Some("v1".parse().unwrap());
+
+    let mut verify = event("e-ver", "2026-05-12T10:00:03Z", EventKind::VerifyPassed);
+    verify.job_id = Some("job-ver".into());
+    verify.parent_job_id = Some("job-del".into());
+    verify.role = Role::Verify;
+    verify.engine = Some("blank".into());
+    verify.brief_version = Some("v1".parse().unwrap());
+
+    let mut explicit = event("e-exp", "2026-05-12T10:00:04Z", EventKind::Delivered);
+    explicit.job_id = Some("job-exp".into());
+    explicit.engine = Some("agy".into());
+    explicit.model_family = Some("claude".into());
+
+    let mut unk_engine = event("e-unk", "2026-05-12T10:00:05Z", EventKind::Failed);
+    unk_engine.job_id = Some("job-unk".into());
+    unk_engine.engine = Some("unk".into());
+
+    let rows: Vec<_> = [
+        start_only, early_fail, delivery, verify, explicit, unk_engine,
+    ]
+    .into_iter()
+    .map(|ev| ScopedEvent {
+        workspace: "app".into(),
+        event: ev,
+    })
+    .collect();
+
+    let report = aggregate(
+        &rows,
+        StatsFilter {
+            engines: Some(&engines),
+            ..StatsFilter::default()
+        },
+    )
+    .unwrap();
+
+    let fam_by_job = |job: &str| {
+        report
+            .runs
+            .iter()
+            .find(|r| r.job_id.as_deref() == Some(job))
+            .unwrap()
+            .model_family
+            .as_deref()
+    };
+    assert_eq!(fam_by_job("job-start"), Some("gemini"));
+    assert_eq!(fam_by_job("job-fail"), Some("openai"));
+    assert_eq!(fam_by_job("job-del"), Some("gemini"));
+    assert_eq!(fam_by_job("job-ver"), None);
+    assert_eq!(fam_by_job("job-exp"), Some("claude"));
+    assert_eq!(fam_by_job("job-unk"), None);
+
+    let fam_counts: BTreeMap<_, _> = report
+        .by_model_family
+        .iter()
+        .map(|f| (f.name.as_str(), f.metrics.total_runs))
+        .collect();
+    assert_eq!(fam_counts["gemini"], 2);
+    assert_eq!(fam_counts["openai"], 1);
+    assert_eq!(fam_counts["claude"], 1);
+    assert_eq!(fam_counts["unknown"], 2);
+
+    assert_eq!(report.l3_attributed_quality.len(), 1);
+    assert_eq!(report.l3_attributed_quality[0].model_family, "gemini");
+    assert_eq!(report.l3_attributed_quality[0].verify_passed, 1);
+
+    let json = export_json(&report).unwrap();
+    let csv = export_csv(&report).unwrap();
+    let md = export_markdown(&report);
+    assert!(!json.contains("is_trial"));
+    assert!(!md.contains("试跑"));
+    let mut reader = csv::Reader::from_reader(csv.as_bytes());
+    let headers = reader.headers().unwrap().clone();
+    assert_eq!(
+        headers.iter().take(3).collect::<Vec<_>>(),
+        ["view", "group", "family"]
+    );
+    assert!(!headers.iter().any(|col| col == "is_trial"));
+    for rec in reader.records() {
+        assert_eq!(rec.unwrap().len(), headers.len());
     }
 }

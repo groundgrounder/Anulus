@@ -548,12 +548,11 @@ impl AnulusHost {
 
     pub fn stats_report(&self, filter: &StatsFilter<'_>) -> Result<StatsReport> {
         let state = self.state.lock().unwrap();
-        aggregate(
-            &state.read_events(None)?,
-            *filter,
-            state.config.trial_min_samples,
-        )
-        .map_err(HostError::operation)
+        let filter = StatsFilter {
+            engines: filter.engines.or(Some(&state.config.engines)),
+            ..*filter
+        };
+        aggregate(&state.read_events(None)?, filter).map_err(HostError::operation)
     }
 }
 

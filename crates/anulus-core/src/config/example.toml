@@ -4,7 +4,6 @@ skip_auto_verify = false
 home_mode = "isolated"
 interactive_retry_limit = 20
 handoff_retry_limit = 2
-trial_min_samples = 5
 evidence_root = "~/artifacts"
 evidence_dir_template = "{workspace}/{task_id}-{brief_version}"
 

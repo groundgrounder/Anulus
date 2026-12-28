@@ -96,8 +96,10 @@ fn uses_documented_defaults_and_config_relative_topology() {
     assert_eq!(config.home_mode, HomeMode::Isolated);
     assert_eq!(config.interactive_retry_limit, 20);
     assert_eq!(config.handoff_retry_limit, 2);
-    assert_eq!(config.trial_min_samples, 5);
     assert_eq!(config.effective_protocol("engine-a"), ProtocolKind::Acp);
+    let legacy_source = format!("trial_min_samples = 5\n{source}");
+    let legacy = Config::parse(&legacy_source, root.path(), root.path()).unwrap();
+    assert_eq!(legacy.handoff_retry_limit, 2);
     assert_eq!(
         config
             .resolve_task_paths("root", "TASK-1", BriefVersion::FIRST)
