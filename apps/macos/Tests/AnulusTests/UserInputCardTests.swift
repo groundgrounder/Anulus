@@ -468,6 +468,157 @@ struct UserInputCardTests {
         #expect(contentView.fittingSize.height > 0)
     }
 
+    @Test("Multi-question optional blank confirmation intercepts once, resets on edit, and skips single-field or complete forms")
+    func multiQuestionBlankOptionalConfirmation() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let noticeText = L10n.string("user_input.confirm_blank_optional")
+        #expect(noticeText == "仍有选填项未作答，再次点击「提交」将留空发送。")
+
+        let multiReq = UserInputRequestInfo(
+            id: 301,
+            turnId: 1,
+            itemId: nil,
+            title: "Choose options",
+            fields: [
+                makeField(
+                    id: "mode",
+                    kind: .singleSelect,
+                    required: true,
+                    options: [
+                        .init(value: "fast", label: "Fast", description: nil),
+                        .init(value: "full", label: "Full", description: nil),
+                    ]
+                ),
+                makeField(id: "note", kind: .text, required: false),
+            ]
+        )
+
+        #expect(UserInputFormValidator.hasUnansweredOptionalFields(
+            request: multiReq,
+            answers: [.init(fieldId: "mode", values: ["fast"], boolValue: nil)]
+        ))
+        #expect(!UserInputFormValidator.hasUnansweredOptionalFields(
+            request: multiReq,
+            answers: [
+                .init(fieldId: "mode", values: ["fast"], boolValue: nil),
+                .init(fieldId: "note", values: ["ok"], boolValue: nil),
+            ]
+        ))
+
+        let host = UserInputStubHost()
+        let session = SessionStore(overview: makeSessionOverview(id: "s-opt"), host: host)
+        session.applyEvent(.turnSubmitted(turnId: 1, text: "Ask", origin: .user))
+        session.applyEvent(.userInputRequested(request: multiReq))
+
+        // 1. Only required field filled: first submit intercepts without FFI call and sets notice.
+        session.updateUserInputDraft(requestId: 301, request: multiReq, fieldId: "mode") {
+            $0.selectedSingleIndex = 0
+        }
+        session.submitUserInput(requestId: 301)
+        let warnedRow = try #require(findRow(301, in: session))
+        #expect(host.respondCalls.isEmpty)
+        #expect(!warnedRow.isSubmitting)
+        #expect(warnedRow.blankOptionalConfirmed)
+        #expect(warnedRow.formError == nil)
+        #expect(warnedRow.formNotice == noticeText)
+        #expect(warnedRow.fieldErrors.isEmpty)
+
+        // UserInputCardView mounts and exposes the inline notice text and accessibility identifier.
+        let noticeWindow = mountTestWindow(
+            UserInputCardView(
+                item: warnedRow,
+                draft: session.userInputDraft(for: multiReq),
+                dark: false,
+                increasedContrast: false,
+                onUpdateDraft: { _, _ in },
+                onSubmit: {},
+                onSkip: {}
+            )
+            .padding(),
+            size: NSSize(width: 680, height: 420)
+        )
+        defer { noticeWindow.close() }
+        await pumpTestWindow(noticeWindow)
+        await pumpTestWindow(noticeWindow)
+        let app = NSApplication.shared
+        let previousEnhanced = app.value(forKey: "accessibilityEnhancedUserInterface") as? Bool
+        if previousEnhanced != true {
+            app.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        }
+        defer {
+            if previousEnhanced != true {
+                app.setValue(previousEnhanced ?? false, forKey: "accessibilityEnhancedUserInterface")
+            }
+        }
+        let noticeIds = collectAccessibilityIdentifiers(in: noticeWindow.contentView)
+        #expect(noticeIds.contains("user-input-form-notice-301"))
+        #expect(!noticeIds.contains("user-input-form-error-301"))
+        let noticeTexts = collectAccessibilityTextEntries(in: noticeWindow.contentView, window: noticeWindow)
+        #expect(noticeTexts.contains { $0.text.contains(noticeText) })
+
+        // 2. Editing any field clears confirmation and notice, so next submit intercepts again.
+        session.updateUserInputDraft(requestId: 301, request: multiReq, fieldId: "mode") {
+            $0.selectedSingleIndex = 1
+        }
+        let resetRow = try #require(findRow(301, in: session))
+        #expect(!resetRow.blankOptionalConfirmed)
+        #expect(resetRow.formNotice == nil)
+
+        session.submitUserInput(requestId: 301)
+        let rewarnedRow = try #require(findRow(301, in: session))
+        #expect(host.respondCalls.isEmpty)
+        #expect(rewarnedRow.blankOptionalConfirmed)
+        #expect(rewarnedRow.formNotice == noticeText)
+
+        // 3. Second consecutive submit sends the answered required field and clears notice.
+        session.submitUserInput(requestId: 301)
+        try await waitUntil { host.respondCalls.count == 1 }
+        #expect(host.respondCalls[0].id == 301)
+        #expect(host.respondCalls[0].answers == [.init(fieldId: "mode", values: ["full"], boolValue: nil)])
+        let submittedRow = try #require(findRow(301, in: session))
+        #expect(!submittedRow.blankOptionalConfirmed)
+        #expect(submittedRow.formNotice == nil)
+        session.applyEvent(.userInputResolved(id: 301, disposition: .submitted))
+
+        // 4a. Answering all fields on a multi-question form submits on first click.
+        let fullReq = UserInputRequestInfo(
+            id: 302,
+            turnId: 1,
+            itemId: nil,
+            title: "All filled",
+            fields: multiReq.fields
+        )
+        session.applyEvent(.userInputRequested(request: fullReq))
+        session.updateUserInputDraft(requestId: 302, request: fullReq, fieldId: "mode") {
+            $0.selectedSingleIndex = 0
+        }
+        session.updateUserInputDraft(requestId: 302, request: fullReq, fieldId: "note") {
+            $0.textValue = "details"
+        }
+        session.submitUserInput(requestId: 302)
+        try await waitUntil { host.respondCalls.count == 2 }
+        #expect(host.respondCalls[1].id == 302)
+        #expect(host.respondCalls[1].answers?.count == 2)
+        session.applyEvent(.userInputResolved(id: 302, disposition: .submitted))
+
+        // 4b. Single optional question submits on first click without confirmation.
+        let singleReq = UserInputRequestInfo(
+            id: 303,
+            turnId: 1,
+            itemId: nil,
+            title: "Single optional",
+            fields: [makeField(id: "only", kind: .text, required: false)]
+        )
+        #expect(!UserInputFormValidator.hasUnansweredOptionalFields(request: singleReq, answers: []))
+        session.applyEvent(.userInputRequested(request: singleReq))
+        session.submitUserInput(requestId: 303)
+        try await waitUntil { host.respondCalls.count == 3 }
+        #expect(host.respondCalls[2].id == 303)
+        #expect(host.respondCalls[2].answers == [])
+    }
+
     private func findRow(_ id: UInt64, in session: SessionStore) -> UserInputRowModel? {
         for item in session.timeline {
             guard case let .assistant(model) = item,

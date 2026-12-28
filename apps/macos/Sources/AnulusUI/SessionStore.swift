@@ -1521,6 +1521,8 @@ public final class SessionStore {
                     row.disposition = disposition
                     row.fieldErrors = [:]
                     row.formError = nil
+                    row.blankOptionalConfirmed = false
+                    row.formNotice = nil
                     if disposition == .submitted {
                         row.resolvedSummary = row.pendingSubmittedSummary
                     } else {
@@ -1647,6 +1649,8 @@ public final class SessionStore {
                         row.disposition = .cancelled
                         row.fieldErrors = [:]
                         row.formError = nil
+                        row.blankOptionalConfirmed = false
+                        row.formNotice = nil
                         row.pendingSubmittedSummary = nil
                         row.resolvedSummary = nil
                         model.blocks[blockIndex] = .userInput(row)
@@ -1856,10 +1860,15 @@ public final class SessionStore {
         update(&fieldDraft)
         formDraft.fields[fieldId] = fieldDraft
         userInputDrafts[requestId] = formDraft
-        if existing.row.fieldErrors[fieldId] != nil || existing.row.formError != nil {
+        if existing.row.fieldErrors[fieldId] != nil
+            || existing.row.formError != nil
+            || existing.row.blankOptionalConfirmed
+            || existing.row.formNotice != nil {
             mutateUserInput(requestId: requestId) { row in
                 row.fieldErrors.removeValue(forKey: fieldId)
                 row.formError = nil
+                row.blankOptionalConfirmed = false
+                row.formNotice = nil
             }
         }
     }
@@ -1879,12 +1888,26 @@ public final class SessionStore {
             mutateUserInput(requestId: requestId) { row in
                 row.fieldErrors = fieldErrors
                 row.formError = formError
+                row.blankOptionalConfirmed = false
+                row.formNotice = nil
             }
         case let .valid(answers):
+            if UserInputFormValidator.hasUnansweredOptionalFields(request: request, answers: answers),
+               !located.row.blankOptionalConfirmed {
+                mutateUserInput(requestId: requestId) { row in
+                    row.fieldErrors = [:]
+                    row.formError = nil
+                    row.blankOptionalConfirmed = true
+                    row.formNotice = L10n.string("user_input.confirm_blank_optional")
+                }
+                return
+            }
             let redacted = UserInputFormValidator.redactedSummary(for: request, answers: answers)
             mutateUserInput(requestId: requestId) { row in
                 row.fieldErrors = [:]
                 row.formError = nil
+                row.blankOptionalConfirmed = false
+                row.formNotice = nil
                 row.isSubmitting = true
                 row.pendingSubmittedSummary = redacted
             }
@@ -1924,6 +1947,8 @@ public final class SessionStore {
         mutateUserInput(requestId: requestId) { row in
             row.fieldErrors = [:]
             row.formError = nil
+            row.blankOptionalConfirmed = false
+            row.formNotice = nil
             row.isSubmitting = true
             row.pendingSubmittedSummary = nil
         }

@@ -289,6 +289,15 @@ public enum UserInputFormValidator {
         return .valid(answers: answers)
     }
 
+    public static func hasUnansweredOptionalFields(
+        request: UserInputRequestInfo,
+        answers: [UserInputAnswerInput]
+    ) -> Bool {
+        guard request.fields.count > 1 else { return false }
+        let answeredIds = Set(answers.map(\.fieldId))
+        return request.fields.contains { !$0.required && !answeredIds.contains($0.id) }
+    }
+
     public static func redactedSummary(
         for request: UserInputRequestInfo,
         answers: [UserInputAnswerInput]
@@ -386,6 +395,8 @@ public struct UserInputRowModel: Identifiable, Equatable, Sendable {
     public var disposition: UserInputDispositionInfo?
     public var fieldErrors: [String: String]
     public var formError: String?
+    public var blankOptionalConfirmed: Bool
+    public var formNotice: String?
     public var pendingSubmittedSummary: String?
     public var resolvedSummary: String?
 
@@ -395,6 +406,8 @@ public struct UserInputRowModel: Identifiable, Equatable, Sendable {
         disposition: UserInputDispositionInfo? = nil,
         fieldErrors: [String: String] = [:],
         formError: String? = nil,
+        blankOptionalConfirmed: Bool = false,
+        formNotice: String? = nil,
         pendingSubmittedSummary: String? = nil,
         resolvedSummary: String? = nil
     ) {
@@ -405,6 +418,8 @@ public struct UserInputRowModel: Identifiable, Equatable, Sendable {
         self.disposition = disposition
         self.fieldErrors = fieldErrors
         self.formError = formError
+        self.blankOptionalConfirmed = blankOptionalConfirmed
+        self.formNotice = formNotice
         self.pendingSubmittedSummary = pendingSubmittedSummary
         self.resolvedSummary = resolvedSummary
     }
@@ -551,6 +566,17 @@ public struct UserInputCardView: View {
                 }
                 .foregroundStyle(ChromePalette.danger(dark: dark))
                 .accessibilityIdentifier("user-input-form-error-\(item.requestId)")
+            } else if item.formError == nil, let formNotice = item.formNotice, !formNotice.isEmpty {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "exclamationmark.circle")
+                        .font(.system(size: 11, weight: .medium))
+                    Text(formNotice)
+                        .font(.system(size: 11.5))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(ChromePalette.amber(dark: dark))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("user-input-form-notice-\(item.requestId)")
             }
 
             Rectangle()

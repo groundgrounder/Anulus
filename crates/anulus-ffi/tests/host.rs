@@ -1912,3 +1912,266 @@ printf '{{"jsonrpc":"2.0","id":1,"error":{{"code":-32603,"message":"leaked {ENGI
     assert!(rendered.contains("[redacted]"), "{rendered}");
     host.close_host();
 }
+
+#[test]
+fn ffi_acp_anyof_allow_other_and_multi_allow_once_permission_bypass_auto_approve() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    for name in ["root", WORKSPACE, "skills"] {
+        fs::create_dir(root.join(name)).unwrap();
+    }
+    let mock = root.join("mock_acp_ask.py");
+    fs::write(
+        &mock,
+        r#"import json, sys
+
+session = "s-acp-ask"
+active = None
+
+def emit(frame):
+    frame["jsonrpc"] = "2.0"
+    print(json.dumps(frame), flush=True)
+
+def reply(req_id, result):
+    emit({"id": req_id, "result": result})
+
+def say(text):
+    emit({
+        "method": "session/update",
+        "params": {
+            "sessionId": session,
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": text},
+            },
+        },
+    })
+
+def finish():
+    global active
+    reply(active["id"], {"stopReason": "end_turn", "modelId": "sample-v2"})
+    active = None
+
+for line in sys.stdin:
+    frame = json.loads(line)
+    method = frame.get("method")
+    params = frame.get("params", {})
+    if method == "initialize":
+        reply(frame["id"], {
+            "protocolVersion": 1,
+            "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+        })
+    elif method == "session/new":
+        reply(frame["id"], {
+            "sessionId": session,
+            "models": {"currentModelId": "sample-v2"},
+        })
+    elif method == "session/prompt":
+        active = frame
+        text = params["prompt"][0]["text"]
+        if text == "ASK_ANYOF":
+            emit({
+                "id": "ask-anyof-1",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": session,
+                    "mode": "form",
+                    "message": "Choose target",
+                    "requestedSchema": {
+                        "type": "object",
+                        "required": ["target"],
+                        "properties": {
+                            "target": {
+                                "title": "Target",
+                                "anyOf": [
+                                    {"const": "staging", "title": "Staging"},
+                                    {"const": "prod", "title": "Production"},
+                                    {"type": "string"},
+                                ],
+                            }
+                        },
+                    },
+                },
+            })
+        elif text == "ASK_MULTI_PERM":
+            emit({
+                "id": "ask-perm-2",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session,
+                    "toolCall": {
+                        "toolCallId": "perm-multi",
+                        "title": "Pick deployment lane",
+                    },
+                    "options": [
+                        {"optionId": "lane-a", "kind": "allow_once", "name": "Lane A"},
+                        {"optionId": "lane-b", "kind": "allow_once", "name": "Lane B"},
+                        {"optionId": "lane-cancel", "kind": "reject_once", "name": "Cancel"},
+                    ],
+                },
+            })
+        else:
+            say("ECHO:" + text)
+            finish()
+    elif method == "session/cancel":
+        if active is not None:
+            reply(active["id"], {"stopReason": "cancelled"})
+            active = None
+    elif method == "session/close":
+        reply(frame["id"], {})
+    elif frame.get("id") == "ask-anyof-1":
+        result = frame["result"]
+        assert result["action"] == "accept", result
+        say("ANYOF:" + result["content"]["target"])
+        finish()
+    elif frame.get("id") == "ask-perm-2":
+        result = frame["result"]
+        assert result["outcome"]["outcome"] == "selected", result
+        say("PERM:" + result["outcome"]["optionId"])
+        finish()
+"#,
+    )
+    .unwrap();
+    let config = format!(
+        r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "{WORKSPACE}"
+path = "{WORKSPACE}"
+
+[engines.acp_ask]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}]
+protocol_permission_mode = "interactive"
+enforce_landlock = false
+
+[profiles]
+general = [{{engine = "acp_ask"}}]
+"#
+    );
+    fs::write(root.join("config.toml"), config).unwrap();
+    let path = |name: &str| root.join(name).into_os_string().into_string().unwrap();
+    let host = AnulusHostHandle::open(
+        path("config.toml"),
+        path(""),
+        "contract".into(),
+        "/usr/bin/false".into(),
+        path("skills"),
+        Some(path("data")),
+        None,
+    )
+    .unwrap();
+
+    let mut req = Fixture::request();
+    req.permission_mode = Some(PermissionModeInfo::AutoApprove);
+    let session = host.open_session(req).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    let stream = host.subscribe_session_events(session.clone()).unwrap();
+
+    // 1. ACP elicitation/create with anyOf + {"type": "string"} exposes allow_other and accepts custom text.
+    host.submit_turn(session.clone(), "ASK_ANYOF".into())
+        .unwrap();
+    let mut anyof_request = None;
+    eventually(|| {
+        anyof_request = stream
+            .poll_events(100)
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                HostSessionEventInfo::UserInputRequested { request } => Some(request),
+                _ => None,
+            });
+        anyof_request.is_some()
+    });
+    let anyof_request = anyof_request.unwrap();
+    assert_eq!(anyof_request.fields.len(), 1);
+    assert_eq!(
+        anyof_request.fields[0].kind,
+        UserInputFieldKindInfo::SingleSelect
+    );
+    assert!(anyof_request.fields[0].allow_other);
+    assert_eq!(anyof_request.fields[0].options.len(), 2);
+    wait_state(&host, &session, SessionStateInfo::AwaitingApproval);
+    host.respond_user_input(
+        session.clone(),
+        anyof_request.id,
+        Some(vec![UserInputAnswerInput {
+            field_id: anyof_request.fields[0].id.clone(),
+            values: vec!["custom-canary-target".into()],
+            bool_value: None,
+        }]),
+    )
+    .unwrap();
+    let anyof_events = finish(&stream);
+    assert!(anyof_events.iter().any(|event| matches!(
+        event,
+        HostSessionEventInfo::TextDelta { text, .. } if text.contains("ANYOF:custom-canary-target")
+    )));
+    assert!(anyof_events.iter().any(|event| matches!(
+        event,
+        HostSessionEventInfo::TurnFinished {
+            status: TurnStatusInfo::Completed,
+            ..
+        }
+    )));
+    wait_state(&host, &session, SessionStateInfo::Ready);
+
+    // 2. ACP session/request_permission with >= 2 allow_once options bypasses AutoApprove and emits UserInputRequested.
+    host.submit_turn(session.clone(), "ASK_MULTI_PERM".into())
+        .unwrap();
+    let mut perm_request = None;
+    eventually(|| {
+        let events = stream.poll_events(100).events;
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HostSessionEventInfo::ApprovalRequested { .. })),
+            "multi allow_once permission must degrade to UserInputRequested"
+        );
+        perm_request = events.into_iter().find_map(|event| match event {
+            HostSessionEventInfo::UserInputRequested { request } => Some(request),
+            _ => None,
+        });
+        perm_request.is_some()
+    });
+    let perm_request = perm_request.unwrap();
+    assert_eq!(perm_request.fields.len(), 1);
+    assert_eq!(
+        perm_request.fields[0].kind,
+        UserInputFieldKindInfo::SingleSelect
+    );
+    assert!(!perm_request.fields[0].allow_other);
+    assert_eq!(perm_request.fields[0].options.len(), 2);
+    wait_state(&host, &session, SessionStateInfo::AwaitingApproval);
+    host.respond_user_input(
+        session.clone(),
+        perm_request.id,
+        Some(vec![UserInputAnswerInput {
+            field_id: perm_request.fields[0].id.clone(),
+            values: vec!["lane-b".into()],
+            bool_value: None,
+        }]),
+    )
+    .unwrap();
+    let perm_events = finish(&stream);
+    assert!(perm_events.iter().any(|event| matches!(
+        event,
+        HostSessionEventInfo::TextDelta { text, .. } if text.contains("PERM:lane-b")
+    )));
+    assert!(perm_events.iter().any(|event| matches!(
+        event,
+        HostSessionEventInfo::TurnFinished {
+            status: TurnStatusInfo::Completed,
+            ..
+        }
+    )));
+    assert!(host.pending_user_inputs(session).unwrap().is_empty());
+
+    host.close_host();
+}

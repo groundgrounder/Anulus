@@ -27110,6 +27110,208 @@ fn xvfb_user_input_card_default_bool_and_toggle_do_not_borrow_panic() {
 }
 
 #[test]
+fn xvfb_user_input_card_confirms_blank_optional_fields_on_multi_question_forms() {
+    use anulus_core::agent::{
+        TurnId, UserInputAnswer, UserInputDisposition, UserInputField, UserInputFieldKind,
+        UserInputId, UserInputOption, UserInputRequest,
+    };
+    use std::cell::Cell;
+
+    run_on_test_gtk(|| {
+        let multi_request = UserInputRequest {
+            id: UserInputId(9002),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Multi question".into()),
+            fields: vec![
+                UserInputField {
+                    id: "required_choice".into(),
+                    header: Some("Mode".into()),
+                    label: "Choose mode".into(),
+                    description: None,
+                    kind: UserInputFieldKind::SingleSelect,
+                    required: true,
+                    is_secret: false,
+                    options: vec![
+                        UserInputOption {
+                            value: "fast".into(),
+                            label: "Fast".into(),
+                            description: None,
+                        },
+                        UserInputOption {
+                            value: "full".into(),
+                            label: "Full".into(),
+                            description: None,
+                        },
+                    ],
+                    allow_other: false,
+                    min_items: None,
+                    max_items: None,
+                    default_values: Vec::new(),
+                    default_bool: None,
+                },
+                UserInputField {
+                    id: "optional_note".into(),
+                    header: Some("Note".into()),
+                    label: "Optional note".into(),
+                    description: None,
+                    kind: UserInputFieldKind::Text,
+                    required: false,
+                    is_secret: false,
+                    options: Vec::new(),
+                    allow_other: false,
+                    min_items: None,
+                    max_items: None,
+                    default_values: Vec::new(),
+                    default_bool: None,
+                },
+            ],
+        };
+
+        assert!(chat::user_input::has_unanswered_optional_fields(
+            &multi_request,
+            &[UserInputAnswer {
+                field_id: "required_choice".into(),
+                values: vec!["fast".into()],
+                bool_value: None,
+            }]
+        ));
+        assert!(!chat::user_input::has_unanswered_optional_fields(
+            &multi_request,
+            &[
+                UserInputAnswer {
+                    field_id: "required_choice".into(),
+                    values: vec!["fast".into()],
+                    bool_value: None,
+                },
+                UserInputAnswer {
+                    field_id: "optional_note".into(),
+                    values: vec!["hi".into()],
+                    bool_value: None,
+                },
+            ]
+        ));
+
+        let notice = i18n::text(i18n::Key::ChatUserInputConfirmBlankOptional);
+
+        // 1. First submit warns without invoking on_submit; editing resets confirmation; second submits.
+        let submitted: Rc<RefCell<Option<Vec<UserInputAnswer>>>> = Rc::new(RefCell::new(None));
+        let submitted_ref = submitted.clone();
+        let card = chat::user_input::UserInputCard::new(
+            &multi_request,
+            Rc::new(move |_, answers, _| {
+                *submitted_ref.borrow_mut() = Some(answers);
+            }),
+            Rc::new(|_| {}),
+        );
+
+        assert!(card.click_single_option("required_choice", 0));
+        card.submit_button().emit_clicked();
+        assert!(submitted.borrow().is_none());
+        assert!(!card.is_submitting());
+        assert_eq!(card.form_error_text(), notice);
+        assert_eq!(card.field_error_text("required_choice"), "");
+        assert_eq!(card.field_error_text("optional_note"), "");
+
+        // Editing any field clears notice and resets confirmation so next submit warns again.
+        assert!(card.click_single_option("required_choice", 1));
+        assert_eq!(card.form_error_text(), "");
+        card.submit_button().emit_clicked();
+        assert!(submitted.borrow().is_none());
+        assert_eq!(card.form_error_text(), notice);
+
+        // Clicking submit a second time sends the answered required field only.
+        card.submit_button().emit_clicked();
+        let answers = submitted.borrow().clone().expect("submitted answers");
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].field_id, "required_choice");
+        assert_eq!(answers[0].values, vec!["full".to_owned()]);
+        assert_eq!(card.form_error_text(), "");
+
+        // 2. Answering all fields submits on the first click.
+        let all_submitted: Rc<RefCell<Option<Vec<UserInputAnswer>>>> = Rc::new(RefCell::new(None));
+        let all_ref = all_submitted.clone();
+        let all_card = chat::user_input::UserInputCard::new(
+            &multi_request,
+            Rc::new(move |_, answers, _| {
+                *all_ref.borrow_mut() = Some(answers);
+            }),
+            Rc::new(|_| {}),
+        );
+        assert!(all_card.click_single_option("required_choice", 0));
+        assert!(all_card.set_field_entry_text("optional_note", "details"));
+        all_card.submit_button().emit_clicked();
+        assert_eq!(all_submitted.borrow().as_ref().map(Vec::len), Some(2));
+
+        // 3. set_error and skip reset confirmation state cleanly without panicking.
+        let reset_submitted: Rc<RefCell<Option<Vec<UserInputAnswer>>>> =
+            Rc::new(RefCell::new(None));
+        let reset_declined = Rc::new(Cell::new(false));
+        let reset_sub_ref = reset_submitted.clone();
+        let reset_dec_ref = reset_declined.clone();
+        let reset_card = chat::user_input::UserInputCard::new(
+            &multi_request,
+            Rc::new(move |_, answers, _| {
+                *reset_sub_ref.borrow_mut() = Some(answers);
+            }),
+            Rc::new(move |_| {
+                reset_dec_ref.set(true);
+            }),
+        );
+        assert!(reset_card.click_single_option("required_choice", 0));
+        reset_card.submit_button().emit_clicked();
+        assert_eq!(reset_card.form_error_text(), notice);
+        reset_card.set_error("temporary error");
+        assert_eq!(reset_card.form_error_text(), "temporary error");
+        reset_card.submit_button().emit_clicked();
+        assert!(reset_submitted.borrow().is_none());
+        assert_eq!(reset_card.form_error_text(), notice);
+        reset_card.skip_button().emit_clicked();
+        assert!(reset_declined.get());
+        reset_card.resolve(UserInputDisposition::Declined, None);
+
+        // 4. Single optional field submits on first click without extra confirmation.
+        let single_request = UserInputRequest {
+            id: UserInputId(9003),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Single optional".into()),
+            fields: vec![UserInputField {
+                id: "only_optional".into(),
+                header: None,
+                label: "Optional note".into(),
+                description: None,
+                kind: UserInputFieldKind::Text,
+                required: false,
+                is_secret: false,
+                options: Vec::new(),
+                allow_other: false,
+                min_items: None,
+                max_items: None,
+                default_values: Vec::new(),
+                default_bool: None,
+            }],
+        };
+        assert!(!chat::user_input::has_unanswered_optional_fields(
+            &single_request,
+            &[]
+        ));
+        let single_submitted: Rc<RefCell<Option<Vec<UserInputAnswer>>>> =
+            Rc::new(RefCell::new(None));
+        let single_ref = single_submitted.clone();
+        let single_card = chat::user_input::UserInputCard::new(
+            &single_request,
+            Rc::new(move |_, answers, _| {
+                *single_ref.borrow_mut() = Some(answers);
+            }),
+            Rc::new(|_| {}),
+        );
+        single_card.submit_button().emit_clicked();
+        assert_eq!(single_submitted.borrow().as_ref().map(Vec::len), Some(0));
+    });
+}
+
+#[test]
 fn xvfb_reference_cycles_drop_cleanly_for_first_launch_dialog_and_editor() {
     use anulus_core::{Role, WorkspaceOverview};
     use libadwaita::prelude::*;

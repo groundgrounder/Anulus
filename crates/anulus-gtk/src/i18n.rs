@@ -518,6 +518,7 @@ resources! {
     ChatUserInputErrInvalidNumber => ("请输入有效的数字", "Enter a valid number"),
     ChatUserInputErrTextTooLong => ("输入内容不能超过 4096 字节", "Input must not exceed 4096 bytes"),
     ChatUserInputErrFormTooLarge => ("表单总内容超过 128 KB，请精简后重试。", "Total form input exceeds 128 KB. Shorten your answers and try again."),
+    ChatUserInputConfirmBlankOptional => ("仍有选填项未作答，再次点击「提交」将留空发送。", "Some optional items are blank. Click Submit again to send."),
     ChatUserInputAwaitingLabel => ("待输入", "Input Needed"),
     ChatCopyReplyBtn => ("复制回复", "Copy Reply"),
     ChatTurnCancelledLabel => ("已停止", "Stopped"),

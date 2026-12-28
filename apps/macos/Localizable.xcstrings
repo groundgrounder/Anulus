@@ -3347,6 +3347,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "已取消" } }
       }
     },
+    "user_input.confirm_blank_optional": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Some optional items are blank. Click Submit again to send." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仍有选填项未作答，再次点击「提交」将留空发送。" } }
+      }
+    },
     "user_input.declined": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Skipped" } },

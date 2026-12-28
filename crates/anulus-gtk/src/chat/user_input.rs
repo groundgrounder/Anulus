@@ -394,6 +394,17 @@ pub fn validate_form(
     Ok(answers)
 }
 
+pub fn has_unanswered_optional_fields(
+    request: &UserInputRequest,
+    answers: &[UserInputAnswer],
+) -> bool {
+    request.fields.len() > 1
+        && request
+            .fields
+            .iter()
+            .any(|f| !f.required && !answers.iter().any(|a| a.field_id == f.id))
+}
+
 pub fn redacted_summary(request: &UserInputRequest, answers: &[UserInputAnswer]) -> String {
     let by_field: BTreeMap<&str, &UserInputAnswer> = answers
         .iter()
@@ -651,6 +662,7 @@ pub struct UserInputCard {
     submit_btn: gtk4::Button,
     fields: RefCell<Vec<FieldWidgets>>,
     syncing_controls: Cell<bool>,
+    blank_optional_confirmed: Cell<bool>,
     submitting: Cell<bool>,
     disposition: Cell<Option<UserInputDisposition>>,
     on_submit: UserInputSubmitCallback,
@@ -789,6 +801,7 @@ impl UserInputCard {
             submit_btn: submit_btn.clone(),
             fields: RefCell::new(Vec::new()),
             syncing_controls: Cell::new(false),
+            blank_optional_confirmed: Cell::new(false),
             submitting: Cell::new(false),
             disposition: Cell::new(None),
             on_submit,
@@ -1061,6 +1074,7 @@ impl UserInputCard {
                                     if let Some(d) = this.draft.borrow_mut().fields.get_mut(&fid) {
                                         d.bool_value = None;
                                     }
+                                    this.clear_field_error(&fid);
                                 }
                             }
                             this.sync_controls_from_draft();
@@ -1242,6 +1256,7 @@ impl UserInputCard {
     }
 
     fn clear_field_error(&self, field_id: &str) {
+        self.blank_optional_confirmed.set(false);
         let target = self
             .fields
             .borrow()
@@ -1298,11 +1313,23 @@ impl UserInputCard {
             match validate_form(&self.request, &draft) {
                 Ok(answers) => answers,
                 Err(err) => {
+                    self.blank_optional_confirmed.set(false);
                     self.apply_validation_error(&err);
                     return;
                 }
             }
         };
+        if has_unanswered_optional_fields(&self.request, &answers)
+            && !self.blank_optional_confirmed.get()
+        {
+            self.blank_optional_confirmed.set(true);
+            self.apply_validation_error(&UserInputValidationError {
+                field_errors: BTreeMap::new(),
+                form_error: Some(text(Key::ChatUserInputConfirmBlankOptional).to_owned()),
+            });
+            return;
+        }
+        self.blank_optional_confirmed.set(false);
         let summary = redacted_summary(&self.request, &answers);
         self.apply_validation_error(&UserInputValidationError::default());
         self.set_submitting(true);
@@ -1313,6 +1340,7 @@ impl UserInputCard {
         if self.is_locked() {
             return;
         }
+        self.blank_optional_confirmed.set(false);
         self.apply_validation_error(&UserInputValidationError::default());
         self.set_submitting(true);
         (self.on_decline)(self.request_id);
@@ -1374,6 +1402,7 @@ impl UserInputCard {
         if self.disposition.get().is_some() {
             return;
         }
+        self.blank_optional_confirmed.set(false);
         self.set_submitting(false);
         let trimmed = message.trim();
         self.form_error_label.set_text(trimmed);
@@ -1384,6 +1413,7 @@ impl UserInputCard {
         if self.disposition.get().is_some() {
             return;
         }
+        self.blank_optional_confirmed.set(false);
         self.disposition.set(Some(disposition));
         self.submitting.set(false);
         self.clear_draft_and_secrets();
