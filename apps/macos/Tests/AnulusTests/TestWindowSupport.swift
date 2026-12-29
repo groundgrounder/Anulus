@@ -541,7 +541,7 @@ func findViewByClassName(containing needle: String, in root: NSView?) -> NSView?
 }
 
 @MainActor
-private func drainMainDispatchQueue(hops: Int = 2) async {
+func drainMainDispatchQueue(hops: Int = 2) async {
     for _ in 0..<hops {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async {

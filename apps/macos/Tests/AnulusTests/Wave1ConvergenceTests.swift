@@ -303,6 +303,7 @@ struct Wave1ConvergenceTests {
 
     @Test("M-08: SessionStore.teardown and AppStore.shutdown wait for blocked pollEvents and in-flight FFI tasks before closeStream and closeHost")
     func sessionTeardownAndAppShutdownDrainSlowPollAndInFlightFFITasks() async throws {
+        let testStart = ContinuousClock.now
         // 1. Slow pollEvents must finish strictly before closeStream() and closeHost().
         let events = OSAllocatedUnfairLock(initialState: [String]())
         let pollEntered = OSAllocatedUnfairLock(initialState: false)
@@ -348,17 +349,23 @@ struct Wave1ConvergenceTests {
         app.confirmDispatch(jobId: "job-1", allow: true)
         app.signOffTask(workspace: "ws-drain", taskId: "T-1")
         app.dismissReceipt("rcpt-1")
+        await drainMainDispatchQueue()
 
+        // Keep at most 2 cooperative threads blocked (poll + 1 host op) so this also
+        // fits a 3-vCPU macOS runner's 3-wide Swift concurrency pool.
         let hostOpsDeadline = ContinuousClock.now + .seconds(5)
-        while host.currentEnteredCount < 4 && ContinuousClock.now < hostOpsDeadline {
+        while !(pollEntered.withLock { $0 } && host.currentEnteredCount >= 1)
+            && ContinuousClock.now < hostOpsDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(host.currentEnteredCount == 4)
+        #expect(pollEntered.withLock { $0 })
+        #expect(host.currentEnteredCount >= 1)
 
-        // Initiate shutdown while pollEvents + 4 detached FFI host ops are all mid-flight.
+        // Initiate shutdown while pollEvents + detached FFI host ops are in flight,
+        // then supply enough tokens for all 4 ops to cross the gate without blocking.
         let shutdownTask = app.shutdown()
         stream.releaseGate()
-        host.releaseGate()
+        host.releaseGate(count: 4)
         await shutdownTask.value
 
         let recorded = events.withLock { $0 }
@@ -425,15 +432,19 @@ struct Wave1ConvergenceTests {
         session.decideApproval(approvalId: 42, decision: .allowOnce)
         session.submitUserInput(requestId: 77)
         session.declineUserInput(requestId: 78)
+        await drainMainDispatchQueue()
 
+        // Only 1 control task needs a cooperative thread before the gate is released.
         let ctrlDeadline = ContinuousClock.now + .seconds(5)
-        while ctrlHost.currentEnteredCount < 5 && ContinuousClock.now < ctrlDeadline {
+        while ctrlHost.currentEnteredCount < 1 && ContinuousClock.now < ctrlDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
-        #expect(ctrlHost.currentEnteredCount == 5)
+        #expect(ctrlHost.currentEnteredCount >= 1)
 
+        // teardown() sets isTornDown synchronously before releasing the gate, so every
+        // queued control mutation is guaranteed to observe the teardown flag.
         let teardownTask = session.teardown()
-        ctrlHost.releaseGate()
+        ctrlHost.releaseGate(count: 5)
         await teardownTask?.value
         ctrlEvents.withLock { $0.append("teardown_done") }
 
@@ -445,6 +456,9 @@ struct Wave1ConvergenceTests {
         }
         // Returning stub failures after teardown must not mutate errorBanner.
         #expect(session.errorBanner == nil)
+
+        // Proves neither segment hit the 5s semaphore timeout fallback.
+        #expect(ContinuousClock.now - testStart < .seconds(2))
     }
 
     // MARK: - M-09: SecretRedactor & DiagnosticsFormatter
