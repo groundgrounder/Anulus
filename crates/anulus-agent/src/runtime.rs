@@ -15,6 +15,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(10);
+const IDLE_POLL: Duration = Duration::from_millis(250);
+const ACTIVE_POLL: Duration = Duration::from_millis(50);
 const MAX_EVENTS: usize = 128;
 const MAX_APPROVALS: usize = 8;
 const MAX_ITEMS: usize = 4096;
@@ -197,6 +199,23 @@ struct Shared {
     info: Mutex<Info>,
     closing: AtomicBool,
     catalog_pending: AtomicBool,
+    transport_waker: Option<crate::transport::TransportWaker>,
+    event_waker: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl Shared {
+    fn wake_transport(&self) {
+        if let Some(waker) = &self.transport_waker {
+            waker();
+        }
+    }
+
+    fn notify_events(&self) {
+        let waker = self.event_waker.lock().unwrap().clone();
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
 }
 
 pub struct SessionHandle {
@@ -241,16 +260,26 @@ impl SessionHandle {
     /// Signal shutdown from a caller that cannot wait for the worker to join.
     pub fn close_request(&self) -> impl Fn() + Send + use<> {
         let shared = self.shared.clone();
-        move || shared.closing.store(true, Ordering::Release)
+        move || {
+            shared.closing.store(true, Ordering::Release);
+            shared.wake_transport();
+        }
     }
 
     pub fn close(&self) -> RuntimeResult<()> {
         self.shared.closing.store(true, Ordering::Release);
+        self.shared.wake_transport();
         let mut join = self.join.lock().unwrap();
         if let Some(join) = join.take() {
             join.join().map_err(|_| closed("session_worker"))?;
         }
         self.shared.info.lock().unwrap().close_result.clone()
+    }
+
+    /// Register a callback invoked whenever new events are published, session state changes, or exit completes.
+    pub fn set_event_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        *self.shared.event_waker.lock().unwrap() = Some(waker.clone());
+        waker();
     }
 
     pub fn events(&self) -> EventReceiver {
@@ -303,17 +332,20 @@ impl SessionHandle {
         }
         let (reply, result) = mpsc::sync_channel(1);
         match self.commands.try_send(build(reply)) {
-            Ok(()) => loop {
-                if self.shared.closing.load(Ordering::Acquire) {
-                    return Err(closed("session"));
+            Ok(()) => {
+                self.shared.wake_transport();
+                loop {
+                    if self.shared.closing.load(Ordering::Acquire) {
+                        return Err(closed("session"));
+                    }
+                    match result.recv_timeout(POLL) {
+                        Ok(reply) if !self.shared.closing.load(Ordering::Acquire) => return reply,
+                        Ok(_) => return Err(closed("session")),
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => return Err(closed("session")),
+                    }
                 }
-                match result.recv_timeout(POLL) {
-                    Ok(reply) if !self.shared.closing.load(Ordering::Acquire) => return reply,
-                    Ok(_) => return Err(closed("session")),
-                    Err(RecvTimeoutError::Timeout) => {}
-                    Err(RecvTimeoutError::Disconnected) => return Err(closed("session")),
-                }
-            },
+            }
             Err(TrySendError::Full(_)) => Err(RuntimeError::new(ErrorCode::QueueFull, "command")),
             Err(TrySendError::Disconnected(_)) => Err(closed("session")),
         }
@@ -498,6 +530,7 @@ impl Worker {
         clock: Arc<dyn Clock>,
         timeouts: Timeouts,
     ) -> (Self, Receiver<AgentEvent>) {
+        let transport_waker = transport.waker();
         let shared = Arc::new(Shared {
             info: Mutex::new(Info {
                 state: SessionState::Starting,
@@ -509,6 +542,8 @@ impl Worker {
             }),
             closing: AtomicBool::new(false),
             catalog_pending: AtomicBool::new(protocol.adapter == Adapter::Codex),
+            transport_waker,
+            event_waker: Mutex::new(None),
         });
         let (send_event, events) = mpsc::sync_channel(32);
         let worker = Self {
@@ -516,11 +551,12 @@ impl Worker {
             transport,
             clock,
             timeouts,
-            shared,
+            shared: shared.clone(),
             events: Publisher {
                 sender: send_event,
                 pending: VecDeque::new(),
                 overflow: false,
+                waker: Some(shared),
             },
             lines: Lines::default(),
             incoming: VecDeque::new(),
@@ -945,7 +981,8 @@ impl Worker {
                 self.command(command, commands);
             }
             self.check_deadlines()?;
-            let result = match self.receive(POLL) {
+            let wait = self.receive_wait_timeout();
+            let result = match self.receive(wait) {
                 Ok(result) => result,
                 Err(error) => return Err(self.timeout_stage().map_or(error, timeout)),
             };
@@ -1470,6 +1507,52 @@ impl Worker {
             self.resolve_user_input(id, disposition);
         }
         result
+    }
+
+    fn receive_wait_timeout(&self) -> Duration {
+        let has_waker = self.shared.transport_waker.is_some();
+        if !has_waker {
+            return POLL;
+        }
+        if self.active.is_none() && self.late_controls.is_empty() {
+            return IDLE_POLL;
+        }
+        let mut wait = ACTIVE_POLL;
+        if let Some(active) = self.active.as_ref() {
+            let now = self.clock.now();
+            if let Some(cancelled) = active.cancelling {
+                wait = wait.min(
+                    self.timeouts
+                        .cancel
+                        .saturating_sub(now.duration_since(cancelled)),
+                );
+            } else {
+                if let Some(limit) = self.timeouts.approval {
+                    for pending in active.approvals.values() {
+                        wait = wait.min(limit.saturating_sub(now.duration_since(pending.begun)));
+                    }
+                }
+                if active.user_inputs.is_empty() && active.approvals.is_empty() {
+                    if let Some(limit) = self.timeouts.turn {
+                        wait = wait.min(limit.saturating_sub(now.duration_since(active.started)));
+                    }
+                    if !active.has_active_tool()
+                        && let Some(limit) = self.timeouts.turn_idle
+                    {
+                        wait = wait
+                            .min(limit.saturating_sub(now.duration_since(active.last_activity)));
+                    }
+                    if !active.heard {
+                        wait = wait.min(
+                            self.timeouts
+                                .first_response
+                                .saturating_sub(now.duration_since(active.begun)),
+                        );
+                    }
+                }
+            }
+        }
+        wait
     }
 
     fn timeout_stage(&self) -> Option<&'static str> {
@@ -2133,6 +2216,7 @@ impl Worker {
         }
         self.events.emit(AgentEvent::Exited(outcome));
         self.events.complete();
+        self.shared.notify_events();
     }
 
     fn close_protocol(&mut self) -> RuntimeResult<()> {
@@ -2280,7 +2364,15 @@ impl Worker {
     }
 
     fn set_state(&self, state: SessionState) {
-        self.shared.info.lock().unwrap().state = state;
+        let changed = {
+            let mut info = self.shared.info.lock().unwrap();
+            let changed = info.state != state;
+            info.state = state;
+            changed
+        };
+        if changed {
+            self.shared.notify_events();
+        }
     }
 
     fn turn_model(&mut self, model: Option<ModelId>) {
@@ -2333,6 +2425,7 @@ struct Publisher {
     sender: SyncSender<AgentEvent>,
     pending: VecDeque<AgentEvent>,
     overflow: bool,
+    waker: Option<Arc<Shared>>,
 }
 
 impl Publisher {
@@ -2359,9 +2452,10 @@ impl Publisher {
     }
 
     fn flush(&mut self) {
+        let mut sent = false;
         while let Some(event) = self.pending.pop_front() {
             match self.sender.try_send(event) {
-                Ok(()) => {}
+                Ok(()) => sent = true,
                 Err(TrySendError::Full(event)) => {
                     self.pending.push_front(event);
                     break;
@@ -2371,6 +2465,9 @@ impl Publisher {
                     break;
                 }
             }
+        }
+        if sent && let Some(shared) = &self.waker {
+            shared.notify_events();
         }
     }
 
@@ -2448,6 +2545,7 @@ mod tests {
             sender,
             pending: VecDeque::new(),
             overflow: false,
+            waker: None,
         };
         for n in 0..(MAX_EVENTS + 8) {
             events.emit(AgentEvent::TextDelta {
@@ -2485,6 +2583,8 @@ mod tests {
             }),
             closing: AtomicBool::new(false),
             catalog_pending: AtomicBool::new(false),
+            transport_waker: None,
+            event_waker: Mutex::new(None),
         });
         let caller_shared = Arc::clone(&shared);
         let caller = thread::spawn(move || {

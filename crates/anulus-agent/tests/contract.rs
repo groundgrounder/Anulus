@@ -5639,3 +5639,114 @@ fn acp_permission_choice_waits_in_auto_approve_and_read_only_and_keeps_acp_outco
         peer.close_acp(&session);
     }
 }
+
+#[test]
+fn process_transport_drains_tail_line_wakes_immediately_and_reaps_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::{fs, path::PathBuf};
+
+    struct TestDir(PathBuf);
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir =
+        TestDir(std::env::temp_dir().join(format!("anulus-transport-wake-{}", std::process::id())));
+    let _ = fs::remove_dir_all(&dir.0);
+    fs::create_dir_all(&dir.0).unwrap();
+    let script = dir.0.join("tail_peer.py");
+    fs::write(
+        &script,
+        r#"import json, sys, time
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    if method == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"protocolVersion":1,"agentCapabilities":{}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"sessionId":"tail-1"}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"tail-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"TAIL-OK"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":frame["id"],"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.stderr.write("diagnostic-noise\n" * 16)
+        sys.stderr.flush()
+        sys.exit(0)
+"#,
+    )
+    .unwrap();
+
+    let mut cfg = config(Adapter::Acp);
+    cfg.command = "/usr/bin/env".into();
+    cfg.args = vec!["python3".into(), "-u".into(), script.into()];
+    cfg.cwd = dir.0.clone();
+
+    let runtime = AgentRuntime::new();
+    let session = runtime.start(cfg).unwrap();
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let counter = wake_count.clone();
+    session.set_event_waker(Arc::new(move || {
+        counter.fetch_add(1, Ordering::Release);
+    }));
+
+    let turn = session
+        .submit(TurnInput {
+            text: "emit tail and exit".into(),
+            extra_context: None,
+        })
+        .unwrap();
+    let mut saw_tail = false;
+    let mut saw_finished = false;
+    let mut saw_exited = false;
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && !saw_exited {
+        match session
+            .events()
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(AgentEvent::TextDelta { text, .. }) if text.contains("TAIL-OK") => saw_tail = true,
+            Ok(AgentEvent::TurnFinished {
+                turn: actual,
+                status: TurnStatus::Completed,
+                ..
+            }) if actual == turn => saw_finished = true,
+            Ok(AgentEvent::Exited(exit)) => {
+                assert!(exit.group_reaped);
+                assert_eq!(exit.code, Some(0));
+                saw_exited = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(saw_tail, "tail line before immediate exit must not be lost");
+    assert!(saw_finished, "TurnFinished must arrive before EOF");
+    assert!(saw_exited, "Exited must arrive cleanly");
+    assert!(wake_count.load(Ordering::Acquire) >= 2);
+    session.close().unwrap();
+
+    // Verify waker wakes a blocking receive() immediately (well under 50ms) on ProcessTransport.
+    let sleep_script = dir.0.join("idle_peer.sh");
+    fs::write(&sleep_script, "#!/bin/sh\nsleep 30\n").unwrap();
+    let mut idle_cfg = config(Adapter::Acp);
+    idle_cfg.command = "/bin/sh".into();
+    idle_cfg.args = vec![sleep_script.into()];
+    idle_cfg.cwd = dir.0.clone();
+    let mut transport = ProcessTransport::spawn(&idle_cfg).unwrap();
+    let waker = transport.waker().expect("ProcessTransport exposes a waker");
+    let wake_thread = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        waker();
+    });
+    let start = Instant::now();
+    let event = transport.receive(Duration::from_secs(5)).unwrap();
+    assert!(event.is_none());
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "waker should unblock receive() promptly, took {:?}",
+        start.elapsed()
+    );
+    wake_thread.join().unwrap();
+    let exit = transport.shutdown(&Timeouts::default()).unwrap();
+    assert!(exit.group_reaped);
+}

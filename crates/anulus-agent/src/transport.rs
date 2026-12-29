@@ -1,5 +1,9 @@
 use crate::{ExitOutcome, RuntimeResult, SessionConfig, Timeouts};
+use std::sync::Arc;
 use std::time::Duration;
+
+/// Callback invoked to wake a blocked transport receiver immediately.
+pub type TransportWaker = Arc<dyn Fn() + Send + Sync>;
 
 /// Stdout can arrive in any byte-sized fragments. EOF is a session barrier.
 pub enum TransportEvent {
@@ -11,6 +15,10 @@ pub trait Transport: Send {
     /// Send one complete, newline-terminated JSON frame.
     fn send(&mut self, frame: Vec<u8>) -> RuntimeResult<()>;
     fn receive(&mut self, timeout: Duration) -> RuntimeResult<Option<TransportEvent>>;
+    /// Optional waker for transports whose `receive` blocks until woken.
+    fn waker(&self) -> Option<TransportWaker> {
+        None
+    }
     /// Shut down stdin and reap the transport even after an error.
     fn shutdown(&mut self, timeouts: &Timeouts) -> RuntimeResult<ExitOutcome>;
 }
@@ -48,27 +56,194 @@ impl ProcessTransport {
 mod unix {
     use super::*;
     use crate::{ErrorCode, ProxyEndpoint, RuntimeError, build_environment};
+    use std::collections::VecDeque;
     use std::io::{self, Read, Write};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Child, Command, Stdio};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc::{
-        self, Receiver, RecvTimeoutError, SyncSender, TryRecvError, TrySendError,
-    };
+    use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Instant;
 
-    const POLL: Duration = Duration::from_millis(8);
+    const WAIT_POLL: Duration = Duration::from_millis(8);
     const STDOUT_DRAIN_GRACE: Duration = Duration::from_millis(125);
     const CHUNK: usize = 8192;
+    const OUTPUT_QUEUE_CAPACITY: usize = 32;
+
+    struct WakePipe {
+        read: OwnedFd,
+        write: OwnedFd,
+    }
+
+    impl WakePipe {
+        fn new() -> io::Result<Self> {
+            let mut fds: [RawFd; 2] = [-1, -1];
+            // SAFETY: fds is a valid 2-element writable array.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: pipe succeeded and returned two newly allocated unique fds.
+            let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            configure_wake_fd(read.as_raw_fd())?;
+            configure_wake_fd(write.as_raw_fd())?;
+            Ok(Self { read, write })
+        }
+
+        fn read_fd(&self) -> RawFd {
+            self.read.as_raw_fd()
+        }
+
+        fn wake(&self) {
+            let byte: u8 = 1;
+            // SAFETY: write fd is owned by self and valid for the lifetime of &self.
+            let _ = unsafe { libc::write(self.write.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+        }
+    }
+
+    fn configure_wake_fd(fd: RawFd) -> io::Result<()> {
+        // SAFETY: fd is an open descriptor owned by WakePipe.
+        let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if fd_flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if status_flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, status_flags | libc::O_NONBLOCK) } == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    struct OutputQueueState {
+        items: VecDeque<Vec<u8>>,
+        closed: bool,
+        woken: bool,
+    }
+
+    struct OutputQueue {
+        state: Mutex<OutputQueueState>,
+        not_empty: Condvar,
+        not_full: Condvar,
+    }
+
+    enum OutputRecv {
+        Bytes(Vec<u8>),
+        Woken,
+        Timeout,
+        Disconnected,
+    }
+
+    impl OutputQueue {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(OutputQueueState {
+                    items: VecDeque::with_capacity(OUTPUT_QUEUE_CAPACITY),
+                    closed: false,
+                    woken: false,
+                }),
+                not_empty: Condvar::new(),
+                not_full: Condvar::new(),
+            }
+        }
+
+        fn push(&self, bytes: Vec<u8>, stop: &AtomicBool) -> bool {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.items.len() >= OUTPUT_QUEUE_CAPACITY {
+                if state.closed || stop.load(Ordering::Acquire) {
+                    return false;
+                }
+                state = self.not_full.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.closed || stop.load(Ordering::Acquire) {
+                return false;
+            }
+            state.items.push_back(bytes);
+            self.not_empty.notify_one();
+            true
+        }
+
+        fn wake(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.woken = true;
+            self.not_empty.notify_one();
+        }
+
+        fn close(&self) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            self.not_empty.notify_all();
+            self.not_full.notify_all();
+        }
+
+        fn recv_timeout(&self, timeout: Duration) -> OutputRecv {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(bytes) = state.items.pop_front() {
+                    self.not_full.notify_one();
+                    return OutputRecv::Bytes(bytes);
+                }
+                if state.closed {
+                    return OutputRecv::Disconnected;
+                }
+                if state.woken {
+                    state.woken = false;
+                    return OutputRecv::Woken;
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return OutputRecv::Timeout;
+                }
+                let (next, _) = self
+                    .not_empty
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+            }
+        }
+
+        fn try_recv(&self) -> Option<Vec<u8>> {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let item = state.items.pop_front();
+            if item.is_some() {
+                self.not_full.notify_one();
+            }
+            item
+        }
+
+        fn drain_up_to(&self, limit: usize) {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut popped = false;
+            for _ in 0..limit {
+                if state.items.pop_front().is_some() {
+                    popped = true;
+                } else {
+                    break;
+                }
+            }
+            if popped {
+                self.not_full.notify_all();
+            }
+        }
+    }
 
     pub struct ProcessTransport {
         child: Option<Child>,
         input: Option<SyncSender<Vec<u8>>>,
-        output: Option<Receiver<Vec<u8>>>,
+        output: Option<Arc<OutputQueue>>,
+        waker_queue: Arc<OutputQueue>,
+        write_wake: Arc<WakePipe>,
+        read_wake: Arc<WakePipe>,
         root_exit_seen: Option<Instant>,
+        stop_writes: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         writers: Arc<AtomicBool>,
         threads: Vec<JoinHandle<()>>,
@@ -109,13 +284,28 @@ mod unix {
                     Ok(())
                 });
             }
+            let mut child = command.spawn().map_err(|_| spawn_error())?;
+            // Create self-wake pipes strictly after spawn() so children never inherit them.
+            let (write_wake, read_wake) = match (WakePipe::new(), WakePipe::new()) {
+                (Ok(write_wake), Ok(read_wake)) => (Arc::new(write_wake), Arc::new(read_wake)),
+                _ => {
+                    let _ = signal_group(child.id() as libc::pid_t, libc::SIGKILL);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(spawn_error());
+                }
+            };
             let (input, writes) = mpsc::sync_channel(16);
-            let (reads, output) = mpsc::sync_channel(32);
+            let output = Arc::new(OutputQueue::new());
             let mut process = Self {
-                child: Some(command.spawn().map_err(|_| spawn_error())?),
+                child: Some(child),
                 input: Some(input),
-                output: Some(output),
+                output: Some(output.clone()),
+                waker_queue: output.clone(),
+                write_wake: write_wake.clone(),
+                read_wake: read_wake.clone(),
                 root_exit_seen: None,
+                stop_writes: Arc::new(AtomicBool::new(false)),
                 stop: Arc::new(AtomicBool::new(false)),
                 writers: Arc::new(AtomicBool::new(false)),
                 threads: Vec::new(),
@@ -125,17 +315,22 @@ mod unix {
             let stdout = nonblocking(child.stdout.take().unwrap()).map_err(|_| spawn_error())?;
             let stderr = nonblocking(child.stderr.take().unwrap()).map_err(|_| spawn_error())?;
 
-            let stop = process.stop.clone();
+            let stop_writes = process.stop_writes.clone();
             let writers = process.writers.clone();
             process.launch("agent-stdin", move || {
-                write_frames(stdin, writes, &stop, &writers)
+                write_frames(stdin, writes, &stop_writes, &writers, &write_wake)
             })?;
 
             let stop = process.stop.clone();
-            process.launch("agent-stdout", move || read_stdout(stdout, reads, &stop))?;
+            let stdout_wake = read_wake.clone();
+            process.launch("agent-stdout", move || {
+                read_stdout(stdout, output, &stop, &stdout_wake)
+            })?;
 
             let stop = process.stop.clone();
-            process.launch("agent-stderr", move || drain_stderr(stderr, &stop))?;
+            process.launch("agent-stderr", move || {
+                drain_stderr(stderr, &stop, &read_wake)
+            })?;
             Ok(process)
         }
 
@@ -173,6 +368,11 @@ mod unix {
             }
         }
 
+        fn waker(&self) -> Option<TransportWaker> {
+            let queue = self.waker_queue.clone();
+            Some(Arc::new(move || queue.wake()))
+        }
+
         fn receive(&mut self, timeout: Duration) -> RuntimeResult<Option<TransportEvent>> {
             let Some(output) = &self.output else {
                 return Ok(Some(TransportEvent::Eof));
@@ -181,9 +381,10 @@ mod unix {
                 timeout.min(STDOUT_DRAIN_GRACE.saturating_sub(seen.elapsed()))
             });
             match output.recv_timeout(wait) {
-                Ok(bytes) => return Ok(Some(TransportEvent::Bytes(bytes))),
-                Err(RecvTimeoutError::Disconnected) => {}
-                Err(RecvTimeoutError::Timeout) => {
+                OutputRecv::Bytes(bytes) => return Ok(Some(TransportEvent::Bytes(bytes))),
+                OutputRecv::Woken => return Ok(None),
+                OutputRecv::Disconnected => {}
+                OutputRecv::Timeout => {
                     if self.root_exit_seen.is_none()
                         && self
                             .child
@@ -200,9 +401,8 @@ mod unix {
                     {
                         return Ok(None);
                     }
-                    match output.try_recv() {
-                        Ok(bytes) => return Ok(Some(TransportEvent::Bytes(bytes))),
-                        Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+                    if let Some(bytes) = output.try_recv() {
+                        return Ok(Some(TransportEvent::Bytes(bytes)));
                     }
                 }
             }
@@ -212,8 +412,16 @@ mod unix {
 
         fn shutdown(&mut self, timeouts: &Timeouts) -> RuntimeResult<ExitOutcome> {
             let output = self.output.take();
+            self.stop_writes.store(true, Ordering::Release);
             self.input.take();
+            self.write_wake.wake();
             let Some(mut child) = self.child.take() else {
+                self.stop.store(true, Ordering::Release);
+                self.read_wake.wake();
+                self.waker_queue.close();
+                for thread in self.threads.drain(..) {
+                    let _ = thread.join();
+                }
                 return Ok(ExitOutcome::default());
             };
             let pid = child.id() as libc::pid_t;
@@ -224,7 +432,7 @@ mod unix {
                 // Keep the pipe open while draining each bounded batch, so final
                 // writes can complete without blocking or raising SIGPIPE.
                 if let Some(output) = &output {
-                    output.try_iter().take(32).for_each(drop);
+                    output.drain_up_to(OUTPUT_QUEUE_CAPACITY);
                 }
                 root_exited(pid) && !group_has_descendants(pid)
             };
@@ -243,6 +451,8 @@ mod unix {
             }
             let status = child.wait();
             self.stop.store(true, Ordering::Release);
+            self.read_wake.wake();
+            self.waker_queue.close();
             for thread in self.threads.drain(..) {
                 let _ = thread.join();
             }
@@ -281,98 +491,122 @@ mod unix {
     fn nonblocking<T: AsRawFd>(pipe: T) -> io::Result<T> {
         let fd = pipe.as_raw_fd();
         // SAFETY: fd is owned by the supplied pipe.
-        let result = unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        let result = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
         if result == -1 {
             return Err(io::Error::last_os_error());
         }
         Ok(pipe)
     }
 
-    fn write_frames(
-        mut stdin: impl Write,
-        writes: Receiver<Vec<u8>>,
-        stop: &AtomicBool,
-        failed: &AtomicBool,
-    ) {
-        while !stop.load(Ordering::Acquire) {
-            match writes.recv_timeout(POLL) {
-                Ok(frame) => {
-                    let mut remaining = frame.as_slice();
-                    while !remaining.is_empty() && !stop.load(Ordering::Acquire) {
-                        match stdin.write(remaining) {
-                            Ok(n) if n != 0 => remaining = &remaining[n..],
-                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                                thread::sleep(POLL)
-                            }
-                            _ => {
-                                failed.store(true, Ordering::Release);
-                                return;
-                            }
-                        }
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-        }
-    }
-
-    fn read_stdout(mut stdout: impl Read + AsRawFd, send: SyncSender<Vec<u8>>, stop: &AtomicBool) {
-        let mut fd = libc::pollfd {
-            fd: stdout.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let mut buffer = [0; CHUNK];
-        while !stop.load(Ordering::Acquire) {
-            // SAFETY: fd is owned by stdout and poll accesses one initialized entry.
-            let ready = unsafe { libc::poll(&mut fd, 1, POLL.as_millis() as libc::c_int) };
+    fn poll_fd_or_wake(fd: RawFd, events: libc::c_short, wake_fd: RawFd) -> bool {
+        let mut fds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: both entries in fds are initialized valid descriptors.
+            let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
             if ready < 0 {
                 if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
-                break;
+                return false;
             }
-            if ready == 0 {
-                continue;
-            }
-            let mut bytes = match stdout.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(n) => buffer[..n].to_vec(),
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
-                    ) =>
-                {
-                    continue;
-                }
-                Err(_) => break,
+            return fds[1].revents == 0 && fds[0].revents != 0;
+        }
+    }
+
+    fn write_frames(
+        mut stdin: impl Write + AsRawFd,
+        writes: Receiver<Vec<u8>>,
+        stop: &AtomicBool,
+        failed: &AtomicBool,
+        wake: &WakePipe,
+    ) {
+        let stdin_fd = stdin.as_raw_fd();
+        let wake_fd = wake.read_fd();
+        while !stop.load(Ordering::Acquire) {
+            let Ok(frame) = writes.recv() else {
+                return;
             };
-            loop {
-                match send.try_send(bytes) {
-                    Ok(()) => break,
-                    Err(TrySendError::Full(retry)) if !stop.load(Ordering::Acquire) => {
-                        bytes = retry;
-                        thread::sleep(POLL);
+            let mut remaining = frame.as_slice();
+            while !remaining.is_empty() && !stop.load(Ordering::Acquire) {
+                match stdin.write(remaining) {
+                    Ok(n) if n != 0 => remaining = &remaining[n..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if !poll_fd_or_wake(stdin_fd, libc::POLLOUT, wake_fd) {
+                            return;
+                        }
                     }
-                    Err(_) => return,
+                    _ => {
+                        failed.store(true, Ordering::Release);
+                        return;
+                    }
                 }
             }
         }
-        // Dropping the sender publishes EOF after all enqueued bytes.
     }
 
-    fn drain_stderr(mut stderr: impl Read, stop: &AtomicBool) {
+    fn read_stdout(
+        mut stdout: impl Read + AsRawFd,
+        output: Arc<OutputQueue>,
+        stop: &AtomicBool,
+        wake: &WakePipe,
+    ) {
+        let stdout_fd = stdout.as_raw_fd();
+        let wake_fd = wake.read_fd();
         let mut buffer = [0; CHUNK];
-        while !stop.load(Ordering::Acquire) {
-            match stderr.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(_) => continue,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => thread::sleep(POLL),
-                Err(_) => break,
+        'outer: while !stop.load(Ordering::Acquire) {
+            if !poll_fd_or_wake(stdout_fd, libc::POLLIN, wake_fd) {
+                break;
+            }
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) => break 'outer,
+                    Ok(n) => {
+                        if !output.push(buffer[..n].to_vec(), stop) {
+                            break 'outer;
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break 'outer,
+                }
+            }
+        }
+        // Closing the queue publishes EOF after all enqueued bytes.
+        output.close();
+    }
+
+    fn drain_stderr(mut stderr: impl Read + AsRawFd, stop: &AtomicBool, wake: &WakePipe) {
+        let stderr_fd = stderr.as_raw_fd();
+        let wake_fd = wake.read_fd();
+        let mut buffer = [0; CHUNK];
+        'outer: while !stop.load(Ordering::Acquire) {
+            if !poll_fd_or_wake(stderr_fd, libc::POLLIN, wake_fd) {
+                break;
+            }
+            loop {
+                match stderr.read(&mut buffer) {
+                    Ok(0) => break 'outer,
+                    Ok(_) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => break 'outer,
+                }
             }
         }
     }
@@ -386,7 +620,7 @@ mod unix {
             if start.elapsed() >= timeout {
                 return false;
             }
-            thread::sleep(POLL.min(timeout.saturating_sub(start.elapsed())));
+            thread::sleep(WAIT_POLL.min(timeout.saturating_sub(start.elapsed())));
         }
     }
 
