@@ -14311,24 +14311,21 @@ general = [{{ engine = "acp-evict" }}]
                 .is_none(),
             "disappeared non-active session view must be torn down and removed"
         );
-        let active_view = window
-            .test_stage()
-            .test_session_view(&sid_active)
-            .expect("disappeared active view stays readable until deselected");
         assert!(
-            active_view.test_is_exited(),
-            "disappeared active view must be marked exited"
+            window.test_stage().test_session_view(&sid_active).is_none(),
+            "disappeared active session view must be torn down and removed"
         );
-        assert!(
-            !active_view.test_has_poll_source(),
-            "disappeared active view must stop polling"
+        assert_eq!(
+            window.active.borrow().as_deref(),
+            Some("sess-survivor"),
+            "focus must fall back to surviving session in the same workspace"
         );
-
-        // Switching to survivor immediately evicts the previously active disappeared view.
-        window.select("sess-survivor");
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(16));
-            window.test_stage().test_session_view(&sid_active).is_none()
+            window
+                .test_stage()
+                .test_session_view("sess-survivor")
+                .is_some_and(|view| !view.test_is_exited())
         });
 
         let cleared = Rc::new(Cell::new(false));
@@ -29515,7 +29512,7 @@ general = [{{ engine = "live" }}]
             attached.get()
         });
 
-        let mut crash_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        let mut crash_req = SessionRequest::new(Role::L1, "studio", "general");
         crash_req.stack_override.push(StackCandidate {
             engine: "crash".into(),
             model: None,
@@ -29595,7 +29592,7 @@ general = [{{ engine = "live" }}]
         );
 
         // Running session row still exposes StopBtn.
-        let mut live_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        let mut live_req = SessionRequest::new(Role::L1, "studio", "general");
         live_req.stack_override.push(StackCandidate {
             engine: "live".into(),
             model: None,

@@ -179,7 +179,7 @@ struct SessionLaunchMeta {
 }
 
 enum RestartPrep {
-    Resume(SessionHistoryEntry),
+    Resume(Box<SessionHistoryEntry>),
     Reopen,
     Rejected(Key),
 }
@@ -1641,15 +1641,6 @@ impl Window {
     }
 
     #[cfg(test)]
-    pub fn test_resume_session(
-        self: &Rc<Self>,
-        session: &anulus_core::SessionOverview,
-        external_id: anulus_core::agent::EngineSessionId,
-    ) {
-        self.resume_session(session, external_id);
-    }
-
-    #[cfg(test)]
     pub fn test_is_restarting(&self, session_id: &str) -> bool {
         self.restarting_sessions.borrow().contains(session_id)
     }
@@ -2022,11 +2013,15 @@ impl Window {
                                                     this.shutdown(&app);
                                                 } else {
                                                     this.closing.set(false);
+                                                    this.last_overview_revision.set(None);
                                                 }
                                             }
                                         ));
                                     }
-                                    _ => this.closing.set(false),
+                                    _ => {
+                                        this.closing.set(false);
+                                        this.last_overview_revision.set(None);
+                                    }
                                 }
                             ),
                         );
@@ -2053,6 +2048,7 @@ impl Window {
                                         this.shutdown(&app);
                                     } else {
                                         this.closing.set(false);
+                                        this.last_overview_revision.set(None);
                                     }
                                 }
                             ),
@@ -2105,6 +2101,7 @@ impl Window {
                                     this.finish_shutdown(&app);
                                 } else {
                                     this.closing.set(false);
+                                    this.last_overview_revision.set(None);
                                 }
                             }
                         ),
@@ -2459,15 +2456,21 @@ impl Window {
     }
 
     fn activate_history_entry(self: &Rc<Self>, entry: SessionHistoryEntry) {
-        let live = self.overview.borrow().as_ref().is_some_and(|overview| {
+        let live = entry.status == HistorySessionStatus::Running
+            && self.overview.borrow().as_ref().is_some_and(|overview| {
+                overview.sessions.iter().any(|s| {
+                    s.session_id == entry.session_id
+                        && s.protocol.exit.is_none()
+                        && s.protocol.state != SessionState::Exited
+                })
+            });
+        let retained_exited_in_overview = self.overview.borrow().as_ref().is_some_and(|overview| {
             overview.sessions.iter().any(|s| {
                 s.session_id == entry.session_id
-                    && ((s.protocol.exit.is_none() && s.protocol.state != SessionState::Exited)
-                        || entry.status == HistorySessionStatus::Running)
+                    && (s.protocol.exit.is_some() || s.protocol.state == SessionState::Exited)
             })
         });
-        let in_overview = self.session_by_id(&entry.session_id).is_some();
-        if live || (is_dispatched_history_entry(&entry) && in_overview) {
+        if live || (is_dispatched_history_entry(&entry) && retained_exited_in_overview) {
             self.select(&entry.session_id);
             return;
         }
@@ -2677,6 +2680,7 @@ impl Window {
                         this.refreshing.set(false);
                         if this.refresh_generation.get() != generation || this.closing.get() {
                             this.refresh_pending.set(false);
+                            this.last_overview_revision.set(None);
                             return;
                         }
                         if let Ok(update) = result {
@@ -2708,8 +2712,11 @@ impl Window {
             .borrow()
             .as_ref()
             .filter(|preview| {
-                surviving_ids.contains(&preview.session_id)
-                    || restarting.contains(&preview.session_id)
+                overview.sessions.iter().any(|session| {
+                    session.session_id == preview.session_id
+                        && session.protocol.exit.is_none()
+                        && session.protocol.state != SessionState::Exited
+                }) || restarting.contains(&preview.session_id)
             })
             .map(|preview| preview.session_id.clone());
         let active_is_transient = if revived_preview_id.is_some() {
@@ -3138,7 +3145,7 @@ impl Window {
                     return Ok(RestartPrep::Rejected(Key::ChatErrResumeUnavailable));
                 }
                 match (saved, history_external_id) {
-                    (Some(entry), Some(_)) => Ok(RestartPrep::Resume(entry)),
+                    (Some(entry), Some(_)) => Ok(RestartPrep::Resume(Box::new(entry))),
                     (Some(_), None) => {
                         Ok(RestartPrep::Rejected(Key::ChatHistoryResumeNoExternalError))
                     }
@@ -3171,6 +3178,7 @@ impl Window {
                             return;
                         }
                         RestartPrep::Resume(entry) => {
+                            let entry = *entry;
                             let missing_engine =
                                 this.choices.borrow().as_ref().is_some_and(|choices| {
                                     !choices.engines.iter().any(|e| e == &entry.engine)

@@ -371,6 +371,7 @@ impl Backend {
         sanitize_credentials_in_error(self.redact_text(error.to_string()))
     }
 
+    #[cfg(test)]
     pub fn overview_status(&self) -> Outcome<HostOverview> {
         let host = self.host()?;
         let mut overview = host.overview_status().map_err(|error| self.error(error))?;
