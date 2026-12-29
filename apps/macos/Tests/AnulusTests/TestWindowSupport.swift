@@ -541,10 +541,23 @@ func findViewByClassName(containing needle: String, in root: NSView?) -> NSView?
 }
 
 @MainActor
+private func drainMainDispatchQueue(hops: Int = 2) async {
+    for _ in 0..<hops {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async {
+                continuation.resume()
+            }
+        }
+    }
+}
+
+@MainActor
 func pumpTestWindow(_ window: NSWindow) async {
+    await drainMainDispatchQueue()
     window.contentView?.layoutSubtreeIfNeeded()
     window.layoutIfNeeded()
     try? await Task.sleep(for: .milliseconds(35))
+    await drainMainDispatchQueue()
     window.contentView?.layoutSubtreeIfNeeded()
     window.layoutIfNeeded()
 }

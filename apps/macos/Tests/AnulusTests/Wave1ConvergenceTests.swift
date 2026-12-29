@@ -301,12 +301,12 @@ struct Wave1ConvergenceTests {
 
     // MARK: - M-08: Teardown & Shutdown FFI Drain Ordering
 
-    @Test("M-08: SessionStore.teardown and AppStore.shutdown wait for slow 50ms pollEvents and in-flight FFI tasks before closeStream and closeHost")
+    @Test("M-08: SessionStore.teardown and AppStore.shutdown wait for blocked pollEvents and in-flight FFI tasks before closeStream and closeHost")
     func sessionTeardownAndAppShutdownDrainSlowPollAndInFlightFFITasks() async throws {
-        // 1. Slow pollEvents (60ms) must finish strictly before closeStream() and closeHost().
+        // 1. Slow pollEvents must finish strictly before closeStream() and closeHost().
         let events = OSAllocatedUnfairLock(initialState: [String]())
         let pollEntered = OSAllocatedUnfairLock(initialState: false)
-        let stream = SlowPollStubStream(delayMs: 60, onEnter: {
+        let stream = SlowPollStubStream(delayMs: 15, onEnter: {
             events.withLock { $0.append("poll_enter") }
             pollEntered.withLock { $0 = true }
         }, onExit: {
@@ -317,7 +317,7 @@ struct Wave1ConvergenceTests {
 
         let host = DrainOrderStubHost(
             stream: stream,
-            opDelayMs: 60,
+            opDelayMs: 15,
             events: events
         )
         let sessionOverview = makeDrainSession(id: "sess-drain-1")
@@ -356,7 +356,10 @@ struct Wave1ConvergenceTests {
         #expect(host.currentEnteredCount == 4)
 
         // Initiate shutdown while pollEvents + 4 detached FFI host ops are all mid-flight.
-        await app.shutdown().value
+        let shutdownTask = app.shutdown()
+        stream.releaseGate()
+        host.releaseGate()
+        await shutdownTask.value
 
         let recorded = events.withLock { $0 }
         let pollExitIdx = try #require(recorded.firstIndex(of: "poll_exit"))
@@ -375,7 +378,7 @@ struct Wave1ConvergenceTests {
         // 2. SessionStore control tasks (cancelActiveTurn, withdrawQueuedTurn, decideApproval,
         // submitUserInput, declineUserInput) must drain inside teardown() and never mutate state after teardown.
         let ctrlEvents = OSAllocatedUnfairLock(initialState: [String]())
-        let ctrlHost = ControlDrainStubHost(delayMs: 50, events: ctrlEvents)
+        let ctrlHost = ControlDrainStubHost(delayMs: 15, events: ctrlEvents)
         let ctrlOverview = makeDrainSession(id: "sess-ctrl-1", state: .running)
         let session = SessionStore(overview: ctrlOverview, host: ctrlHost)
         session.applyEvent(.turnStarted(turnId: 1))
@@ -429,7 +432,9 @@ struct Wave1ConvergenceTests {
         }
         #expect(ctrlHost.currentEnteredCount == 5)
 
-        await session.teardown()?.value
+        let teardownTask = session.teardown()
+        ctrlHost.releaseGate()
+        await teardownTask?.value
         ctrlEvents.withLock { $0.append("teardown_done") }
 
         let ctrlLog = ctrlEvents.withLock { $0 }
@@ -577,6 +582,7 @@ private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable 
     private let onClose: @Sendable () -> Void
     private let closed = OSAllocatedUnfairLock(initialState: false)
     private let polled = OSAllocatedUnfairLock(initialState: false)
+    private let gate = DispatchSemaphore(value: 0)
 
     init(
         delayMs: UInt32,
@@ -595,6 +601,10 @@ private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable 
         fatalError("Use init(delayMs:...) for SlowPollStubStream")
     }
 
+    func releaseGate(count: Int = 1) {
+        for _ in 0..<count { gate.signal() }
+    }
+
     override func initialEvents() -> [HostSessionEventInfo] { [] }
 
     override func pollEvents(timeoutMs: UInt32) -> SessionEventBatch {
@@ -607,6 +617,7 @@ private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable 
             return SessionEventBatch(events: [], disconnected: true)
         }
         onEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(delayMs * 1_000)
         onExit()
         return SessionEventBatch(events: [], disconnected: true)
@@ -629,6 +640,7 @@ private final class DrainOrderStubHost: BaseStubHostHandle, @unchecked Sendable 
     private let opDelayMs: UInt32
     private let events: OSAllocatedUnfairLock<[String]>
     private let enteredCount = OSAllocatedUnfairLock(initialState: 0)
+    private let gate = DispatchSemaphore(value: 0)
 
     init(
         stream: SessionEventStream,
@@ -653,18 +665,24 @@ private final class DrainOrderStubHost: BaseStubHostHandle, @unchecked Sendable 
         enteredCount.withLock { $0 += 1 }
     }
 
+    func releaseGate(count: Int = 4) {
+        for _ in 0..<count { gate.signal() }
+    }
+
     override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
         stream
     }
 
     override func killSession(sessionId: String) throws {
         recordEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(opDelayMs * 1_000)
         events.withLock { $0.append("kill_exit") }
     }
 
     override func confirmDispatch(jobId: String, allow: Bool) throws -> String {
         recordEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(opDelayMs * 1_000)
         events.withLock { $0.append("confirm_exit") }
         return "ok"
@@ -679,6 +697,7 @@ private final class DrainOrderStubHost: BaseStubHostHandle, @unchecked Sendable 
         summary: String
     ) throws -> String {
         recordEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(opDelayMs * 1_000)
         events.withLock { $0.append("signoff_exit") }
         return "evt-1"
@@ -686,6 +705,7 @@ private final class DrainOrderStubHost: BaseStubHostHandle, @unchecked Sendable 
 
     override func dismissUndeliveredReceipt(receiptId: String) throws {
         recordEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(opDelayMs * 1_000)
         events.withLock { $0.append("dismiss_exit") }
     }
@@ -699,6 +719,7 @@ private final class ControlDrainStubHost: BaseStubHostHandle, @unchecked Sendabl
     private let delayMs: UInt32
     private let events: OSAllocatedUnfairLock<[String]>
     private let enteredCount = OSAllocatedUnfairLock(initialState: 0)
+    private let gate = DispatchSemaphore(value: 0)
 
     init(delayMs: UInt32, events: OSAllocatedUnfairLock<[String]>) {
         self.delayMs = delayMs
@@ -714,12 +735,17 @@ private final class ControlDrainStubHost: BaseStubHostHandle, @unchecked Sendabl
         enteredCount.withLock { $0 }
     }
 
+    func releaseGate(count: Int = 5) {
+        for _ in 0..<count { gate.signal() }
+    }
+
     private func markEnter() {
         enteredCount.withLock { $0 += 1 }
     }
 
     override func cancelTurn(sessionId: String) throws {
         markEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(delayMs * 1_000)
         events.withLock { $0.append("cancel_exit") }
         throw AnulusFfiError.Operation(message: "stub failure")
@@ -727,6 +753,7 @@ private final class ControlDrainStubHost: BaseStubHostHandle, @unchecked Sendabl
 
     override func cancelQueuedTurn(sessionId: String, queuedId: UInt64) throws -> String? {
         markEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(delayMs * 1_000)
         events.withLock { $0.append("withdraw_exit") }
         throw AnulusFfiError.Operation(message: "stub failure")
@@ -734,6 +761,7 @@ private final class ControlDrainStubHost: BaseStubHostHandle, @unchecked Sendabl
 
     override func decideApproval(sessionId: String, approvalId: UInt64, decision: ApprovalDecisionInput) throws {
         markEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(delayMs * 1_000)
         events.withLock { $0.append("approval_exit") }
         throw AnulusFfiError.Operation(message: "stub failure")
@@ -741,6 +769,7 @@ private final class ControlDrainStubHost: BaseStubHostHandle, @unchecked Sendabl
 
     override func respondUserInput(sessionId: String, id: UInt64, answers: [UserInputAnswerInput]?) throws {
         markEnter()
+        _ = gate.wait(timeout: .now() + .seconds(5))
         usleep(delayMs * 1_000)
         events.withLock { $0.append(answers != nil ? "submit_input_exit" : "decline_input_exit") }
         throw AnulusFfiError.Operation(message: "stub failure")
