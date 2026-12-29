@@ -2163,6 +2163,145 @@ struct SidebarAndControlsTests {
         #expect(app.transientPreviewStore == nil)
     }
 
+    @Test("Abnormal exited retained session keeps history preview across overview refresh and switches only when online")
+    func abnormalExitedRetainedSessionHistoryPreviewSurvivesOverviewRefresh() async throws {
+        let ws = WorkspaceOverviewInfo(id: "ws-l2", path: "/tmp/l2", role: .l2Interactive, parent: nil)
+        let wsCode = WorkspaceOverviewInfo(id: "ws-l3", path: "/tmp/l3", role: .l3, parent: "ws-l2")
+        let liveL2 = makeSession(id: "s-live-l2", role: .l2Interactive, workspace: "ws-l2", state: .ready)
+        let abnormal = makeSession(
+            id: "s-abn",
+            role: .l3,
+            workspace: "ws-l3",
+            state: .exited,
+            exit: SessionExitInfo(exitCode: 1, signal: nil)
+        )
+        func makeOverview(_ sessions: [SessionOverviewInfo]) -> HostOverviewInfo {
+            HostOverviewInfo(
+                workspaces: [ws, wsCode],
+                tasks: [],
+                sessions: sessions,
+                pendingDispatches: [],
+                batches: [],
+                locks: [],
+                undeliveredReceipts: [],
+                diagnostics: [:]
+            )
+        }
+        let initial = makeOverview([liveL2, abnormal])
+        let previewTranscript = TranscriptBlockMetadata.encode([
+            TranscriptSegment(entry: .user(text: "Run check")),
+            TranscriptSegment(
+                entry: .assistant(item: .init(
+                    text: "Saved readonly result",
+                    thoughts: [],
+                    tools: [],
+                    approvals: [],
+                    status: .completed,
+                    model: "sample-v2",
+                    usage: nil
+                ))
+            ),
+        ])
+        let host = LifecycleAndPreviewStubHost(overview: initial)
+        host.setTranscript(previewTranscript, for: "s-abn")
+        host.setTranscript(previewTranscript, for: "s-history-only")
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.attachOpenedHost(
+            host,
+            choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]),
+            initialOverview: initial
+        )
+
+        func entry(sessionId: String, jobId: String, taskId: String) -> SessionHistoryEntryInfo {
+            SessionHistoryEntryInfo(
+                format: 1, sessionId: sessionId, workspace: "ws-l3", role: .l3,
+                engine: "sample", adapter: .acp, externalSessionId: "ext-\(sessionId)", label: nil,
+                title: "Dispatched Job", model: "sample-v2", jobId: jobId, taskId: taskId, briefVersion: "v1",
+                createdAtMs: 1, updatedAtMs: 2, status: .exited, hasTranscript: true
+            )
+        }
+        func timelineIntact(_ preview: SessionStore) -> Bool {
+            let hasUser = preview.timeline.contains { item in
+                if case let .user(_, text) = item { return text.contains("Run check") }
+                return false
+            }
+            let hasAssistant = preview.timeline.contains { item in
+                if case let .assistant(turn) = item { return turn.text.contains("Saved readonly result") }
+                return false
+            }
+            return hasUser && hasAssistant
+        }
+
+        // Historical dispatched child that is also retained in overview as abnormal-exited.
+        app.resumeHistoryEntry(entry(sessionId: "s-abn", jobId: "job-abn", taskId: "TASK-ABN"))
+        let preview = try #require(app.transientPreviewStore)
+        #expect(app.activeSession === preview)
+        #expect(app.activeSessionId == "s-abn")
+        #expect(app.activeSessionOverview?.jobId == "job-abn")
+        #expect(preview.isHistoryPreview)
+        #expect(preview.isReadOnly)
+        try await waitUntilCondition(timeout: .seconds(5)) { timelineIntact(preview) }
+
+        // Overview refresh that changes another session and keeps s-abn exited must preserve the preview.
+        let runningL2 = makeSession(id: "s-live-l2", role: .l2Interactive, workspace: "ws-l2", state: .running)
+        app.applyOverview(makeOverview([runningL2, abnormal]))
+        #expect(app.transientPreviewStore === preview)
+        #expect(app.activeSession === preview)
+        #expect(app.activeSessionId == "s-abn")
+        #expect(app.activeSessionOverview?.jobId == "job-abn")
+        #expect(app.activeSessionOverview?.protocol.accessMode == .readOnly)
+        #expect(timelineIntact(preview))
+        #expect(!host.subscribedSessionIds.contains("s-abn"))
+
+        // Same id becoming online releases the preview and switches to the live store.
+        preview.modelPopoverPresented = true
+        let onlineAbn = makeSession(id: "s-abn", role: .l3, workspace: "ws-l3", state: .ready)
+        app.applyOverview(makeOverview([runningL2, onlineAbn]))
+        #expect(app.transientPreviewStore == nil)
+        #expect(!preview.modelPopoverPresented)
+        #expect(app.activeSessionId == "s-abn")
+        #expect(app.activeSession !== preview)
+        let onlineStore = try #require(app.sessionStores["s-abn"])
+        #expect(app.activeSession === onlineStore)
+        #expect(app.activeSessionOverview?.protocol.state == .ready)
+        #expect(onlineStore.isReady)
+        try await waitUntilCondition(timeout: .seconds(5)) { host.subscribedSessionIds.contains("s-abn") }
+
+        // History-only id newly inserted as exited creates a store without attaching it behind the preview.
+        app.resumeHistoryEntry(entry(sessionId: "s-history-only", jobId: "job-hist-only", taskId: "TASK-HIST"))
+        let secondPreview = try #require(app.transientPreviewStore)
+        #expect(secondPreview !== preview)
+        #expect(app.activeSession === secondPreview)
+        #expect(app.activeSessionOverview?.jobId == "job-hist-only")
+        try await waitUntilCondition(timeout: .seconds(5)) { timelineIntact(secondPreview) }
+        let exitedHistoryOnly = makeSession(
+            id: "s-history-only",
+            role: .l3,
+            workspace: "ws-l3",
+            state: .exited,
+            exit: SessionExitInfo(exitCode: 2, signal: nil)
+        )
+        app.applyOverview(makeOverview([runningL2, onlineAbn, exitedHistoryOnly]))
+        #expect(app.transientPreviewStore === secondPreview)
+        #expect(app.activeSession === secondPreview)
+        #expect(app.activeSessionId == "s-history-only")
+        #expect(timelineIntact(secondPreview))
+        #expect(!host.subscribedSessionIds.contains("s-history-only"))
+
+        // Only an online state releases this preview as well.
+        let runningHistoryOnly = makeSession(id: "s-history-only", role: .l3, workspace: "ws-l3", state: .running)
+        app.applyOverview(makeOverview([runningL2, onlineAbn, runningHistoryOnly]))
+        #expect(app.transientPreviewStore == nil)
+        #expect(app.activeSessionId == "s-history-only")
+        #expect(app.activeSession !== secondPreview)
+        let historyOnlyStore = try #require(app.sessionStores["s-history-only"])
+        #expect(app.activeSession === historyOnlyStore)
+        #expect(app.activeSessionOverview?.protocol.state == .running)
+        #expect(historyOnlyStore.isReady)
+        try await waitUntilCondition(timeout: .seconds(5)) { host.subscribedSessionIds.contains("s-history-only") }
+    }
+
     @Test("AppStore.refreshOverview uses overviewIfChanged and skips applyOverview when unchanged")
     func refreshOverviewUsesIncrementalRevision() async throws {
         let ws = WorkspaceOverviewInfo(id: "ws-inc", path: "/tmp/i", role: .l2Interactive, parent: nil)

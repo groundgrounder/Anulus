@@ -315,13 +315,10 @@ public final class AppStore {
 
     public var activeSessionOverview: SessionOverviewInfo? {
         guard let activeSessionId else { return nil }
-        if let live = overview.sessions.first(where: { $0.sessionId == activeSessionId }) {
-            return live
-        }
         if let preview = transientPreviewStore, preview.sessionId == activeSessionId {
             return preview.overview
         }
-        return nil
+        return overview.sessions.first(where: { $0.sessionId == activeSessionId })
     }
 
     public var sidebarSections: [SidebarTierSection] {
@@ -923,7 +920,12 @@ public final class AppStore {
         let previousSessionsByID = Dictionary(uniqueKeysWithValues: overview.sessions.map { ($0.sessionId, $0) })
         hasAppliedOverview = true
         let survivingIDs = Set(next.sessions.map(\.sessionId))
-        if let preview = transientPreviewStore, survivingIDs.contains(preview.sessionId) {
+        if let preview = transientPreviewStore,
+           next.sessions.contains(where: {
+               $0.sessionId == preview.sessionId
+                   && $0.protocol.state != .exited
+                   && $0.protocol.exit == nil
+           }) {
             releaseTransientPreview(clearActiveIdIfMatching: false)
         }
         var removedActiveSession: SessionOverviewInfo?
@@ -969,7 +971,10 @@ public final class AppStore {
                 trackBackgroundDrain(previous?.teardown())
                 let store = makeSessionStore(for: session)
                 sessionStores[session.sessionId] = store
-                if activeSessionId == session.sessionId { store.attachIfNeeded() }
+                if activeSessionId == session.sessionId,
+                   transientPreviewStore?.sessionId != session.sessionId {
+                    store.attachIfNeeded()
+                }
             }
         }
         if activeSessionId == nil {
