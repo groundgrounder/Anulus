@@ -748,22 +748,20 @@ pub(crate) fn encode_session_transcript(
                 flush(&mut entries, &mut current, fallback_status);
                 current = Some(DraftAssistant::default());
             }
-            HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => {
-                if !text.is_empty() {
-                    current
-                        .get_or_insert_with(DraftAssistant::default)
-                        .text
-                        .push_str(text);
-                }
+            HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) if !text.is_empty() => {
+                current
+                    .get_or_insert_with(DraftAssistant::default)
+                    .text
+                    .push_str(text);
             }
-            HostSessionEvent::Agent(AgentEvent::ThoughtDelta { text, .. }) => {
-                if !text.trim().is_empty() {
-                    let slot = current.get_or_insert_with(DraftAssistant::default);
-                    if let Some(last) = slot.thoughts.last_mut() {
-                        last.push_str(text);
-                    } else {
-                        slot.thoughts.push(text.clone());
-                    }
+            HostSessionEvent::Agent(AgentEvent::ThoughtDelta { text, .. })
+                if !text.trim().is_empty() =>
+            {
+                let slot = current.get_or_insert_with(DraftAssistant::default);
+                if let Some(last) = slot.thoughts.last_mut() {
+                    last.push_str(text);
+                } else {
+                    slot.thoughts.push(text.clone());
                 }
             }
             HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {

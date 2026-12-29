@@ -272,13 +272,13 @@ impl Bus {
         let path = directory.path().join("bus.sock");
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        listener.set_nonblocking(true)?;
         let stopping = Arc::new(AtomicBool::new(false));
         let stop_signal = stopping.clone();
         let handler = Arc::new(handler);
         let worker = thread::Builder::new()
             .name("anulus-bus".into())
             .spawn(move || {
+                let listener_thread = thread::current();
                 let mut connections: Vec<(Arc<UnixStream>, JoinHandle<()>)> = Vec::new();
                 while !stop_signal.load(Ordering::Acquire) {
                     for (_, worker) in
@@ -287,17 +287,21 @@ impl Bus {
                         let _ = worker.join();
                     }
                     if connections.len() == MAX_CONNECTIONS {
-                        thread::park_timeout(RETRY_DELAY);
+                        thread::park_timeout(Duration::from_millis(50));
                         continue;
                     }
                     let stream = match listener.accept() {
                         Ok((stream, _)) => stream,
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => {
-                            thread::park_timeout(RETRY_DELAY);
+                            thread::park_timeout(Duration::from_millis(50));
                             continue;
                         }
                     };
+                    if stop_signal.load(Ordering::Acquire) {
+                        let _ = stream.shutdown(Shutdown::Both);
+                        break;
+                    }
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
@@ -305,11 +309,13 @@ impl Bus {
                     let peer = stream.clone();
                     let registry = registry.clone();
                     let handler = handler.clone();
+                    let listener_thread = listener_thread.clone();
                     if let Ok(worker) = thread::Builder::new()
                         .name("anulus-bus-request".into())
                         .spawn(move || {
                             let _ = serve(&peer, &registry, &*handler);
                             let _ = peer.shutdown(Shutdown::Both);
+                            listener_thread.unpark();
                         })
                     {
                         connections.push((stream, worker));
@@ -338,6 +344,7 @@ impl Bus {
 impl Drop for Bus {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
+        let _ = UnixStream::connect(&self.path);
         let _ = fs::remove_file(&self.path);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
@@ -505,6 +512,33 @@ mod tests {
         drop(bus);
         assert!(!path.parent().unwrap().exists());
         assert_eq!(connect(&path).unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn idle_bus_blocks_accept_and_drops_promptly() {
+        let registry = Arc::new(Registry::default());
+        let credentials = Credentials::issue("session", Role::L1, "workspace").unwrap();
+        registry.register(credentials.clone());
+        let bus = Bus::start(registry, |_, _, arguments| arguments).unwrap();
+        let path = bus.path.clone();
+        assert_eq!(
+            invoke(
+                &bus.address(),
+                credentials,
+                Tool::AnulusStatus,
+                json!("ping")
+            )
+            .unwrap(),
+            json!("ping")
+        );
+        let started = Instant::now();
+        drop(bus);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "drop took {:?}",
+            started.elapsed()
+        );
+        assert!(!path.parent().unwrap().exists());
     }
 
     #[test]

@@ -90,12 +90,15 @@ struct LoadedFace {
 const MAX_MEASURE_CACHE_ENTRIES: usize = 16_384;
 /// 字符字体选型缓存上限。
 const MAX_SELECTION_CACHE_ENTRIES: usize = 16_384;
+/// 常驻私有字体文件字节上限；超出后按需只读映射整形，不再把整文件留在堆上。
+const MAX_CACHED_FONT_BYTES: usize = 48 * 1024 * 1024;
 
 /// 系统字体发现 + OpenType 整形。对象可复用，整形缓存只在内存中，不写笔记目录。
 pub struct SystemFonts {
     db: Database,
     faces: HashMap<ID, LoadedFace>,
     files: HashMap<PathBuf, FontData>,
+    cached_file_bytes: usize,
     selections: HashMap<(char, u16, bool), ID>,
     cache: HashMap<(String, u64, u16, bool), Measurement>,
     used: BTreeMap<(String, u16), FontInfo>,
@@ -198,6 +201,7 @@ impl SystemFonts {
             db,
             faces: HashMap::new(),
             files: HashMap::new(),
+            cached_file_bytes: 0,
             selections: HashMap::new(),
             cache: HashMap::new(),
             used: BTreeMap::new(),
@@ -251,22 +255,14 @@ impl SystemFonts {
         if self.faces.contains_key(&id) {
             return true;
         }
+        if self.files.is_empty() {
+            self.cached_file_bytes = 0;
+        }
         let Some(info) = self.db.face(id) else {
             return false;
         };
         let index = info.index;
-        let family = info
-            .families
-            .first()
-            .map(|(name, _)| name.clone())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| {
-                if info.post_script_name.is_empty() {
-                    self.ui.clone()
-                } else {
-                    info.post_script_name.clone()
-                }
-            });
+        let family = face_family(info, &self.ui);
         let postscript = info.post_script_name.clone();
         let data: FontData = match &info.source {
             Source::Binary(data) | Source::SharedFile(_, data) => data.clone(),
@@ -274,10 +270,29 @@ impl SystemFonts {
                 if let Some(data) = self.files.get(path) {
                     data.clone()
                 } else {
+                    let exempt = id == self.fallback_id || self.faces.is_empty();
+                    let Ok(metadata) = std::fs::metadata(path) else {
+                        return false;
+                    };
+                    if !exempt
+                        && self
+                            .cached_file_bytes
+                            .saturating_add(usize::try_from(metadata.len()).unwrap_or(usize::MAX))
+                            > MAX_CACHED_FONT_BYTES
+                    {
+                        return false;
+                    }
                     let Ok(bytes) = std::fs::read(path) else {
                         return false;
                     };
+                    let length = bytes.len();
+                    if !exempt
+                        && self.cached_file_bytes.saturating_add(length) > MAX_CACHED_FONT_BYTES
+                    {
+                        return false;
+                    }
                     let data: FontData = Arc::new(bytes);
+                    self.cached_file_bytes = self.cached_file_bytes.saturating_add(length);
                     self.files.insert(path.clone(), data.clone());
                     data
                 }
@@ -301,11 +316,16 @@ impl SystemFonts {
     }
 
     fn supports(&mut self, id: ID, ch: char) -> bool {
-        self.load(id)
-            && self.faces.get(&id).is_some_and(|loaded| {
-                rustybuzz::Face::from_slice(loaded.data.as_ref().as_ref(), loaded.index)
-                    .is_some_and(|f| f.glyph_index(ch).is_some())
+        if let Some(loaded) = self.faces.get(&id) {
+            return rustybuzz::Face::from_slice(loaded.data.as_ref().as_ref(), loaded.index)
+                .is_some_and(|face| face.units_per_em() > 0 && face.glyph_index(ch).is_some());
+        }
+        self.db
+            .with_face_data(id, |data, index| {
+                rustybuzz::Face::from_slice(data, index)
+                    .is_some_and(|face| face.units_per_em() > 0 && face.glyph_index(ch).is_some())
             })
+            .unwrap_or(false)
     }
 
     fn select(&mut self, ch: char, weight: u16, monospace: bool) -> ID {
@@ -356,7 +376,7 @@ impl SystemFonts {
             selected = candidates.into_iter().find(|id| self.supports(*id, ch));
         }
         let mut id = selected.unwrap_or(primary_id);
-        if !self.load(id) {
+        if !self.load(id) && self.db.face(id).is_none() {
             id = self.fallback_id;
             let _ = self.load(id);
         }
@@ -368,6 +388,62 @@ impl SystemFonts {
     }
 }
 
+fn face_family(info: &fontdb::FaceInfo, ui: &str) -> String {
+    info.families
+        .first()
+        .map(|(name, _)| name.clone())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            if info.post_script_name.is_empty() {
+                ui.to_owned()
+            } else {
+                info.post_script_name.clone()
+            }
+        })
+}
+
+fn shape_face_data(
+    data: &[u8],
+    index: u32,
+    text: &str,
+    size: f64,
+    weight: u16,
+) -> Option<(f64, f64, f64)> {
+    let mut face = rustybuzz::Face::from_slice(data, index)?;
+    let upem = f64::from(face.units_per_em());
+    if !upem.is_finite() || upem <= 0.0 {
+        return None;
+    }
+    face.set_variations(&[
+        rustybuzz::Variation {
+            tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
+            value: weight as f32,
+        },
+        rustybuzz::Variation {
+            tag: rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"),
+            value: size as f32,
+        },
+    ]);
+    let scale = size / upem;
+    let ascent = (f64::from(face.ascender()) * scale).max(0.0);
+    let descent = (-f64::from(face.descender()) * scale).max(0.0);
+    let mut buffer = rustybuzz::UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    let glyphs = rustybuzz::shape(&face, &[], buffer);
+    let width = (glyphs
+        .glyph_positions()
+        .iter()
+        .map(|p| f64::from(p.x_advance))
+        .sum::<f64>()
+        * scale)
+        .max(0.0);
+    if !width.is_finite() || !ascent.is_finite() || !descent.is_finite() {
+        return None;
+    }
+    Some((width, ascent, descent))
+}
+
 impl SystemFonts {
     fn shape_with_face(
         &mut self,
@@ -376,41 +452,44 @@ impl SystemFonts {
         size: f64,
         weight: u16,
     ) -> Option<(f64, f64, f64, MeasuredRun)> {
-        let loaded = self.faces.get(&id)?;
-        let mut face = rustybuzz::Face::from_slice(loaded.data.as_ref().as_ref(), loaded.index)?;
-        let upem = f64::from(face.units_per_em());
-        if !upem.is_finite() || upem <= 0.0 {
-            return None;
+        if !self.faces.contains_key(&id) {
+            let _ = self.load(id);
         }
-        let family = loaded.family.clone();
-        let postscript = loaded.postscript.clone();
-        face.set_variations(&[
-            rustybuzz::Variation {
-                tag: rustybuzz::ttf_parser::Tag::from_bytes(b"wght"),
-                value: weight as f32,
-            },
-            rustybuzz::Variation {
-                tag: rustybuzz::ttf_parser::Tag::from_bytes(b"opsz"),
-                value: size as f32,
-            },
-        ]);
-        let scale = size / upem;
-        let ascent = (f64::from(face.ascender()) * scale).max(0.0);
-        let descent = (-f64::from(face.descender()) * scale).max(0.0);
-        let mut buffer = rustybuzz::UnicodeBuffer::new();
-        buffer.push_str(text);
-        buffer.guess_segment_properties();
-        let glyphs = rustybuzz::shape(&face, &[], buffer);
-        let width = (glyphs
-            .glyph_positions()
-            .iter()
-            .map(|p| f64::from(p.x_advance))
-            .sum::<f64>()
-            * scale)
-            .max(0.0);
-        if !width.is_finite() || !ascent.is_finite() || !descent.is_finite() {
-            return None;
+        if let Some(loaded) = self.faces.get(&id) {
+            let data = loaded.data.clone();
+            let index = loaded.index;
+            let family = loaded.family.clone();
+            let postscript = loaded.postscript.clone();
+            let (width, ascent, descent) =
+                shape_face_data(data.as_ref().as_ref(), index, text, size, weight)?;
+            self.used.insert(
+                (postscript.clone(), weight),
+                FontInfo {
+                    family: family.clone(),
+                    postscript_name: postscript,
+                    weight,
+                },
+            );
+            return Some((
+                width,
+                ascent,
+                descent,
+                MeasuredRun {
+                    text: text.to_owned(),
+                    width,
+                    font_family: family,
+                },
+            ));
         }
+        let info = self.db.face(id)?;
+        let family = face_family(info, &self.ui);
+        let postscript = info.post_script_name.clone();
+        let (width, ascent, descent) = self
+            .db
+            .with_face_data(id, |data, index| {
+                shape_face_data(data, index, text, size, weight)
+            })
+            .flatten()?;
         self.used.insert(
             (postscript.clone(), weight),
             FontInfo {
@@ -651,6 +730,181 @@ mod tests {
                 .any(|run| run.font_family == "Noto Sans Mono"),
             "expected Noto Sans Mono to be used for monospace runs, got {:?}",
             code.runs
+        );
+    }
+
+    struct TempFontDir {
+        path: PathBuf,
+    }
+
+    impl TempFontDir {
+        fn new(label: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "anulus-font-{label}-{}-{nanos}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempFontDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn find_system_font_file<T>(
+        mut predicate: impl FnMut(&rustybuzz::Face<'_>) -> Option<T>,
+    ) -> Option<(Vec<u8>, u32, T)> {
+        let mut db = Database::new();
+        db.load_system_fonts();
+        for face in db.faces() {
+            let Source::File(path) = &face.source else {
+                continue;
+            };
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            let Some(parsed) = rustybuzz::Face::from_slice(&bytes, face.index) else {
+                continue;
+            };
+            if let Some(value) = predicate(&parsed) {
+                return Some((bytes, face.index, value));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn unmatched_fallback_probe_does_not_load_source_files() {
+        let (bytes, index, ()) =
+            find_system_font_file(|face| face.glyph_index('\u{E000}').is_none().then_some(()))
+                .expect("expected a system font without the U+E000 glyph");
+        let dir = TempFontDir::new("probe");
+        let primary = dir.file("primary.ttf");
+        let extra_a = dir.file("extra-a.ttf");
+        let extra_b = dir.file("extra-b.ttf");
+        for path in [&primary, &extra_a, &extra_b] {
+            std::fs::write(path, &bytes).unwrap();
+        }
+        let mut db = Database::new();
+        for (path, family) in [
+            (&primary, "Test Primary"),
+            (&extra_a, "Test Extra A"),
+            (&extra_b, "Test Extra B"),
+        ] {
+            db.push_face_info(fontdb::FaceInfo {
+                id: ID::dummy(),
+                source: Source::File(path.clone()),
+                index,
+                families: vec![(family.into(), fontdb::Language::English_UnitedStates)],
+                post_script_name: family.replace(' ', "-"),
+                style: fontdb::Style::Normal,
+                weight: Weight::NORMAL,
+                stretch: fontdb::Stretch::Normal,
+                monospaced: false,
+            });
+        }
+
+        let mut fonts = SystemFonts::from_database(db).expect("primary file should load");
+        assert_eq!(fonts.files.len(), 1);
+        assert!(fonts.files.contains_key(&primary));
+        let measured = fonts.measure("\u{E000}", 15.0, 400);
+        assert!(measured.width.is_finite() && measured.width > 0.0);
+        assert_eq!(fonts.files.len(), 1);
+        assert!(fonts.files.contains_key(&primary));
+        assert!(!fonts.files.contains_key(&extra_a));
+        assert!(!fonts.files.contains_key(&extra_b));
+        assert!(fonts.cached_file_bytes <= MAX_CACHED_FONT_BYTES);
+    }
+
+    #[test]
+    fn cached_font_file_bytes_stay_within_budget_and_over_budget_fonts_still_shape() {
+        const LARGE: usize = 25 * 1024 * 1024;
+        const {
+            assert!(LARGE * 2 > MAX_CACHED_FONT_BYTES);
+        }
+        let candidates = ['é', '中', 'α', 'Ω', 'я'];
+        let (mut base, index, ch) = find_system_font_file(|face| {
+            candidates
+                .iter()
+                .copied()
+                .find(|ch| face.glyph_index(*ch).is_some())
+        })
+        .expect("expected a system font supporting one of the probe characters");
+        base.resize(LARGE, 0);
+        let dir = TempFontDir::new("budget");
+        let primary = dir.file("primary-budget.ttf");
+        let extra = dir.file("extra-budget.ttf");
+        std::fs::write(&primary, &base).unwrap();
+        std::fs::write(&extra, &base).unwrap();
+        let mut db = Database::new();
+        db.push_face_info(fontdb::FaceInfo {
+            id: ID::dummy(),
+            source: Source::File(primary.clone()),
+            index,
+            families: vec![("Noto Sans".into(), fontdb::Language::English_UnitedStates)],
+            post_script_name: "BudgetPrimary".into(),
+            style: fontdb::Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+        db.push_face_info(fontdb::FaceInfo {
+            id: ID::dummy(),
+            source: Source::File(extra.clone()),
+            index,
+            families: vec![(
+                "Noto Sans CJK SC".into(),
+                fontdb::Language::English_UnitedStates,
+            )],
+            post_script_name: "BudgetExtra".into(),
+            style: fontdb::Style::Normal,
+            weight: Weight::NORMAL,
+            stretch: fontdb::Stretch::Normal,
+            monospaced: false,
+        });
+        let extra_id = db.faces().nth(1).unwrap().id;
+
+        let mut fonts = SystemFonts::from_database(db).expect("primary budget font should load");
+        assert_eq!(fonts.files.len(), 1);
+        assert!(fonts.files.contains_key(&primary));
+        assert_eq!(
+            fonts.cached_file_bytes,
+            std::fs::metadata(&primary).unwrap().len() as usize
+        );
+        assert!(fonts.cached_file_bytes <= MAX_CACHED_FONT_BYTES);
+
+        let measured = fonts.measure(&ch.to_string(), 15.0, 400);
+        assert!(measured.width.is_finite() && measured.width > 0.0);
+        assert!(measured.ascent.is_finite() && measured.ascent > 0.0);
+        assert!(!measured.runs.is_empty());
+        assert!(
+            measured
+                .runs
+                .iter()
+                .any(|run| run.font_family == "Noto Sans CJK SC"),
+            "expected over-budget font run, got {:?}",
+            measured.runs
+        );
+        assert!(fonts.cached_file_bytes <= MAX_CACHED_FONT_BYTES);
+        assert_eq!(fonts.files.len(), 1);
+        assert!(!fonts.files.contains_key(&extra));
+        assert!(!fonts.faces.contains_key(&extra_id));
+        assert!(
+            fonts
+                .used_fonts()
+                .iter()
+                .any(|info| info.postscript_name == "BudgetExtra")
         );
     }
 
