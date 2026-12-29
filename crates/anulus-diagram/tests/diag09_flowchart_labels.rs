@@ -1132,6 +1132,7 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
             );
             assert_eq!(next.to_svg(), first_svg, "{name}: run {run} SVG drift");
         }
+        let budget_ms = if cfg!(debug_assertions) { 250.0 } else { 100.0 };
         let measure = |fonts: &mut dyn FontMetrics, tag: &str| {
             let _ = render(fonts);
             let mut times = Vec::with_capacity(5);
@@ -1143,7 +1144,10 @@ fn layered_samples_are_deterministic_and_fast_at_700() {
             times.sort_by(f64::total_cmp);
             let median = times[2];
             println!("{name} 700px {tag} 5 runs (ms): {times:?}, median={median:.2}ms");
-            assert!(median < 100.0, "{name} {tag} median {median:.2}ms >= 100ms");
+            assert!(
+                median < budget_ms,
+                "{name} {tag} median {median:.2}ms >= {budget_ms}ms"
+            );
         };
         measure(&mut det, "deterministic");
         if let Ok(mut sys) = SystemFonts::new() {

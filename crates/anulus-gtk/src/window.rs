@@ -1967,7 +1967,7 @@ impl Window {
         if self.closing.replace(true) {
             return;
         }
-        self.worker.call(
+        self.worker.call::<bool>(
             |state| {
                 state
                     .host
@@ -1979,7 +1979,7 @@ impl Window {
                 self,
                 #[weak]
                 app,
-                move |active| {
+                move |active: bool| {
                     let dirty = this.editor.is_dirty();
                     if dirty {
                         if !this.widget.is_visible() || this.hidden_to_tray.get() {
@@ -2140,7 +2140,7 @@ impl Window {
         self.last_overview_revision.set(None);
         self.evict_transient_preview_except(None);
         self.stage.teardown_after_flush();
-        self.worker.call(
+        self.worker.call::<()>(
             |state| state.clear_host(),
             glib::clone!(
                 #[weak(rename_to = this)]

@@ -29497,7 +29497,7 @@ general = [{{ engine = "live" }}]
             pump_gtk_for(std::time::Duration::from_millis(20));
             window.test_overview().is_some() && !window.test_is_refreshing()
         });
-        let attached = Rc::new(Cell::new(false));
+        let attached = Rc::new(std::cell::Cell::new(false));
         window.worker.call(
             {
                 let host = host.clone();
@@ -29769,7 +29769,7 @@ general = [{{ engine = "primary" }}]
             !window.test_is_refreshing()
         });
         assert_eq!(window.test_last_overview_revision(), Some(initial_rev));
-        let attached = Rc::new(Cell::new(false));
+        let attached = Rc::new(std::cell::Cell::new(false));
         window.worker.call(
             {
                 let host = host.clone();
