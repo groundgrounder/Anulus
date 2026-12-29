@@ -29898,3 +29898,750 @@ general = [{{ engine = "primary" }}]
         pump_gtk_for(std::time::Duration::from_millis(30));
     });
 }
+
+fn find_menu_button_by_label(root: &gtk4::Widget, target_label: &str) -> Option<gtk4::Widget> {
+    if root.type_().name() == "GtkModelButton" {
+        let mut labels = Vec::new();
+        collect_labels_in_widget(root, &mut labels);
+        if labels.iter().any(|label| label.text() == target_label) {
+            return Some(root.clone());
+        }
+    }
+    let mut child = root.first_child();
+    while let Some(widget) = child {
+        if let Some(found) = find_menu_button_by_label(&widget, target_label) {
+            return Some(found);
+        }
+        child = widget.next_sibling();
+    }
+    None
+}
+
+#[test]
+fn anl_lnx_22_session_context_menu_real_click_kills_and_flushes_dirty_transcript() {
+    use anulus_core::{
+        Config, Role,
+        agent::{
+            AgentEvent, ApprovalDisposition, ApprovalId, ApprovalOption, ApprovalOptionKind,
+            ApprovalRequest, ItemId, TurnId,
+        },
+        orchestrator::{HostOptions, HostSessionEvent, SessionRequest},
+        routing::StackCandidate,
+    };
+    use i18n::{Key, text};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let live_sh = root.join("live.sh");
+        std::fs::write(&live_sh, "while IFS= read -r _; do :; done\n").unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "studio"
+path = "ws"
+
+[engines.live]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{live_sh:?}]
+
+[profiles]
+general = [{{ engine = "live" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "lnx22-kill-host",
+                    std::path::PathBuf::from("/bin/true"),
+                    root.to_path_buf(),
+                )
+                .with_data_dir(data_dir),
+            )
+            .unwrap(),
+        );
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx22KillMenu")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.widget.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.is_mapped()
+                && window.test_overview().is_some()
+                && !window.test_is_refreshing()
+        });
+        let attached = Rc::new(std::cell::Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let mut req = SessionRequest::new(Role::L1, "studio", "general");
+        req.stack_override.push(StackCandidate {
+            engine: "live".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let live_sid = host.open_session(req).unwrap();
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions
+                    .iter()
+                    .any(|session| session.session_id == live_sid)
+            })
+        });
+        window.select(&live_sid);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_stage().test_session_view(&live_sid).is_some()
+        });
+        let view = window
+            .test_stage()
+            .test_session_view(&live_sid)
+            .expect("live view mounted");
+
+        let sentinel = "UNFLUSHED_BEFORE_STOP_LNX22";
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(1),
+            text: sentinel.into(),
+        }));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+            ApprovalRequest {
+                id: ApprovalId(901),
+                turn: TurnId(1),
+                item: None,
+                title: Some("run check".into()),
+                options: vec![ApprovalOption {
+                    kind: ApprovalOptionKind::AllowOnce,
+                    label: "Allow".into(),
+                }],
+            },
+        )));
+        view.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalResolved {
+            id: ApprovalId(901),
+            disposition: ApprovalDisposition::Allowed,
+        }));
+        assert!(view.test_transcript_dirty());
+        assert!(
+            view.test_has_pending_transcript_save(),
+            "ApprovalResolved must debounce transcript persistence"
+        );
+        let before_kill = host.load_session_transcript(&live_sid).unwrap();
+        assert!(
+            before_kill
+                .as_deref()
+                .is_none_or(|json| !json.contains(sentinel)),
+            "sentinel must not yet be flushed before clicking Stop"
+        );
+
+        let rows = find_widgets_with_class(window.tree.upcast_ref(), "session-row");
+        assert_eq!(rows.len(), 1);
+        window.test_show_session_context_menu(&rows[0], live_sid.clone());
+        let pop = window
+            .test_session_context_popover()
+            .expect("live session context menu open");
+        let stop_btn = find_menu_button_by_label(pop.upcast_ref(), text(Key::StopBtn))
+            .expect("real GtkModelButton for StopBtn must exist inside PopoverMenu");
+        assert_eq!(stop_btn.type_().name(), "GtkModelButton");
+        assert!(
+            stop_btn.activate(),
+            "activating GtkModelButton for StopBtn must emit clicked"
+        );
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_has_session_context_popover()
+                && pop.parent().is_none()
+                && window.test_overview().is_some_and(|ov| {
+                    !ov.sessions
+                        .iter()
+                        .any(|session| session.session_id == live_sid)
+                })
+        });
+        assert!(
+            find_widgets_with_class(window.tree.upcast_ref(), "session-row").is_empty(),
+            "terminated session row must be removed from sidebar"
+        );
+        let after_kill = host
+            .load_session_transcript(&live_sid)
+            .unwrap()
+            .expect("dirty transcript must be flushed to HistoryStore before kill_session");
+        assert!(
+            after_kill.contains(sentinel),
+            "flushed transcript must contain sentinel before termination: {after_kill}"
+        );
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_22_session_context_menu_real_click_removes_exited_and_keeps_history() {
+    use anulus_core::{
+        Config, Role,
+        agent::SessionState,
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use i18n::{Key, text};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "studio"
+path = "ws"
+
+[engines.crash]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "exit 7"]
+
+[profiles]
+general = [{ engine = "crash" }]
+"#,
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "lnx22-remove-host",
+                    std::path::PathBuf::from("/bin/true"),
+                    root.to_path_buf(),
+                )
+                .with_data_dir(data_dir),
+            )
+            .unwrap(),
+        );
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx22RemoveMenu")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.widget.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.is_mapped()
+                && window.test_overview().is_some()
+                && !window.test_is_refreshing()
+        });
+        let attached = Rc::new(std::cell::Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let mut crash_req = SessionRequest::new(Role::L1, "studio", "general");
+        crash_req.stack_override.push(StackCandidate {
+            engine: "crash".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let crashed_sid = host.open_session(crash_req).unwrap();
+        let saved_transcript = r#"[{"kind":"user","text":"before crash"}]"#;
+        host.save_session_transcript_bounded(&crashed_sid, saved_transcript)
+            .unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host.session_protocol(&crashed_sid)
+                .is_some_and(|proto| proto.state == SessionState::Exited)
+        });
+        assert!(
+            host.list_session_history(Some("studio"))
+                .unwrap()
+                .iter()
+                .any(|entry| entry.session_id == crashed_sid),
+            "exited session with saved transcript must be listed in history before removal"
+        );
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions
+                    .iter()
+                    .any(|session| session.session_id == crashed_sid)
+            })
+        });
+
+        let rows = find_widgets_with_class(window.tree.upcast_ref(), "session-row");
+        assert_eq!(rows.len(), 1);
+        window.test_show_session_context_menu(&rows[0], crashed_sid.clone());
+        let pop = window
+            .test_session_context_popover()
+            .expect("exited session context menu open");
+        let remove_btn = find_menu_button_by_label(pop.upcast_ref(), text(Key::RemoveFromListBtn))
+            .expect("real GtkModelButton for RemoveFromListBtn must exist inside PopoverMenu");
+        assert_eq!(remove_btn.type_().name(), "GtkModelButton");
+        assert!(
+            remove_btn.activate(),
+            "activating GtkModelButton for RemoveFromListBtn must emit clicked"
+        );
+
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            !window.test_has_session_context_popover()
+                && pop.parent().is_none()
+                && window.test_overview().is_some_and(|ov| {
+                    !ov.sessions
+                        .iter()
+                        .any(|session| session.session_id == crashed_sid)
+                })
+        });
+        assert!(
+            find_widgets_with_class(window.tree.upcast_ref(), "session-row").is_empty(),
+            "removed exited session row must disappear from sidebar"
+        );
+        let history = host.list_session_history(Some("studio")).unwrap();
+        assert!(
+            history.iter().any(|entry| entry.session_id == crashed_sid),
+            "history entry must remain readable after Remove from List"
+        );
+        assert_eq!(
+            host.load_session_transcript(&crashed_sid)
+                .unwrap()
+                .as_deref(),
+            Some(saved_transcript)
+        );
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_22_editor_context_menu_real_click_copies_relative_path() {
+    use libadwaita::prelude::AdwApplicationWindowExt;
+    use std::fs;
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = home.join("project");
+        let sub = ws.join("sub dir");
+        fs::create_dir_all(&sub).unwrap();
+        let target_file = sub.join("my note.md");
+        fs::write(&target_file, "# Note\n").unwrap();
+
+        let worker = worker::Worker::new();
+        let win = libadwaita::ApplicationWindow::builder()
+            .default_width(800)
+            .default_height(600)
+            .build();
+        let right_toggle = gtk4::ToggleButton::new();
+        let editor = editor::Editor::new(&worker, &win, &right_toggle);
+        editor.set_home(home);
+
+        let toasts = Rc::new(RefCell::new(Vec::<Key>::new()));
+        editor.set_callbacks(editor::EditorCallbacks {
+            can_insert_path: Rc::new(|| false),
+            on_insert_path: Rc::new(|_| false),
+            on_toast: Rc::new({
+                let toasts = toasts.clone();
+                move |key| toasts.borrow_mut().push(key)
+            }),
+        });
+        win.set_content(Some(&editor.widget));
+        win.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            win.is_mapped()
+        });
+        editor.set_root(ws, || {});
+        pump_gtk_for(std::time::Duration::from_millis(30));
+
+        editor.test_open_entry_context_menu(target_file, false);
+        let pop = editor
+            .test_context_popover()
+            .expect("editor context menu open");
+        let copy_btn =
+            find_menu_button_by_label(pop.upcast_ref(), text(Key::FileMenuCopyRelativePath))
+                .expect("real GtkModelButton for CopyRelativePath must exist inside PopoverMenu");
+        assert_eq!(copy_btn.type_().name(), "GtkModelButton");
+        assert!(
+            copy_btn.activate(),
+            "activating GtkModelButton for CopyRelativePath must emit clicked"
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            editor.test_context_popover().is_none() && pop.parent().is_none()
+        });
+        assert_eq!(toasts.borrow().as_slice(), [Key::CopiedMessage]);
+
+        let clip_text = Rc::new(RefCell::new(None::<String>));
+        if let Some(display) = gtk4::gdk::Display::default() {
+            let clip_slot = clip_text.clone();
+            display
+                .clipboard()
+                .read_text_async(gio::Cancellable::NONE, move |res| {
+                    *clip_slot.borrow_mut() = res.ok().flatten().map(|s| s.to_string());
+                });
+            wait_until(|| {
+                pump_gtk_for(std::time::Duration::from_millis(16));
+                clip_text.borrow().is_some()
+            });
+            assert_eq!(clip_text.borrow().as_deref(), Some("sub dir/my note.md"));
+        }
+
+        win.close();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_22_open_session_context_menu_defers_tree_render_until_closed() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        WorkspaceOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let config_path = dir.path().join("config.toml");
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx22DeferMenu")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        let make_overview = |title: &str| HostOverview {
+            workspaces: vec![WorkspaceOverview {
+                id: "studio".into(),
+                path: ws.clone(),
+                role: Role::L1,
+                parent: None,
+            }],
+            tasks: Vec::new(),
+            sessions: vec![SessionOverview {
+                session_id: "sess-1".into(),
+                label: None,
+                title: Some(title.into()),
+                brief_version: None,
+                role: Role::L1,
+                workspace: "studio".into(),
+                cwd: ws.clone(),
+                engine: "primary".into(),
+                model: None,
+                requested_model: None,
+                job_id: None,
+                task_id: None,
+                governance_workspace: None,
+                parent_session_id: None,
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol: ProtocolSessionOverview {
+                    protocol: ProtocolKind::Acp,
+                    state: SessionState::Ready,
+                    pending_approvals: Vec::new(),
+                    pending_inbox_count: 0,
+                    queued_user_turns: Vec::new(),
+                    permission_mode: PermissionMode::Interactive,
+                    access_mode: AccessMode::Write,
+                    permission_locked: false,
+                    can_switch_permission_live: true,
+                    controls: SessionControls::default(),
+                    active_turn: None,
+                    capabilities: None,
+                    engine_session_id: None,
+                    exit: None,
+                },
+            }],
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: std::collections::BTreeMap::new(),
+        };
+
+        window.widget.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            window.widget.is_mapped()
+        });
+        window.test_render_overview(make_overview("Initial Session Title"));
+        pump_gtk_for(std::time::Duration::from_millis(20));
+
+        let rows = find_widgets_with_class(window.tree.upcast_ref(), "session-row");
+        assert_eq!(rows.len(), 1);
+        window.test_show_session_context_menu(&rows[0], "sess-1".into());
+        let pop = window
+            .test_session_context_popover()
+            .expect("session context menu open");
+        assert!(pop.is_visible());
+        assert!(pop.parent().is_some());
+
+        // Trigger a background overview refresh that mutates the sidebar row title.
+        window.test_render_overview(make_overview("Updated Session Title"));
+        pump_gtk_for(std::time::Duration::from_millis(25));
+        assert!(
+            window.test_deferred_tree_render(),
+            "render_tree must defer while session context popover is open"
+        );
+        assert!(window.test_has_session_context_popover());
+        assert!(pop.is_visible());
+        assert!(pop.parent().is_some());
+        let mut mid_labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut mid_labels);
+        assert!(
+            mid_labels
+                .iter()
+                .any(|label| label.text() == "Initial Session Title"),
+            "sidebar must not rebuild while session context menu is live"
+        );
+
+        // Once the popover closes naturally, deferred tree render must flush automatically.
+        pop.popdown();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_has_session_context_popover()
+                && pop.parent().is_none()
+                && !window.test_deferred_tree_render()
+        });
+        let mut final_labels = Vec::new();
+        collect_labels_in_widget(window.tree.upcast_ref(), &mut final_labels);
+        assert!(
+            final_labels
+                .iter()
+                .any(|label| label.text() == "Updated Session Title"),
+            "deferred sidebar update must render after session context popover closes"
+        );
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_22_markdown_auto_lazy_loads_diagram_engine() {
+    const CHILD: &str = "ANL_LNX_22_LAZY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let test_name = concat!(
+            module_path!(),
+            "::anl_lnx_22_markdown_auto_lazy_loads_diagram_engine"
+        )
+        .split_once("::")
+        .unwrap()
+        .1;
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    assert!(!markdown::is_shared_diagram_engine_initialized());
+    let (plain_prepared, plain_engine) = markdown::prepare_markdown_auto(
+        "# Heading\n\nPlain text paragraph.\n\n```rust\nfn main() {}\n```\n",
+        false,
+        markdown::RenderOptions::default(),
+    );
+    assert!(plain_engine.is_none());
+    assert!(
+        !markdown::is_shared_diagram_engine_initialized(),
+        "plain markdown without mermaid blocks must not initialize shared DiagramEngine"
+    );
+    assert_eq!(plain_prepared.code_spans.len(), 1);
+    assert!(plain_prepared.diagram_results.is_empty());
+
+    let (diagram_prepared, diagram_engine) = markdown::prepare_markdown_auto(
+        "```mermaid\ngraph LR\n  A-->B\n```\n",
+        false,
+        markdown::RenderOptions::default(),
+    );
+    assert!(
+        markdown::is_shared_diagram_engine_initialized(),
+        "mermaid diagram block must initialize shared DiagramEngine on demand"
+    );
+    assert!(diagram_engine.is_some());
+    assert_eq!(diagram_prepared.diagram_results.len(), 1);
+    assert!(
+        diagram_prepared.diagram_results[0].is_ok(),
+        "mermaid diagram block must render a valid Scene: {:?}",
+        diagram_prepared.diagram_results[0]
+    );
+}
+
+#[test]
+fn anl_lnx_22_adaptive_refresh_intervals() {
+    use std::time::Duration;
+
+    assert_eq!(
+        window::refresh_interval_for_state(true, false, true),
+        Duration::from_millis(325)
+    );
+    assert_eq!(
+        window::refresh_interval_for_state(true, false, false),
+        Duration::from_millis(1500)
+    );
+    assert_eq!(
+        window::refresh_interval_for_state(true, true, true),
+        Duration::from_millis(2500)
+    );
+    assert_eq!(
+        window::refresh_interval_for_state(false, false, true),
+        Duration::from_millis(2500)
+    );
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "studio"
+path = {ws:?}
+
+[engines.primary]
+program = "/bin/true"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "primary" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx22Refresh")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        window.widget.present();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.widget.is_mapped()
+                && window.test_overview().is_some()
+                && !window.test_is_refreshing()
+        });
+        assert!(window.test_refresh_interval_ms().is_some());
+
+        window.hide_to_tray(&app);
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(window.test_refresh_interval_ms(), Some(2500));
+
+        window.restore_from_background();
+        pump_gtk_for(std::time::Duration::from_millis(20));
+        assert_eq!(window.test_refresh_interval_ms(), Some(325));
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}

@@ -1203,14 +1203,25 @@ impl Editor {
             #[weak(rename_to = this)]
             self,
             move |pop| {
-                if let Ok(mut slot) = this.active_context_popover.try_borrow_mut()
-                    && slot.as_ref().is_some_and(|current| current == pop)
-                {
-                    slot.take();
-                }
-                if pop.parent().is_some() {
-                    pop.unparent();
-                }
+                // Defer unparent until after GtkModelButton's RUN_LAST clicked handler activates
+                // the menu's GAction through the live widget hierarchy.
+                let pop = pop.clone();
+                glib::idle_add_local_once(glib::clone!(
+                    #[weak]
+                    this,
+                    move || {
+                        if !pop.is_visible() {
+                            if let Ok(mut slot) = this.active_context_popover.try_borrow_mut()
+                                && slot.as_ref().is_some_and(|current| current == &pop)
+                            {
+                                slot.take();
+                            }
+                            if pop.parent().is_some() {
+                                pop.unparent();
+                            }
+                        }
+                    }
+                ));
             }
         ));
         *self.active_context_popover.borrow_mut() = Some(popover.clone());
@@ -1591,10 +1602,7 @@ impl Editor {
             self,
             async move {
                 let (prepared, engine) = gio::spawn_blocking(move || {
-                    let engine = markdown::shared_diagram_engine();
-                    let prepared =
-                        markdown::prepare_markdown(&source, mmd, options, engine.as_ref());
-                    (prepared, engine)
+                    markdown::prepare_markdown_auto(&source, mmd, options)
                 })
                 .await
                 .unwrap_or_else(|_| {

@@ -300,6 +300,7 @@ pub struct ChatSessionView {
     event_sub_active: Cell<bool>,
     resize_source: RefCell<Option<glib::SourceId>>,
     scroll_confirm_source: RefCell<Option<glib::SourceId>>,
+    transcript_save_source: RefCell<Option<glib::SourceId>>,
     callbacks: ChatSessionCallbacks,
     on_decide: ApprovalDecisionCallback,
     on_user_input_submit: UserInputSubmitCallback,
@@ -627,6 +628,7 @@ impl ChatSessionView {
             event_sub_active: Cell::new(false),
             resize_source: RefCell::new(None),
             scroll_confirm_source: RefCell::new(None),
+            transcript_save_source: RefCell::new(None),
             callbacks,
             on_decide,
             on_user_input_submit,
@@ -1963,7 +1965,7 @@ impl ChatSessionView {
                         card.add_approval(&hidden);
                         card.resolve_approval(id, disposition);
                         self.mark_transcript_dirty();
-                        self.persist_transcript();
+                        self.schedule_persist_transcript();
                         self.scroll_to_bottom_if_sticky();
                     }
                     if self.session_state.get() == SessionState::AwaitingApproval
@@ -1996,7 +1998,7 @@ impl ChatSessionView {
                 for card in turns {
                     if card.resolve_approval(id, disposition) {
                         self.mark_transcript_dirty();
-                        self.persist_transcript();
+                        self.schedule_persist_transcript();
                         break;
                     }
                 }
@@ -3203,7 +3205,31 @@ impl ChatSessionView {
         self.show_transcript_save_error(detail);
     }
 
+    fn schedule_persist_transcript(self: &Rc<Self>) {
+        if self.torn_down.get() || self.history_preview.get() {
+            return;
+        }
+        if self.transcript_save_source.borrow().is_some() {
+            return;
+        }
+        let source = glib::timeout_add_local_once(
+            Duration::from_millis(220),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.transcript_save_source.borrow_mut().take();
+                    this.persist_transcript();
+                }
+            ),
+        );
+        *self.transcript_save_source.borrow_mut() = Some(source);
+    }
+
     fn persist_transcript(self: &Rc<Self>) {
+        if let Some(source) = self.transcript_save_source.borrow_mut().take() {
+            source.remove();
+        }
         if self.torn_down.get() || self.history_preview.get() {
             return;
         }
@@ -3421,6 +3447,9 @@ impl ChatSessionView {
         if let Some(source) = self.scroll_confirm_source.borrow_mut().take() {
             source.remove();
         }
+        if let Some(source) = self.transcript_save_source.borrow_mut().take() {
+            source.remove();
+        }
         if !self.exited.get() {
             self.live_stream_state.set(LiveStreamState::Exited);
             self.mark_exited(ExitOutcome {
@@ -3448,6 +3477,9 @@ impl ChatSessionView {
             source.remove();
         }
         if let Some(source) = self.scroll_confirm_source.borrow_mut().take() {
+            source.remove();
+        }
+        if let Some(source) = self.transcript_save_source.borrow_mut().take() {
             source.remove();
         }
         self.pending_older_entries.borrow_mut().clear();
@@ -3612,6 +3644,11 @@ impl ChatSessionView {
     #[cfg(test)]
     pub fn test_persist_transcript(self: &Rc<Self>) {
         self.persist_transcript();
+    }
+
+    #[cfg(test)]
+    pub fn test_has_pending_transcript_save(&self) -> bool {
+        self.transcript_save_source.borrow().is_some()
     }
 
     #[cfg(test)]

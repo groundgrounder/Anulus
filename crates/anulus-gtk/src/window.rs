@@ -35,6 +35,14 @@ use std::{
 
 type RestartPollHooks = (Rc<dyn Fn() -> bool>, Rc<dyn Fn(Option<glib::SourceId>)>);
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct MiddleHeaderState {
+    title: String,
+    subtitle: String,
+    tooltip: Option<String>,
+    parent_visible: bool,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct TreeFingerprint {
     hash: u64,
@@ -135,6 +143,23 @@ fn compute_tree_fingerprint(
 
 const RESTART_POLL_INTERVAL: Duration = Duration::from_millis(40);
 const RESTART_TIMEOUT: Duration = Duration::from_secs(8);
+const REFRESH_INTERVAL_ACTIVE: Duration = Duration::from_millis(325);
+const REFRESH_INTERVAL_UNFOCUSED: Duration = Duration::from_millis(1500);
+const REFRESH_INTERVAL_HIDDEN: Duration = Duration::from_millis(2500);
+
+pub(crate) fn refresh_interval_for_state(
+    visible: bool,
+    hidden_to_tray: bool,
+    active: bool,
+) -> Duration {
+    if hidden_to_tray || !visible {
+        REFRESH_INTERVAL_HIDDEN
+    } else if active {
+        REFRESH_INTERVAL_ACTIVE
+    } else {
+        REFRESH_INTERVAL_UNFOCUSED
+    }
+}
 
 pub(crate) fn should_hide_on_close(isolated_test: bool, tray_host_available: bool) -> bool {
     !isolated_test && tray_host_available
@@ -509,6 +534,8 @@ pub struct Window {
     active_history_popover: RefCell<Option<gtk4::Popover>>,
     active_history_workspace: RefCell<Option<String>>,
     active_session_context_popover: RefCell<Option<gtk4::PopoverMenu>>,
+    active_session_context_session: RefCell<Option<String>>,
+    middle_header_cache: RefCell<Option<MiddleHeaderState>>,
     settings_dialog: RefCell<Option<glib::WeakRef<adw::PreferencesDialog>>>,
     settings_controller: RefCell<Option<std::rc::Weak<crate::settings::SettingsController>>>,
     settings_opening: Cell<bool>,
@@ -524,6 +551,8 @@ pub struct Window {
     refresh_generation: Cell<u64>,
     config_reload_gen: Cell<u64>,
     refresh_source: RefCell<Option<glib::SourceId>>,
+    refresh_enabled: Cell<bool>,
+    refresh_interval: Cell<Option<Duration>>,
     closing: Cell<bool>,
     single_instance: bool,
     #[cfg(any(test, feature = "automation"))]
@@ -722,6 +751,8 @@ impl Window {
             active_history_popover: RefCell::new(None),
             active_history_workspace: RefCell::new(None),
             active_session_context_popover: RefCell::new(None),
+            active_session_context_session: RefCell::new(None),
+            middle_header_cache: RefCell::new(None),
             settings_dialog: RefCell::new(None),
             settings_controller: RefCell::new(None),
             settings_opening: Cell::new(false),
@@ -737,6 +768,8 @@ impl Window {
             refresh_generation: Cell::new(0),
             config_reload_gen: Cell::new(0),
             refresh_source: RefCell::new(None),
+            refresh_enabled: Cell::new(false),
+            refresh_interval: Cell::new(None),
             closing: Cell::new(false),
             single_instance,
             #[cfg(any(test, feature = "automation"))]
@@ -809,6 +842,33 @@ impl Window {
                 window.apply_theme_all();
             }
         ));
+        window.widget.connect_is_active_notify(glib::clone!(
+            #[weak]
+            window,
+            move |widget| {
+                if window.closing.get() {
+                    return;
+                }
+                window.sync_refresh_timer();
+                if widget.is_visible()
+                    && !window.hidden_to_tray.get()
+                    && widget.is_active()
+                    && window.refresh_enabled.get()
+                {
+                    window.refresh();
+                }
+            }
+        ));
+        window.widget.connect_visible_notify(glib::clone!(
+            #[weak]
+            window,
+            move |_| {
+                if window.closing.get() {
+                    return;
+                }
+                window.sync_refresh_timer();
+            }
+        ));
         window.widget.connect_destroy(glib::clone!(
             #[weak]
             window,
@@ -822,6 +882,8 @@ impl Window {
                 window.close_settings_dialog();
                 window.close_stats_window();
                 window.dismiss_session_context_popover();
+                window.refresh_enabled.set(false);
+                window.refresh_interval.set(None);
                 let source = window.refresh_source.borrow_mut().take();
                 if let Some(source) = source {
                     source.remove();
@@ -1046,28 +1108,53 @@ impl Window {
         self.render_context();
         self.refresh();
         if !self.closing.get() {
-            if let Some(old) = self.refresh_source.borrow_mut().take() {
-                old.remove();
-            }
-            let source = glib::timeout_add_local(
-                Duration::from_millis(325),
-                glib::clone!(
-                    #[weak(rename_to = window)]
-                    self,
-                    #[upgrade_or]
-                    glib::ControlFlow::Break,
-                    move || {
-                        if window.closing.get() {
-                            window.refresh_source.borrow_mut().take();
-                            return glib::ControlFlow::Break;
-                        }
-                        window.refresh();
-                        glib::ControlFlow::Continue
-                    }
-                ),
-            );
-            *self.refresh_source.borrow_mut() = Some(source);
+            self.refresh_enabled.set(true);
+            self.sync_refresh_timer();
         }
+    }
+
+    fn schedule_refresh_timer(self: &Rc<Self>, interval: Duration) {
+        if self.closing.get() || !self.refresh_enabled.get() {
+            return;
+        }
+        if self.refresh_source.borrow().is_some() && self.refresh_interval.get() == Some(interval) {
+            return;
+        }
+        if let Some(old) = self.refresh_source.borrow_mut().take() {
+            old.remove();
+        }
+        self.refresh_interval.set(Some(interval));
+        let source = glib::timeout_add_local(
+            interval,
+            glib::clone!(
+                #[weak(rename_to = window)]
+                self,
+                #[upgrade_or]
+                glib::ControlFlow::Break,
+                move || {
+                    if window.closing.get() || !window.refresh_enabled.get() {
+                        window.refresh_source.borrow_mut().take();
+                        window.refresh_interval.set(None);
+                        return glib::ControlFlow::Break;
+                    }
+                    window.refresh();
+                    glib::ControlFlow::Continue
+                }
+            ),
+        );
+        *self.refresh_source.borrow_mut() = Some(source);
+    }
+
+    fn sync_refresh_timer(self: &Rc<Self>) {
+        if self.closing.get() || !self.refresh_enabled.get() {
+            return;
+        }
+        let interval = refresh_interval_for_state(
+            self.widget.is_visible(),
+            self.hidden_to_tray.get(),
+            self.widget.is_active(),
+        );
+        self.schedule_refresh_timer(interval);
     }
 
     fn show_first_launch_setup(self: &Rc<Self>, config_path: PathBuf) {
@@ -1157,14 +1244,18 @@ impl Window {
         self.widget.present();
     }
 
-    pub fn restore_from_background(&self) {
+    pub fn restore_from_background(self: &Rc<Self>) {
         self.hidden_to_tray.set(false);
         self.widget.set_visible(true);
         self.widget.present();
         self.hold_guard.borrow_mut().take();
+        if self.refresh_enabled.get() && !self.closing.get() {
+            self.schedule_refresh_timer(REFRESH_INTERVAL_ACTIVE);
+            self.refresh();
+        }
     }
 
-    pub fn hide_to_tray(&self, app: &adw::Application) {
+    pub fn hide_to_tray(self: &Rc<Self>, app: &adw::Application) {
         if self.closing.get() {
             return;
         }
@@ -1173,9 +1264,10 @@ impl Window {
         }
         self.hidden_to_tray.set(true);
         self.widget.set_visible(false);
+        self.sync_refresh_timer();
     }
 
-    fn handle_tray_host_availability(&self, available: bool) {
+    fn handle_tray_host_availability(self: &Rc<Self>, available: bool) {
         self.tray_host_available.set(available);
         if !available && self.hidden_to_tray.get() && !self.single_instance && !self.closing.get() {
             self.restore_from_background();
@@ -1573,12 +1665,21 @@ impl Window {
 
     #[cfg(test)]
     pub fn test_pause_auto_refresh(&self) {
+        self.refresh_enabled.set(false);
+        self.refresh_interval.set(None);
         if let Some(source) = self.refresh_source.borrow_mut().take() {
             source.remove();
         }
         self.refresh_generation
             .set(self.refresh_generation.get().wrapping_add(1));
         self.refresh_pending.set(false);
+    }
+
+    #[cfg(test)]
+    pub fn test_refresh_interval_ms(&self) -> Option<u64> {
+        self.refresh_interval
+            .get()
+            .map(|duration| duration.as_millis() as u64)
     }
 
     #[cfg(test)]
@@ -1705,7 +1806,7 @@ impl Window {
     }
 
     #[cfg(test)]
-    pub fn test_set_tray_host_available(&self, available: bool) {
+    pub fn test_set_tray_host_available(self: &Rc<Self>, available: bool) {
         self.handle_tray_host_availability(available);
     }
 
@@ -2113,6 +2214,8 @@ impl Window {
     }
 
     fn finish_shutdown(self: &Rc<Self>, app: &adw::Application) {
+        self.refresh_enabled.set(false);
+        self.refresh_interval.set(None);
         if let Some(source) = self.refresh_source.borrow_mut().take() {
             source.remove();
         }
@@ -2178,8 +2281,13 @@ impl Window {
         }
     }
 
+    pub(crate) fn has_open_session_context_popover(&self) -> bool {
+        self.active_session_context_popover.borrow().is_some()
+    }
+
     pub fn dismiss_session_context_popover(&self) {
         let popover = self.active_session_context_popover.borrow_mut().take();
+        self.active_session_context_session.borrow_mut().take();
         if let Some(popover) = popover {
             popover.popdown();
             if popover.parent().is_some() {
@@ -2196,6 +2304,7 @@ impl Window {
         y: f64,
     ) {
         self.dismiss_session_context_popover();
+        let target_session_id = session_id.clone();
         let is_exited = self.session_by_id(&session_id).is_some_and(|session| {
             session.protocol.exit.is_some() || session.protocol.state == SessionState::Exited
         });
@@ -2231,18 +2340,62 @@ impl Window {
             #[weak(rename_to = this)]
             self,
             move |pop| {
-                if let Ok(mut slot) = this.active_session_context_popover.try_borrow_mut()
-                    && slot.as_ref().is_some_and(|current| current == pop)
-                {
-                    slot.take();
-                }
-                if pop.parent().is_some() {
-                    pop.unparent();
-                }
+                // Defer unparent until after GtkModelButton's RUN_LAST clicked handler activates
+                // the menu's GAction through the live widget hierarchy.
+                let pop = pop.clone();
+                glib::idle_add_local_once(glib::clone!(
+                    #[weak]
+                    this,
+                    move || {
+                        if !pop.is_visible() {
+                            let cleared = if let Ok(mut slot) =
+                                this.active_session_context_popover.try_borrow_mut()
+                                && slot.as_ref().is_some_and(|current| current == &pop)
+                            {
+                                slot.take();
+                                if let Ok(mut sid_slot) =
+                                    this.active_session_context_session.try_borrow_mut()
+                                {
+                                    sid_slot.take();
+                                }
+                                true
+                            } else {
+                                false
+                            };
+                            if pop.parent().is_some() {
+                                pop.unparent();
+                            }
+                            let should_flush = cleared
+                                || this
+                                    .active_session_context_popover
+                                    .try_borrow()
+                                    .is_ok_and(|slot| slot.is_none());
+                            if should_flush {
+                                this.schedule_deferred_tree_render();
+                            }
+                        }
+                    }
+                ));
             }
         ));
+        *self.active_session_context_session.borrow_mut() = Some(target_session_id);
         *self.active_session_context_popover.borrow_mut() = Some(popover.clone());
         popover.popup();
+    }
+
+    fn has_live_session_context_popover_for(&self, overview: &HostOverview) -> bool {
+        let has_popover = self
+            .active_session_context_popover
+            .borrow()
+            .as_ref()
+            .is_some_and(|pop| pop.parent().is_some());
+        if !has_popover {
+            return false;
+        }
+        self.active_session_context_session
+            .borrow()
+            .as_deref()
+            .is_some_and(|sid| overview.sessions.iter().any(|s| s.session_id == sid))
     }
 
     fn has_live_history_popover_for(&self, overview: &HostOverview) -> bool {
@@ -2271,6 +2424,7 @@ impl Window {
                 if !this.closing.get()
                     && !this.history_request_in_flight.get()
                     && this.active_history_popover.borrow().is_none()
+                    && this.active_session_context_popover.borrow().is_none()
                     && this.deferred_tree_render.replace(false)
                 {
                     this.render_tree();
@@ -2810,7 +2964,7 @@ impl Window {
             }
         }
         self.render_tree();
-        self.render_context();
+        self.render_context_inner(false);
     }
 
     fn render_tree(self: &Rc<Self>) {
@@ -2823,7 +2977,9 @@ impl Window {
         drop(collapsed);
         drop(active);
         if *self.tree_state.borrow() != Some(mark) {
-            if self.history_request_in_flight.get() || self.has_live_history_popover_for(&overview)
+            if self.history_request_in_flight.get()
+                || self.has_live_history_popover_for(&overview)
+                || self.has_live_session_context_popover_for(&overview)
             {
                 self.deferred_tree_render.set(true);
             } else {
@@ -2837,21 +2993,45 @@ impl Window {
     }
 
     fn render_context(&self) {
+        self.render_context_inner(true);
+    }
+
+    fn render_context_inner(&self, sync_stage: bool) {
         let Some(current) = self.current() else {
             let (title, subtitle) = empty_header_title();
-            self.middle_title.set_title(title);
-            self.middle_title.set_subtitle(subtitle);
-            self.middle_title.set_tooltip_text(None);
-            self.parent.set_visible(false);
+            let next = MiddleHeaderState {
+                title: title.to_owned(),
+                subtitle: subtitle.to_owned(),
+                tooltip: None,
+                parent_visible: false,
+            };
+            if self.middle_header_cache.borrow().as_ref() != Some(&next) {
+                self.middle_title.set_title(&next.title);
+                self.middle_title.set_subtitle(&next.subtitle);
+                self.middle_title.set_tooltip_text(None);
+                self.parent.set_visible(false);
+                *self.middle_header_cache.borrow_mut() = Some(next);
+            }
             return;
         };
         let (title, subtitle) = header_title(&current);
         let tip = format!("{title} · {subtitle}");
-        self.middle_title.set_title(&title);
-        self.middle_title.set_subtitle(&subtitle);
-        self.middle_title.set_tooltip_text(Some(&tip));
-        self.parent.set_visible(current.parent_session_id.is_some());
-        self.stage.sync_overview(&current);
+        let next = MiddleHeaderState {
+            title,
+            subtitle,
+            tooltip: Some(tip),
+            parent_visible: current.parent_session_id.is_some(),
+        };
+        if self.middle_header_cache.borrow().as_ref() != Some(&next) {
+            self.middle_title.set_title(&next.title);
+            self.middle_title.set_subtitle(&next.subtitle);
+            self.middle_title.set_tooltip_text(next.tooltip.as_deref());
+            self.parent.set_visible(next.parent_visible);
+            *self.middle_header_cache.borrow_mut() = Some(next);
+        }
+        if sync_stage {
+            self.stage.sync_overview(&current);
+        }
     }
 
     pub fn select(self: &Rc<Self>, id: &str) {
@@ -3481,21 +3661,42 @@ impl Window {
     }
 
     pub fn kill_session(self: &Rc<Self>, id: String) {
-        self.worker.call::<Outcome<()>>(
-            move |state| {
-                state
-                    .host()?
-                    .kill_session(&id)
-                    .map_err(|error| state.error(error))
-            },
+        let kill_id = id.clone();
+        self.stage.flush_session_view(
+            &self.worker,
+            &id,
+            true,
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |result| match result {
-                    Ok(()) => this.refresh(),
-                    Err(error) => {
-                        alert(&this.widget, Key::GenericError, Some(&error));
+                move |flush_result| {
+                    if let Err(error) = flush_result {
+                        eprintln!(
+                            "anulus-gtk: failed to flush transcript before terminating {kill_id}: {error}"
+                        );
                     }
+                    if this.closing.get() {
+                        return;
+                    }
+                    let worker_id = kill_id.clone();
+                    this.worker.call::<Outcome<()>>(
+                        move |state| {
+                            state
+                                .host()?
+                                .kill_session(&worker_id)
+                                .map_err(|error| state.error(error))
+                        },
+                        glib::clone!(
+                            #[weak]
+                            this,
+                            move |result| match result {
+                                Ok(()) => this.refresh(),
+                                Err(error) => {
+                                    alert(&this.widget, Key::GenericError, Some(&error));
+                                }
+                            }
+                        ),
+                    );
                 }
             ),
         );

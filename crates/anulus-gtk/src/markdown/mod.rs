@@ -86,11 +86,17 @@ pub struct PreparedMarkdown {
     pub diagram_wikilinks: Vec<BTreeMap<String, String>>,
 }
 
+static DIAGRAM_ENGINE: OnceLock<Option<Arc<DiagramEngine>>> = OnceLock::new();
+
 pub fn shared_diagram_engine() -> Option<Arc<DiagramEngine>> {
-    static ENGINE: OnceLock<Option<Arc<DiagramEngine>>> = OnceLock::new();
-    ENGINE
+    DIAGRAM_ENGINE
         .get_or_init(|| DiagramEngine::new().ok().map(Arc::new))
         .clone()
+}
+
+#[cfg(test)]
+pub fn is_shared_diagram_engine_initialized() -> bool {
+    DIAGRAM_ENGINE.get().is_some()
 }
 
 fn precompute_rich_block_links(
@@ -155,7 +161,32 @@ pub fn prepare_markdown(
     options: RenderOptions,
     engine: Option<&Arc<DiagramEngine>>,
 ) -> PreparedMarkdown {
-    let mut document = parser::parse_document(source, mmd);
+    let document = parser::parse_document(source, mmd);
+    prepare_document(document, options, engine)
+}
+
+/// Parse Markdown/Mermaid and initialize the shared diagram engine lazily only when the parsed
+/// document actually contains a diagram block.
+pub fn prepare_markdown_auto(
+    source: &str,
+    mmd: bool,
+    options: RenderOptions,
+) -> (PreparedMarkdown, Option<Arc<DiagramEngine>>) {
+    let document = parser::parse_document(source, mmd);
+    let needs_diagram_engine = document
+        .blocks
+        .iter()
+        .any(|block| matches!(block, ParsedBlock::Diagram(_)));
+    let engine = needs_diagram_engine.then(shared_diagram_engine).flatten();
+    let prepared = prepare_document(document, options, engine.as_ref());
+    (prepared, engine)
+}
+
+fn prepare_document(
+    mut document: ParsedDocument,
+    options: RenderOptions,
+    engine: Option<&Arc<DiagramEngine>>,
+) -> PreparedMarkdown {
     let theme = if options.dark {
         Theme::Dark
     } else {

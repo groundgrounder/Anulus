@@ -605,12 +605,12 @@ fn session_row(
     row.append(&content);
     let id = session.session_id.clone();
     let key_id = id.clone();
-    let click = gtk4::GestureClick::new();
+    let click = gtk4::GestureClick::builder().button(1).build();
     click.connect_released(glib::clone!(
         #[weak]
         window,
-        move |gesture, _, _, _| {
-            if gesture.current_button() != 3 {
+        move |_, _, _, _| {
+            if !window.has_open_session_context_popover() {
                 window.select(&key_id);
             }
         }

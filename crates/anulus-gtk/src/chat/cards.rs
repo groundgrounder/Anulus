@@ -2517,19 +2517,22 @@ impl TextSegmentBlock {
                 };
                 glib::MainContext::default().spawn_local(async move {
                     let (frozen_prep, tail_prep, engine) = gio::spawn_blocking(move || {
-                        let engine = markdown::shared_diagram_engine();
-                        let frozen_prep = delta_frozen_src.map(|src| {
-                            markdown::prepare_markdown(&src, false, options_frozen, engine.as_ref())
-                        });
-                        let tail_prep = (!tail_src.is_empty()).then(|| {
-                            markdown::prepare_markdown(
-                                &tail_src,
-                                false,
-                                options_tail,
-                                engine.as_ref(),
-                            )
-                        });
-                        (frozen_prep, tail_prep, engine)
+                        let (frozen_prep, frozen_engine) = match delta_frozen_src {
+                            Some(src) => {
+                                let (prep, eng) =
+                                    markdown::prepare_markdown_auto(&src, false, options_frozen);
+                                (Some(prep), eng)
+                            }
+                            None => (None, None),
+                        };
+                        let (tail_prep, tail_engine) = if !tail_src.is_empty() {
+                            let (prep, eng) =
+                                markdown::prepare_markdown_auto(&tail_src, false, options_tail);
+                            (Some(prep), eng)
+                        } else {
+                            (None, None)
+                        };
+                        (frozen_prep, tail_prep, frozen_engine.or(tail_engine))
                     })
                     .await
                     .unwrap_or_else(|_| (None, None, None));
