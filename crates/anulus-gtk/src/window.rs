@@ -2667,29 +2667,30 @@ impl Window {
         }
         let generation = self.refresh_generation.get();
         let since_revision = self.last_overview_revision.get();
-        self.worker.call(
-            move |state| state.overview_status_if_changed(since_revision),
-            glib::clone!(
-                #[weak(rename_to = this)]
-                self,
-                move |result| {
-                    this.refreshing.set(false);
-                    if this.refresh_generation.get() != generation || this.closing.get() {
-                        this.refresh_pending.set(false);
-                        return;
-                    }
-                    if let Ok(update) = result {
-                        this.last_overview_revision.set(Some(update.revision));
-                        if let Some(overview) = update.overview {
-                            this.render(overview);
+        self.worker
+            .call::<Outcome<anulus_core::HostOverviewUpdate>>(
+                move |state| state.overview_status_if_changed(since_revision),
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |result: Outcome<anulus_core::HostOverviewUpdate>| {
+                        this.refreshing.set(false);
+                        if this.refresh_generation.get() != generation || this.closing.get() {
+                            this.refresh_pending.set(false);
+                            return;
+                        }
+                        if let Ok(update) = result {
+                            this.last_overview_revision.set(Some(update.revision));
+                            if let Some(overview) = update.overview {
+                                this.render(overview);
+                            }
+                        }
+                        if this.refresh_pending.replace(false) && !this.closing.get() {
+                            this.refresh();
                         }
                     }
-                    if this.refresh_pending.replace(false) && !this.closing.get() {
-                        this.refresh();
-                    }
-                }
-            ),
-        );
+                ),
+            );
     }
 
     fn render(self: &Rc<Self>, overview: HostOverview) {
