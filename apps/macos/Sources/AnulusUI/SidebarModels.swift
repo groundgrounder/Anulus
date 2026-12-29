@@ -47,6 +47,7 @@ public struct SidebarSessionNode: Identifiable, Equatable, Sendable {
     public let activeChildrenSummary: String?
 
     public var canTerminate: Bool { visualState != .exited }
+    public var canDismissFromList: Bool { visualState == .exited }
 
     public init(
         session: SessionOverviewInfo,

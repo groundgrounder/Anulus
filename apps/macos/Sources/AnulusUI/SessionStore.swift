@@ -693,6 +693,7 @@ public final class SessionStore {
     public var modelPopoverPresented: Bool = false
 
     public let controlPreferences: EngineControlPreferences
+    public let isHistoryPreview: Bool
     private let isResumedSession: Bool
     private weak var host: (any AnulusHostHandleProtocol)?
     private var stream: SessionEventStream?
@@ -734,6 +735,8 @@ public final class SessionStore {
     private var savedTranscriptRevision: UInt64?
     private var enqueuedTranscriptRevision: UInt64?
     private var transcriptWrite: Task<Void, Never>?
+    private var transcriptDebounceTask: Task<Void, Never>?
+    private static let busyTranscriptCoalesceDelay: Duration = .milliseconds(220)
     private var nextSyntheticItemId: UInt64 = 900_000
 
     public var onActivityStateChanged: (() -> Void)?
@@ -744,27 +747,29 @@ public final class SessionStore {
         overview: SessionOverviewInfo,
         host: (any AnulusHostHandleProtocol)?,
         controlPreferences: EngineControlPreferences = EngineControlPreferences(),
-        isResumedSession: Bool = false
+        isResumedSession: Bool = false,
+        isHistoryPreview: Bool = false
     ) {
         self.sessionId = overview.sessionId
         self.overview = overview
         self.host = host
         self.controlPreferences = controlPreferences
         self.isResumedSession = isResumedSession
+        self.isHistoryPreview = isHistoryPreview
         self.controls = overview.protocol.controls
         self.fallbackModel = overview.model ?? overview.requestedModel
         self.permissionMode = overview.protocol.permissionMode
         self.confirmedPermissionMode = overview.protocol.permissionMode
-        self.permissionLocked = overview.protocol.permissionLocked
-        self.canSwitchPermissionLive = overview.protocol.canSwitchPermissionLive
-        self.sessionState = overview.protocol.state
-        self.waitingReply = overview.waitingReply
+        self.permissionLocked = isHistoryPreview ? true : overview.protocol.permissionLocked
+        self.canSwitchPermissionLive = isHistoryPreview ? false : overview.protocol.canSwitchPermissionLive
+        self.sessionState = isHistoryPreview ? .exited : overview.protocol.state
+        self.waitingReply = isHistoryPreview ? false : overview.waitingReply
         self.capabilities = overview.protocol.capabilities
         self.engineSessionId = overview.protocol.engineSessionId
-        self.queuedUserTurns = overview.protocol.queuedUserTurns
-        self.pendingInboxCount = overview.protocol.pendingInboxCount
+        self.queuedUserTurns = isHistoryPreview ? [] : overview.protocol.queuedUserTurns
+        self.pendingInboxCount = isHistoryPreview ? 0 : overview.protocol.pendingInboxCount
         self.exitInfo = overview.protocol.exit
-        self.exited = overview.protocol.exit != nil || overview.protocol.state == .exited
+        self.exited = isHistoryPreview || overview.protocol.exit != nil || overview.protocol.state == .exited
         self.titleUpdatedFromUser = (overview.label?.isEmpty == false)
     }
 
@@ -807,16 +812,16 @@ public final class SessionStore {
     }
 
     public var showsRetryOnExit: Bool {
-        exited && !isDispatchedJobSession && (abnormalExit || hadRetryableError)
+        exited && !isHistoryPreview && !isDispatchedJobSession && (abnormalExit || hadRetryableError)
     }
 
     public var showsRetryInErrorBanner: Bool {
         guard let errorBanner else { return false }
-        return errorBanner.retryable && !isDispatchedJobSession
+        return errorBanner.retryable && !isHistoryPreview && !isDispatchedJobSession
     }
 
     public var showsResumeOnExit: Bool {
-        exited && !showsRetryOnExit && canResumeExternal
+        exited && !isHistoryPreview && !showsRetryOnExit && canResumeExternal
     }
 
     public var isReadOnly: Bool {
@@ -869,7 +874,7 @@ public final class SessionStore {
         }
     }
 
-    /// Loads saved local transcript, subscribes to live event stream, and starts background polling.
+    /// Loads saved local transcript, subscribes to live event stream, and starts background event loop.
     public func attachIfNeeded() {
         guard pollTask == nil, !completedExitedAttach, let host else { return }
         isTornDown = false
@@ -877,6 +882,27 @@ public final class SessionStore {
         pollGeneration += 1
         let generation = pollGeneration
         let sid = sessionId
+        if isHistoryPreview {
+            pollTask = Task { [weak self] in
+                let restored: RestoredTranscriptPayload? = await Task.detached(priority: .userInitiated) {
+                    guard let raw = try? host.loadSessionTranscript(sessionId: sid), !raw.isEmpty else {
+                        return nil
+                    }
+                    return Self.parseRestoredTranscript(raw)
+                }.value
+                defer {
+                    if let self, self.pollGeneration == generation {
+                        self.completedExitedAttach = true
+                        self.pollTask = nil
+                    }
+                }
+                guard !Task.isCancelled, let self, !self.isTornDown else { return }
+                if let restored, !self.restoredHistory {
+                    _ = self.applyRestoredTranscript(restored)
+                }
+            }
+            return
+        }
         pollTask = Task { [weak self] in
             let bootstrap: (RestoredTranscriptPayload?, SessionEventStream, [PreparedSessionEvent], [UserInputRequestInfo])? =
                 await Task.detached(priority: .userInitiated) {
@@ -917,15 +943,16 @@ public final class SessionStore {
             }
 
             while !Task.isCancelled && !self.isTornDown {
-                let (preparedEvents, disconnected) = await Task.detached(priority: .userInitiated) {
-                    let batch = stream.pollEvents(timeoutMs: 60)
-                    return (Self.prepareEventBatch(batch.events), batch.disconnected)
-                }.value
+                let batch = await stream.nextEvents()
                 guard !Task.isCancelled, !self.isTornDown else { break }
-                if !preparedEvents.isEmpty {
+                if !batch.events.isEmpty {
+                    let preparedEvents = await Task.detached(priority: .userInitiated) {
+                        Self.prepareEventBatch(batch.events)
+                    }.value
+                    guard !Task.isCancelled, !self.isTornDown else { break }
                     self.applyPreparedEventBatch(preparedEvents)
                 }
-                if disconnected { break }
+                if batch.disconnected { break }
             }
         }
     }
@@ -942,6 +969,9 @@ public final class SessionStore {
         let activePoll = pollTask
         pollTask = nil
         activePoll?.cancel()
+        let activeStream = stream
+        stream = nil
+        activeStream?.cancelWait()
 
         let activeSubmit = pendingSubmitTask
         pendingSubmitTask = nil
@@ -963,9 +993,7 @@ public final class SessionStore {
         pendingUserInputScrollTarget = nil
         userInputDrafts.removeAll()
 
-        let activeStream = stream
-        stream = nil
-        let write = enqueueTranscriptWrite()
+        let write = enqueueTranscriptWrite(immediate: true)
 
         let tasksToDrain: [Task<Void, Never>] =
             [activePoll, activeSubmit].compactMap { $0 } + controlTasks + trackedTasks
@@ -986,6 +1014,7 @@ public final class SessionStore {
     }
 
     public func syncOverview(_ next: SessionOverviewInfo) {
+        guard !isHistoryPreview else { return }
         overviewSyncCount += 1
         if self.overview != next {
             self.overview = next
@@ -1120,7 +1149,7 @@ public final class SessionStore {
     }
 
     private func checkReplayedEntriesIfNeeded() async {
-        guard !restoredHistory, !replayChecked, !isTornDown, let host else { return }
+        guard !isHistoryPreview, !restoredHistory, !replayChecked, !isTornDown, let host else { return }
         replayChecked = true
         let sid = sessionId
         let replayed: [ReplayedEntryInfo] = await Task.detached(priority: .utility) {
@@ -1593,7 +1622,7 @@ public final class SessionStore {
                 }
             }
             markTranscriptDirty()
-            enqueueTranscriptWrite()
+            enqueueTranscriptWrite(immediate: true)
             requestSoftScroll()
 
         case let .error(code, stage, _, detail):
@@ -1678,7 +1707,7 @@ public final class SessionStore {
         turnFinishedDuringControlRestore = false
         modelPopoverPresented = false
         if transcriptDirty {
-            enqueueTranscriptWrite()
+            enqueueTranscriptWrite(immediate: true)
         }
     }
 
@@ -2312,11 +2341,31 @@ public final class SessionStore {
     }
 
     public func persistTranscriptNow() async {
-        await enqueueTranscriptWrite()?.value
+        await enqueueTranscriptWrite(immediate: true)?.value
     }
 
     @discardableResult
-    private func enqueueTranscriptWrite() -> Task<Void, Never>? {
+    private func enqueueTranscriptWrite(immediate: Bool = false) -> Task<Void, Never>? {
+        guard !isHistoryPreview else { return nil }
+        if !immediate && isBusy {
+            guard transcriptRevision != savedTranscriptRevision,
+                  transcriptRevision != enqueuedTranscriptRevision,
+                  host != nil else {
+                return transcriptWrite
+            }
+            if transcriptDebounceTask == nil {
+                transcriptDebounceTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: Self.busyTranscriptCoalesceDelay)
+                    guard let self else { return }
+                    self.transcriptDebounceTask = nil
+                    guard !Task.isCancelled, !self.isTornDown else { return }
+                    self.enqueueTranscriptWrite(immediate: true)
+                }
+            }
+            return transcriptWrite
+        }
+        transcriptDebounceTask?.cancel()
+        transcriptDebounceTask = nil
         let revision = transcriptRevision
         if enqueuedTranscriptRevision == revision { return transcriptWrite }
         guard savedTranscriptRevision != revision, let host else { return transcriptWrite }
@@ -2533,7 +2582,8 @@ public final class SessionStore {
     }
 
     public func maybeRestorePreferredControls() {
-        guard !exited, !isTornDown,
+        guard !isHistoryPreview,
+              !exited, !isTornDown,
               isEligibleForEnginePreferenceRestore,
               !appliedEnginePreferenceRestore,
               !restoringControlsInFlight,

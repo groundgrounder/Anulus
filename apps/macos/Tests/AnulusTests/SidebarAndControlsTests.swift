@@ -1066,7 +1066,7 @@ struct SidebarAndControlsTests {
         overview.sessions.removeLast()
         app.applyOverview(overview)
         #expect(app.sessionStores[exited.sessionId] == nil)
-        #expect(app.activeSessionId == parent.sessionId)
+        #expect(app.activeSessionId == child.sessionId)
 
         app.selectSession(verifier.sessionId)
         let evicted = try #require(app.activeSession)
@@ -1075,7 +1075,7 @@ struct SidebarAndControlsTests {
         app.applyOverview(overview)
         #expect(evicted.exited && evicted.sessionState == .exited)
         #expect(app.sessionStores[verifier.sessionId] == nil)
-        #expect(app.activeSessionId == parent.sessionId)
+        #expect(app.activeSessionId == handoff.sessionId)
     }
 
     @Test("Failed cancellation, approval, and transcript writes stay recoverable")
@@ -1906,6 +1906,442 @@ struct SidebarAndControlsTests {
         #expect(window.subtitle == L10n.string("status.user_input"))
     }
 
+    @Test("Normal exit focus falls back to parent, then same workspace, then empty state without cross-workspace jump")
+    func normalExitThreeTierFocusFallback() async throws {
+        let wsA = WorkspaceOverviewInfo(id: "ws-a", path: "/tmp/a", role: .l2Interactive, parent: nil)
+        let wsACode = WorkspaceOverviewInfo(id: "ws-a/code", path: "/tmp/a-code", role: .l3, parent: "ws-a")
+        let wsB = WorkspaceOverviewInfo(id: "ws-b", path: "/tmp/b", role: .l2Interactive, parent: nil)
+
+        let parent = makeSession(id: "s-parent", role: .l2Interactive, workspace: "ws-a", state: .ready)
+        let child = makeSession(id: "s-child", role: .l3, workspace: "ws-a/code", parentId: "s-parent", taskId: "T-1", state: .running)
+        let peerExited = makeSession(
+            id: "s-peer-exit",
+            role: .l3,
+            workspace: "ws-a/code",
+            state: .exited,
+            exit: SessionExitInfo(exitCode: 1, signal: nil)
+        )
+        let peerActive = makeSession(id: "s-peer-live", role: .l3, workspace: "ws-a/code", state: .ready)
+        let otherWs = makeSession(id: "s-other-ws", role: .l2Interactive, workspace: "ws-b", state: .ready)
+
+        func makeOverview(_ sessions: [SessionOverviewInfo]) -> HostOverviewInfo {
+            HostOverviewInfo(
+                workspaces: [wsA, wsACode, wsB],
+                tasks: [],
+                sessions: sessions,
+                pendingDispatches: [],
+                batches: [],
+                locks: [],
+                undeliveredReceipts: [],
+                diagnostics: [:]
+            )
+        }
+
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.applyOverview(makeOverview([parent, child, peerExited, peerActive, otherWs]))
+        #expect(app.activeSessionId == "s-parent")
+
+        // 1. Child with surviving parent -> jumps back to parent and tears down child store.
+        app.selectSession("s-child")
+        let childStore = try #require(app.sessionStores["s-child"])
+        app.applyOverview(makeOverview([parent, peerExited, peerActive, otherWs]))
+        #expect(app.activeSessionId == "s-parent")
+        #expect(app.sessionStores["s-child"] == nil)
+        #expect(childStore.exited)
+
+        // 2. Peer with no surviving parent -> prefers non-exited session in same workspace.
+        let orphan = makeSession(id: "s-orphan", role: .l3, workspace: "ws-a/code", parentId: "missing-parent", state: .running)
+        app.applyOverview(makeOverview([parent, orphan, peerExited, peerActive, otherWs]))
+        app.selectSession("s-orphan")
+        app.applyOverview(makeOverview([parent, peerExited, peerActive, otherWs]))
+        #expect(app.activeSessionId == "s-peer-live")
+        #expect(app.sessionStores["s-orphan"] == nil)
+
+        // 3. Active peer removed -> falls back to remaining exited session in same workspace.
+        app.applyOverview(makeOverview([parent, peerExited, otherWs]))
+        #expect(app.activeSessionId == "s-peer-exit")
+
+        // 4. Last session in workspace removed -> empty state (nil), never jumps to ws-b.
+        app.applyOverview(makeOverview([parent, otherWs]))
+        #expect(app.activeSessionId == nil)
+        #expect(app.sessionStores["s-peer-exit"] == nil)
+
+        // Subsequent poll while activeSessionId is already nil stays nil.
+        app.applyOverview(makeOverview([otherWs]))
+        #expect(app.activeSessionId == nil)
+    }
+
+    @Test("Abnormal exited session supports Remove from List and triggers focus fallback")
+    func abnormalExitDismissFromList() async throws {
+        L10n.configure(language: "zh-Hans")
+        defer { L10n.resetConfigurationForTesting() }
+
+        let ws = WorkspaceOverviewInfo(id: "ws-main", path: "/tmp/m", role: .l2Interactive, parent: nil)
+        let running = makeSession(id: "s-run", role: .l2Interactive, workspace: "ws-main", state: .ready)
+        let abnormal = makeSession(
+            id: "s-abnormal",
+            role: .l2Interactive,
+            workspace: "ws-main",
+            state: .exited,
+            exit: SessionExitInfo(exitCode: 1, signal: nil)
+        )
+        let overviewWithBoth = HostOverviewInfo(
+            workspaces: [ws],
+            tasks: [],
+            sessions: [running, abnormal],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+
+        let nodes = SidebarProjection.buildSections(from: overviewWithBoth).flatMap(\.workspaces).flatMap(\.sessions)
+        let runNode = try #require(nodes.first { $0.id == "s-run" })
+        let abnormalNode = try #require(nodes.first { $0.id == "s-abnormal" })
+        #expect(runNode.canTerminate && !runNode.canDismissFromList)
+        #expect(!abnormalNode.canTerminate && abnormalNode.canDismissFromList)
+
+        let host = LifecycleAndPreviewStubHost(overview: overviewWithBoth)
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: overviewWithBoth)
+        app.selectSession("s-abnormal")
+        let abnormalStore = try #require(app.sessionStores["s-abnormal"])
+
+        app.dismissExitedSession("s-abnormal")
+        try await waitUntilCondition(timeout: .seconds(5)) {
+            host.dismissedSessionIds == ["s-abnormal"] && app.sessionStores["s-abnormal"] == nil
+        }
+        #expect(abnormalStore.exited)
+        #expect(app.activeSessionId == "s-run")
+        #expect(!app.overview.sessions.contains { $0.sessionId == "s-abnormal" })
+    }
+
+    @Test("History dispatched job opens read-only transient preview with zero process launch and releases on switch")
+    func historyDispatchedJobOpensReadOnlyTransientPreview() async throws {
+        let ws = WorkspaceOverviewInfo(id: "ws-l2", path: "/tmp/l2", role: .l2Interactive, parent: nil)
+        let wsCode = WorkspaceOverviewInfo(id: "ws-l3", path: "/tmp/l3", role: .l3, parent: "ws-l2")
+        let liveL2 = makeSession(id: "s-live-l2", role: .l2Interactive, workspace: "ws-l2", state: .ready)
+        let initial = HostOverviewInfo(
+            workspaces: [ws, wsCode],
+            tasks: [],
+            sessions: [liveL2],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+
+        let previewTranscript = TranscriptBlockMetadata.encode([
+            TranscriptSegment(entry: .user(text: "Run check")),
+            TranscriptSegment(
+                entry: .assistant(item: .init(
+                    text: "Saved readonly result",
+                    thoughts: [],
+                    tools: [],
+                    approvals: [],
+                    status: .completed,
+                    model: "sample-v2",
+                    usage: nil
+                ))
+            ),
+        ])
+
+        let host = LifecycleAndPreviewStubHost(overview: initial)
+        host.setTranscript(previewTranscript, for: "hist-l3-job")
+        host.setTranscript(previewTranscript, for: "hist-verify-job")
+        host.setTranscript(previewTranscript, for: "hist-handoff-job")
+        host.setTranscript(previewTranscript, for: "hist-l2-job")
+
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: initial)
+
+        let dispatchedEntries: [SessionHistoryEntryInfo] = [
+            SessionHistoryEntryInfo(
+                format: 1, sessionId: "hist-l3-job", workspace: "ws-l3", role: .l3,
+                engine: "sample", adapter: .acp, externalSessionId: "ext-l3", label: nil,
+                title: "L3 Job", model: "sample-v2", jobId: "job-l3", taskId: "TASK-1", briefVersion: "v1",
+                createdAtMs: 1, updatedAtMs: 2, status: .exited, hasTranscript: true
+            ),
+            SessionHistoryEntryInfo(
+                format: 1, sessionId: "hist-verify-job", workspace: "ws-l3", role: .verify,
+                engine: "sample", adapter: .acp, externalSessionId: "ext-v", label: nil,
+                title: "Verify Job", model: "sample-v2", jobId: "job-v", taskId: "TASK-1", briefVersion: "v1",
+                createdAtMs: 1, updatedAtMs: 2, status: .exited, hasTranscript: true
+            ),
+            SessionHistoryEntryInfo(
+                format: 1, sessionId: "hist-handoff-job", workspace: "ws-l2", role: .l2Handoff,
+                engine: "sample", adapter: .acp, externalSessionId: "ext-h", label: nil,
+                title: "Handoff Job", model: "sample-v2", jobId: "job-h", taskId: "TASK-2", briefVersion: "v2",
+                createdAtMs: 1, updatedAtMs: 2, status: .exited, hasTranscript: true
+            ),
+            SessionHistoryEntryInfo(
+                format: 1, sessionId: "hist-l2-job", workspace: "ws-l2", role: .l2Interactive,
+                engine: "sample", adapter: .acp, externalSessionId: "ext-l2j", label: nil,
+                title: "Tagged Job", model: "sample-v2", jobId: "job-l2j", taskId: "TASK-3", briefVersion: nil,
+                createdAtMs: 1, updatedAtMs: 2, status: .exited, hasTranscript: true
+            ),
+        ]
+
+        var previousPreview: SessionStore?
+        for entry in dispatchedEntries {
+            app.resumeHistoryEntry(entry)
+            let preview = try #require(app.transientPreviewStore)
+            if let previousPreview {
+                #expect(previousPreview !== preview)
+            }
+            previousPreview = preview
+            #expect(app.activeSession === preview)
+            #expect(app.activeSessionId == entry.sessionId)
+            #expect(app.activeSessionOverview?.jobId == entry.jobId)
+            #expect(app.activeSessionOverview?.taskId == entry.taskId)
+            #expect(app.activeSessionOverview?.briefVersion == entry.briefVersion)
+            #expect(preview.isHistoryPreview)
+            #expect(preview.exited)
+            #expect(preview.sessionState == .exited)
+            #expect(preview.isReadOnly)
+            #expect(preview.permissionLocked)
+            #expect(!preview.showsRetryOnExit)
+            #expect(!preview.showsResumeOnExit)
+            #expect(!preview.canSubmitPrompt)
+            try await waitUntilCondition(timeout: .seconds(5)) {
+                preview.timeline.contains { item in
+                    if case let .assistant(turn) = item { return turn.text.contains("Saved readonly result") }
+                    return false
+                }
+            }
+        }
+
+        // Background overview refreshes do not clobber the transient preview focus.
+        let unrelated = makeSession(id: "s-unrelated", role: .l2Interactive, workspace: "ws-l2", state: .ready)
+        app.applyOverview(HostOverviewInfo(
+            workspaces: [ws, wsCode],
+            tasks: [],
+            sessions: [liveL2, unrelated],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        ))
+        #expect(app.activeSessionId == "hist-l2-job")
+        #expect(app.activeSession === previousPreview)
+
+        // Zero process launches, zero event stream subscriptions for preview entries, zero transcript writes.
+        let dispatchedIds = Set(dispatchedEntries.map(\.sessionId))
+        #expect(host.openSessionCount == 0)
+        #expect(host.resumeHistoryCount == 0)
+        #expect(host.subscribedSessionIds.allSatisfy { !dispatchedIds.contains($0) })
+        #expect(host.saveTranscriptCount == 0)
+
+        // Switching to a sidebar session immediately releases the transient preview.
+        app.selectSession("s-live-l2")
+        #expect(app.transientPreviewStore == nil)
+        #expect(app.activeSessionId == "s-live-l2")
+
+        // Browsing a workspace while previewing also releases the transient preview.
+        app.resumeHistoryEntry(dispatchedEntries[0])
+        #expect(app.transientPreviewStore != nil)
+        app.browseWorkspace(ws)
+        #expect(app.transientPreviewStore == nil)
+        #expect(app.activeSessionId == nil)
+
+        // Interactive L1 / L2_INTERACTIVE history entry with jobId == nil still resumes CLI process.
+        let interactiveEntry = SessionHistoryEntryInfo(
+            format: 1, sessionId: "hist-interactive", workspace: "ws-l2", role: .l2Interactive,
+            engine: "sample", adapter: .acp, externalSessionId: "ext-int", label: nil,
+            title: "Interactive Chat", model: "sample-v2", jobId: nil, taskId: nil, briefVersion: nil,
+            createdAtMs: 1, updatedAtMs: 2, status: .exited, hasTranscript: true
+        )
+        host.setHistoryEntries([interactiveEntry], for: "ws-l2")
+        app.resumeHistoryEntry(interactiveEntry)
+        try await waitUntilCondition(timeout: .seconds(5)) { host.resumeHistoryCount == 1 }
+        #expect(app.transientPreviewStore == nil)
+    }
+
+    @Test("AppStore.refreshOverview uses overviewIfChanged and skips applyOverview when unchanged")
+    func refreshOverviewUsesIncrementalRevision() async throws {
+        let ws = WorkspaceOverviewInfo(id: "ws-inc", path: "/tmp/i", role: .l2Interactive, parent: nil)
+        let session = makeSession(id: "s-inc", role: .l2Interactive, workspace: "ws-inc", state: .ready)
+        let v1 = HostOverviewInfo(
+            workspaces: [ws],
+            tasks: [],
+            sessions: [session],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+        var sessionV2 = session
+        sessionV2.title = "Updated Title"
+        let v2 = HostOverviewInfo(
+            workspaces: [ws],
+            tasks: [],
+            sessions: [sessionV2],
+            pendingDispatches: [],
+            batches: [],
+            locks: [],
+            undeliveredReceipts: [],
+            diagnostics: [:]
+        )
+
+        let host = LifecycleAndPreviewStubHost(overview: v1)
+        host.setIncrementalUpdates([
+            HostOverviewUpdateInfo(revision: 5, overview: v1),
+            HostOverviewUpdateInfo(revision: 5, overview: nil),
+            HostOverviewUpdateInfo(revision: 6, overview: v2),
+        ])
+
+        let app = AppStore()
+        defer { app.shutdown() }
+        app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["sample"]), initialOverview: v1)
+        let store = try #require(app.sessionStores["s-inc"])
+
+        await app.refreshOverview()
+        let syncAfterFirst = store.overviewSyncCount
+
+        await app.refreshOverview()
+        #expect(store.overviewSyncCount == syncAfterFirst)
+
+        await app.refreshOverview()
+        #expect(store.overviewSyncCount == syncAfterFirst + 1)
+        #expect(app.overview.sessions.first?.title == "Updated Title")
+        #expect(host.recordedSinceRevisions == [nil, 5, 5])
+    }
+
+    @Test("SessionStore coalesces transcript writes while busy and flushes immediately on finish")
+    func sessionStoreCoalescesBusyTranscriptWrites() async throws {
+        let overview = makeSession(id: "s-coal", role: .l2Interactive, workspace: "ws-c", state: .ready)
+        let host = StubTestHostHandle()
+        let store = SessionStore(overview: overview, host: host)
+
+        store.applyEvent(.turnSubmitted(turnId: 1, text: "Hello", origin: .user))
+        store.applyEvent(.textDelta(turnId: 1, itemId: 1, text: "Draft "))
+        store.applyEvent(.textDelta(turnId: 1, itemId: 1, text: "response"))
+        #expect(store.isBusy)
+        // Not written synchronously while turn is busy.
+        #expect(host.saveTranscriptCallCount == 0)
+
+        // Turn finish flushes immediately without waiting for the debounce timer.
+        store.applyEvent(.turnFinished(turnId: 1, status: .completed, usage: nil, resolvedModel: nil))
+        try await waitUntilCondition(timeout: .seconds(5)) { host.saveTranscriptCallCount == 1 }
+        #expect(!store.transcriptDirty)
+
+        // Long busy turn eventually persists once after the short coalesce window.
+        host.resetSaveCount()
+        store.applyEvent(.turnSubmitted(turnId: 2, text: "Second", origin: .user))
+        store.applyEvent(.textDelta(turnId: 2, itemId: 2, text: "Streaming..."))
+        try await waitUntilCondition(timeout: .seconds(2)) { host.saveTranscriptCallCount == 1 }
+        #expect(store.isBusy)
+        await store.teardown()?.value
+    }
+
+}
+
+private final class LifecycleAndPreviewStubHost: BaseStubHostHandle, @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentOverview: HostOverviewInfo
+    private var revision: UInt64 = 1
+    private var scriptedUpdates: [HostOverviewUpdateInfo] = []
+    private var sinceRevisions: [UInt64?] = []
+    private var dismissed: [String] = []
+    private var transcripts: [String: String] = [:]
+    private var historyByWorkspace: [String: [SessionHistoryEntryInfo]] = [:]
+    private var openCount = 0
+    private var resumeCount = 0
+    private var subSessionIds: [String] = []
+    private var saveCount = 0
+
+    init(overview: HostOverviewInfo) {
+        self.currentOverview = overview
+        super.init()
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        fatalError("Use init(overview:...) for LifecycleAndPreviewStubHost")
+    }
+
+    var dismissedSessionIds: [String] { lock.withLock { dismissed } }
+    var recordedSinceRevisions: [UInt64?] { lock.withLock { sinceRevisions } }
+    var openSessionCount: Int { lock.withLock { openCount } }
+    var resumeHistoryCount: Int { lock.withLock { resumeCount } }
+    var subscribedSessionIds: [String] { lock.withLock { subSessionIds } }
+    var saveTranscriptCount: Int { lock.withLock { saveCount } }
+
+    func setIncrementalUpdates(_ updates: [HostOverviewUpdateInfo]) {
+        lock.withLock { scriptedUpdates = updates }
+    }
+
+    func setTranscript(_ json: String, for sessionId: String) {
+        lock.withLock { transcripts[sessionId] = json }
+    }
+
+    func setHistoryEntries(_ entries: [SessionHistoryEntryInfo], for workspace: String) {
+        lock.withLock { historyByWorkspace[workspace] = entries }
+    }
+
+    override func overview() throws -> HostOverviewInfo {
+        lock.withLock { currentOverview }
+    }
+
+    override func overviewIfChanged(sinceRevision: UInt64?) throws -> HostOverviewUpdateInfo {
+        lock.withLock {
+            sinceRevisions.append(sinceRevision)
+            if !scriptedUpdates.isEmpty {
+                let next = scriptedUpdates.removeFirst()
+                if let ov = next.overview { currentOverview = ov }
+                revision = next.revision
+                return next
+            }
+            return HostOverviewUpdateInfo(revision: revision, overview: currentOverview)
+        }
+    }
+
+    override func dismissExitedSession(sessionId: String) throws {
+        lock.withLock {
+            dismissed.append(sessionId)
+            currentOverview.sessions.removeAll { $0.sessionId == sessionId }
+            revision &+= 1
+        }
+    }
+
+    override func loadSessionTranscript(sessionId: String) throws -> String? {
+        lock.withLock { transcripts[sessionId] }
+    }
+
+    override func listSessionHistory(workspace: String?) throws -> [SessionHistoryEntryInfo] {
+        lock.withLock {
+            if let workspace { return historyByWorkspace[workspace] ?? [] }
+            return historyByWorkspace.values.flatMap { $0 }
+        }
+    }
+
+    override func openSession(request: SessionRequestInput) throws -> String {
+        lock.withLock { openCount += 1 }
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+
+    override func resumeHistorySession(historySessionId: String, request: SessionRequestInput) throws -> String {
+        lock.withLock {
+            resumeCount += 1
+            return historySessionId
+        }
+    }
+
+    override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        lock.withLock { subSessionIds.append(sessionId) }
+        throw AnulusFfiError.Operation(message: "stub")
+    }
+
+    override func saveSessionTranscriptBounded(sessionId: String, json: String) throws -> Bool {
+        lock.withLock { saveCount += 1 }
+        return false
+    }
 }
 
 @MainActor

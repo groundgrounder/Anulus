@@ -360,7 +360,8 @@ private struct WorkspaceSectionView: View {
                         increasedContrast: increasedContrast,
                         reduceTransparency: reduceTransparency,
                         onSelect: { store.selectSession(sessionNode.id) },
-                        onKillSession: { store.killSession(sessionNode.id) }
+                        onKillSession: { store.killSession(sessionNode.id) },
+                        onDismissSession: { store.dismissExitedSession(sessionNode.id) }
                     )
                 }
 
@@ -374,7 +375,8 @@ private struct WorkspaceSectionView: View {
                         reduceTransparency: reduceTransparency,
                         onToggle: { store.toggleBatchExpanded(batch.id) },
                         onSelectSession: { sid in store.selectSession(sid) },
-                        onKillSession: { sid in store.killSession(sid) }
+                        onKillSession: { sid in store.killSession(sid) },
+                        onDismissSession: { sid in store.dismissExitedSession(sid) }
                     )
                     .padding(.leading, 16)
                 }
@@ -458,6 +460,7 @@ private struct SidebarSessionRow: View {
     let reduceTransparency: Bool
     let onSelect: () -> Void
     let onKillSession: () -> Void
+    let onDismissSession: () -> Void
     @State private var hovered = false
 
     var body: some View {
@@ -567,6 +570,11 @@ private struct SidebarSessionRow: View {
                     onKillSession()
                 }
             }
+            if node.canDismissFromList {
+                Button(L10n.string("action.remove_from_list")) {
+                    onDismissSession()
+                }
+            }
         }
         .help(node.tooltip)
         .accessibilityLabel(node.tooltip)
@@ -605,6 +613,7 @@ private struct SidebarBatchDisclosureView: View {
     let onToggle: () -> Void
     let onSelectSession: (String) -> Void
     let onKillSession: (String) -> Void
+    let onDismissSession: (String) -> Void
     @State private var hovered = false
 
     var body: some View {
@@ -665,7 +674,8 @@ private struct SidebarBatchDisclosureView: View {
                                 increasedContrast: increasedContrast,
                                 reduceTransparency: reduceTransparency,
                                 onSelect: { onSelectSession(member.id) },
-                                onKillSession: { onKillSession(member.id) }
+                                onKillSession: { onKillSession(member.id) },
+                                onDismissSession: { onDismissSession(member.id) }
                             )
                         }
                     }

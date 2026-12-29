@@ -301,10 +301,10 @@ struct Wave1ConvergenceTests {
 
     // MARK: - M-08: Teardown & Shutdown FFI Drain Ordering
 
-    @Test("M-08: SessionStore.teardown and AppStore.shutdown wait for blocked pollEvents and in-flight FFI tasks before closeStream and closeHost")
+    @Test("M-08: SessionStore.teardown and AppStore.shutdown wait for async nextEvents and in-flight FFI tasks before closeStream and closeHost")
     func sessionTeardownAndAppShutdownDrainSlowPollAndInFlightFFITasks() async throws {
         let testStart = ContinuousClock.now
-        // 1. Slow pollEvents must finish strictly before closeStream() and closeHost().
+        // 1. Suspended nextEvents must exit strictly before closeStream() and closeHost().
         let events = OSAllocatedUnfairLock(initialState: [String]())
         let pollEntered = OSAllocatedUnfairLock(initialState: false)
         let stream = SlowPollStubStream(delayMs: 15, onEnter: {
@@ -337,22 +337,21 @@ struct Wave1ConvergenceTests {
         app.attachOpenedHost(host, choices: HostChoicesInfo(profiles: ["general"], engines: ["mock"]), initialOverview: overview)
         app.selectSession("sess-drain-1")
 
-        // Wait until pollEvents is actively blocking inside its detached FFI thread.
+        // Wait until nextEvents is suspended on its async gate.
         let pollDeadline = ContinuousClock.now + .seconds(5)
         while !pollEntered.withLock({ $0 }) && ContinuousClock.now < pollDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
         #expect(pollEntered.withLock { $0 })
 
-        // Fire all 4 tracked AppStore host operations concurrently while pollEvents is also blocking.
+        // Fire all 4 tracked AppStore host operations concurrently while nextEvents is waiting.
         app.killSession("sess-drain-1")
         app.confirmDispatch(jobId: "job-1", allow: true)
         app.signOffTask(workspace: "ws-drain", taskId: "T-1")
         app.dismissReceipt("rcpt-1")
         await drainMainDispatchQueue()
 
-        // Keep at most 2 cooperative threads blocked (poll + 1 host op) so this also
-        // fits a 3-vCPU macOS runner's 3-wide Swift concurrency pool.
+        // Wait until at least 1 detached host op enters its gate (fits 3-vCPU runners).
         let hostOpsDeadline = ContinuousClock.now + .seconds(5)
         while !(pollEntered.withLock { $0 } && host.currentEnteredCount >= 1)
             && ContinuousClock.now < hostOpsDeadline {
@@ -361,7 +360,7 @@ struct Wave1ConvergenceTests {
         #expect(pollEntered.withLock { $0 })
         #expect(host.currentEnteredCount >= 1)
 
-        // Initiate shutdown while pollEvents + detached FFI host ops are in flight,
+        // Initiate shutdown while nextEvents + detached FFI host ops are in flight,
         // then supply enough tokens for all 4 ops to cross the gate without blocking.
         let shutdownTask = app.shutdown()
         stream.releaseGate()
@@ -373,8 +372,8 @@ struct Wave1ConvergenceTests {
         let closeStreamIdx = try #require(recorded.firstIndex(of: "close_stream"))
         let closeHostIdx = try #require(recorded.firstIndex(of: "close_host"))
 
-        #expect(pollExitIdx < closeStreamIdx, "pollEvents must exit before closeStream: \(recorded)")
-        #expect(pollExitIdx < closeHostIdx, "pollEvents must exit before closeHost: \(recorded)")
+        #expect(pollExitIdx < closeStreamIdx, "nextEvents must exit before closeStream: \(recorded)")
+        #expect(pollExitIdx < closeHostIdx, "nextEvents must exit before closeHost: \(recorded)")
         #expect(closeStreamIdx < closeHostIdx, "closeStream must finish before closeHost: \(recorded)")
 
         for op in ["kill_exit", "confirm_exit", "signoff_exit", "dismiss_exit"] {
@@ -459,6 +458,62 @@ struct Wave1ConvergenceTests {
 
         // Proves neither segment hit the 5s semaphore timeout fallback.
         #expect(ContinuousClock.now - testStart < .seconds(2))
+    }
+
+    @Test("16 concurrent idle SessionStore streams waiting in nextEvents do not starve the Swift cooperative pool")
+    func sixteenConcurrentIdleStreamsDoNotStarveCooperativePool() async throws {
+        let count = 16
+        let enteredCount = OSAllocatedUnfairLock(initialState: 0)
+        let exitedCount = OSAllocatedUnfairLock(initialState: 0)
+        let closedCount = OSAllocatedUnfairLock(initialState: 0)
+
+        var streams: [String: SlowPollStubStream] = [:]
+        var sessions: [SessionStore] = []
+        for idx in 0..<count {
+            let sid = "sess-idle-\(idx)"
+            streams[sid] = SlowPollStubStream(
+                delayMs: 0,
+                onEnter: { enteredCount.withLock { $0 += 1 } },
+                onExit: { exitedCount.withLock { $0 += 1 } },
+                onClose: { closedCount.withLock { $0 += 1 } }
+            )
+        }
+        let host = MultiStreamStubHost(streams: streams)
+        for idx in 0..<count {
+            let sid = "sess-idle-\(idx)"
+            let store = SessionStore(overview: makeDrainSession(id: sid), host: host)
+            store.attachIfNeeded()
+            sessions.append(store)
+        }
+
+        let enterDeadline = ContinuousClock.now + .seconds(5)
+        while enteredCount.withLock({ $0 }) < count && ContinuousClock.now < enterDeadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(enteredCount.withLock { $0 } == count)
+        #expect(exitedCount.withLock { $0 } == 0)
+
+        let probeStart = ContinuousClock.now
+        let completedProbes = await withTaskGroup(of: Int.self, returning: Int.self) { group in
+            for idx in 0..<8 {
+                group.addTask {
+                    await Task.detached(priority: .userInitiated) {
+                        idx + 1
+                    }.value
+                }
+            }
+            var total = 0
+            for await val in group { total += val }
+            return total
+        }
+        let probeElapsed = ContinuousClock.now - probeStart
+        #expect(completedProbes == 36)
+        #expect(probeElapsed < .milliseconds(250), "Cooperative pool starved: \(probeElapsed)")
+
+        let drains = sessions.compactMap { $0.teardown() }
+        for drain in drains { await drain.value }
+        #expect(exitedCount.withLock { $0 } == count)
+        #expect(closedCount.withLock { $0 } == count)
     }
 
     // MARK: - M-09: SecretRedactor & DiagnosticsFormatter
@@ -590,13 +645,18 @@ struct Wave1ConvergenceTests {
 }
 
 private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable {
+    private struct GateState {
+        var polled = false
+        var released = false
+        var closed = false
+        var waiter: CheckedContinuation<Void, Never>?
+    }
+
     private let delayMs: UInt32
     private let onEnter: @Sendable () -> Void
     private let onExit: @Sendable () -> Void
     private let onClose: @Sendable () -> Void
-    private let closed = OSAllocatedUnfairLock(initialState: false)
-    private let polled = OSAllocatedUnfairLock(initialState: false)
-    private let gate = DispatchSemaphore(value: 0)
+    private let state = OSAllocatedUnfairLock(initialState: GateState())
 
     init(
         delayMs: UInt32,
@@ -616,7 +676,14 @@ private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable 
     }
 
     func releaseGate(count: Int = 1) {
-        for _ in 0..<count { gate.signal() }
+        _ = count
+        let waiter = state.withLock { s -> CheckedContinuation<Void, Never>? in
+            s.released = true
+            let w = s.waiter
+            s.waiter = nil
+            return w
+        }
+        waiter?.resume()
     }
 
     override func initialEvents() -> [HostSessionEventInfo] { [] }
@@ -626,36 +693,65 @@ private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable 
     }
 
     override func nextEvents() async -> SessionEventBatch {
-        await Task.detached { [self] in
-            self.pollEvents(timeoutMs: 100)
-        }.value
-    }
-
-    override func pollEvents(timeoutMs: UInt32) -> SessionEventBatch {
-        let firstPoll = polled.withLock { state -> Bool in
-            if state { return false }
-            state = true
+        let shouldWait = state.withLock { s -> Bool in
+            if s.polled { return false }
+            s.polled = true
             return true
         }
-        guard firstPoll else {
+        guard shouldWait else {
             return SessionEventBatch(events: [], disconnected: true)
         }
         onEnter()
-        _ = gate.wait(timeout: .now() + .seconds(5))
-        usleep(delayMs * 1_000)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            let resumeImmediately = state.withLock { s -> Bool in
+                if s.released { return true }
+                s.waiter = continuation
+                return false
+            }
+            if resumeImmediately {
+                continuation.resume()
+            }
+        }
+        if delayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(Int(delayMs)))
+        }
         onExit()
         return SessionEventBatch(events: [], disconnected: true)
     }
 
+    override func pollEvents(timeoutMs: UInt32) -> SessionEventBatch {
+        SessionEventBatch(events: [], disconnected: true)
+    }
+
     override func closeStream() {
-        let shouldLog = closed.withLock { state -> Bool in
-            if state { return false }
-            state = true
+        let shouldLog = state.withLock { s -> Bool in
+            if s.closed { return false }
+            s.closed = true
             return true
         }
         if shouldLog {
             onClose()
         }
+    }
+}
+
+private final class MultiStreamStubHost: BaseStubHostHandle, @unchecked Sendable {
+    private let streams: [String: SessionEventStream]
+
+    init(streams: [String: SessionEventStream]) {
+        self.streams = streams
+        super.init()
+    }
+
+    required init(unsafeFromHandle handle: UInt64) {
+        fatalError("Use init(streams:...) for MultiStreamStubHost")
+    }
+
+    override func subscribeSessionEvents(sessionId: String) throws -> SessionEventStream {
+        guard let stream = streams[sessionId] else {
+            throw AnulusFfiError.Invalid(message: "missing stub stream")
+        }
+        return stream
     }
 }
 

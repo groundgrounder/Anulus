@@ -83,6 +83,7 @@ public final class AppStore {
     public var expandedBatches: Set<String> = []
     public var collapsedWorkspaces: Set<String> = []
     public var sessionStores: [String: SessionStore] = [:]
+    public private(set) var transientPreviewStore: SessionStore?
 
     public var inspector = FileInspectorStore()
 
@@ -163,6 +164,7 @@ public final class AppStore {
     private var launchMetaBySession: [String: SessionRequestInput] = [:]
     private var seenBatches: Set<String> = []
     private var hasAppliedOverview = false
+    private var lastOverviewRevision: UInt64?
     private var isShutDown: Bool = false
 
     public init(
@@ -305,12 +307,21 @@ public final class AppStore {
 
     public var activeSession: SessionStore? {
         guard let activeSessionId else { return nil }
+        if let preview = transientPreviewStore, preview.sessionId == activeSessionId {
+            return preview
+        }
         return sessionStores[activeSessionId]
     }
 
     public var activeSessionOverview: SessionOverviewInfo? {
         guard let activeSessionId else { return nil }
-        return overview.sessions.first { $0.sessionId == activeSessionId }
+        if let live = overview.sessions.first(where: { $0.sessionId == activeSessionId }) {
+            return live
+        }
+        if let preview = transientPreviewStore, preview.sessionId == activeSessionId {
+            return preview.overview
+        }
+        return nil
     }
 
     public var sidebarSections: [SidebarTierSection] {
@@ -589,6 +600,7 @@ public final class AppStore {
         self.needsFirstLaunchSetup = false
         self.firstLaunchError = nil
         self.configLoadError = nil
+        self.lastOverviewRevision = nil
         applyOverview(initialOverview)
         if inspector.rootURL == nil, let firstWS = initialOverview.workspaces.first {
             inspector.browseWorkspace(path: firstWS.path, displayName: firstWS.id, switchToFiles: true)
@@ -658,6 +670,7 @@ public final class AppStore {
             loadedConfigFingerprint = fingerprint
             configLoadError = nil
             globalErrorBanner = nil
+            lastOverviewRevision = nil
             applyOverview(nextOverview)
             return .reloaded
         case let .failure(error):
@@ -808,7 +821,9 @@ public final class AppStore {
             activeSettingsPrepare = nil
         }
         statsWindowController.teardown()
-        let sessionDrains = sessionStores.values.compactMap { $0.teardown() }
+        let previewDrain = transientPreviewStore?.teardown()
+        transientPreviewStore = nil
+        let sessionDrains = sessionStores.values.compactMap { $0.teardown() } + [previewDrain].compactMap { $0 }
         sessionStores.removeAll()
         let trackedHostTasks = Array(inFlightHostTasks.values)
         inFlightHostTasks.removeAll()
@@ -823,6 +838,7 @@ public final class AppStore {
         restartingSessionIds.removeAll()
         seenBatches.removeAll()
         hasAppliedOverview = false
+        lastOverviewRevision = nil
         expandedBatches.removeAll()
         collapsedWorkspaces.removeAll()
         historyWorkspaceId = nil
@@ -883,9 +899,17 @@ public final class AppStore {
         let refresh = Task {
             repeat {
                 refreshPending = false
-                let fetched = await Task.detached(priority: .utility) { try? host.overview() }.value
+                let sinceRevision = self.lastOverviewRevision
+                let update = await Task.detached(priority: .utility) {
+                    try? host.overviewIfChanged(sinceRevision: sinceRevision)
+                }.value
                 guard !Task.isCancelled, generation == startGeneration else { return }
-                if let fetched { applyOverview(fetched) }
+                if let update {
+                    self.lastOverviewRevision = update.revision
+                    if let fetched = update.overview {
+                        applyOverview(fetched)
+                    }
+                }
             } while refreshPending
             overviewRefresh = nil
         }
@@ -895,12 +919,20 @@ public final class AppStore {
 
     public func applyOverview(_ next: HostOverviewInfo) {
         guard !hasAppliedOverview || overview != next else { return }
+        let isInitialApply = !hasAppliedOverview
         let previousSessionsByID = Dictionary(uniqueKeysWithValues: overview.sessions.map { ($0.sessionId, $0) })
         hasAppliedOverview = true
         let survivingIDs = Set(next.sessions.map(\.sessionId))
+        if let preview = transientPreviewStore, survivingIDs.contains(preview.sessionId) {
+            releaseTransientPreview(clearActiveIdIfMatching: false)
+        }
+        var removedActiveSession: SessionOverviewInfo?
         if let id = activeSessionId, !survivingIDs.contains(id) {
-            activeSession?.modelPopoverPresented = false
-            activeSessionId = nil
+            if transientPreviewStore?.sessionId != id {
+                removedActiveSession = previousSessionsByID[id]
+                activeSession?.modelPopoverPresented = false
+                activeSessionId = nil
+            }
         }
         overview = next
         for (id, store) in sessionStores where !survivingIDs.contains(id) {
@@ -940,10 +972,32 @@ public final class AppStore {
                 if activeSessionId == session.sessionId { store.attachIfNeeded() }
             }
         }
-        if activeSessionId == nil, let first = next.sessions.first {
-            selectSession(first.sessionId)
+        if activeSessionId == nil {
+            if let removed = removedActiveSession {
+                if let parentId = removed.parentSessionId, survivingIDs.contains(parentId) {
+                    selectSession(parentId)
+                } else {
+                    let sameWorkspace = next.sessions.filter { $0.workspace == removed.workspace }
+                    if let nextActive = sameWorkspace.first(where: {
+                        $0.protocol.exit == nil && $0.protocol.state != .exited
+                    }) ?? sameWorkspace.first {
+                        selectSession(nextActive.sessionId)
+                    }
+                }
+            } else if isInitialApply, let first = next.sessions.first {
+                selectSession(first.sessionId)
+            }
         }
         notifyRunningStateChanged()
+    }
+
+    private func releaseTransientPreview(clearActiveIdIfMatching: Bool = true) {
+        guard let preview = transientPreviewStore else { return }
+        transientPreviewStore = nil
+        if clearActiveIdIfMatching, activeSessionId == preview.sessionId {
+            activeSessionId = nil
+        }
+        trackBackgroundDrain(preview.teardown())
     }
 
     private func makeSessionStore(for session: SessionOverviewInfo) -> SessionStore {
@@ -956,11 +1010,20 @@ public final class AppStore {
         store.onActivityStateChanged = { [weak self] in
             self?.notifyRunningStateChanged()
         }
-        store.onRetry = { [weak self] sid, externalId, canResume in
-            self?.retrySession(sessionId: sid, externalId: externalId, canResume: canResume)
+        store.onRetry = { [weak self, weak store] sid, externalId, canResume in
+            self?.retrySession(
+                sessionId: sid,
+                externalId: externalId,
+                canResume: canResume,
+                sourceOverview: store?.overview
+            )
         }
-        store.onResume = { [weak self] sid, externalId in
-            self?.resumeExternalSession(sessionId: sid, externalId: externalId)
+        store.onResume = { [weak self, weak store] sid, externalId in
+            self?.resumeExternalSession(
+                sessionId: sid,
+                externalId: externalId,
+                sourceOverview: store?.overview
+            )
         }
         return store
     }
@@ -972,6 +1035,7 @@ public final class AppStore {
         if activeSessionId != sessionId {
             activeSession?.modelPopoverPresented = false
         }
+        releaseTransientPreview(clearActiveIdIfMatching: false)
         activeSessionId = sessionId
         let store: SessionStore
         if let existing = sessionStores[sessionId] {
@@ -1005,6 +1069,27 @@ public final class AppStore {
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 do {
                     try host.killSession(sessionId: sessionId)
+                    return .success(())
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            guard let self, !Task.isCancelled, !self.isShutDown, self.host === host else { return }
+            switch result {
+            case .success:
+                await self.refreshOverview()
+            case let .failure(error):
+                self.reportError(ErrorLocalizer.localizeHostError(error))
+            }
+        }
+    }
+
+    public func dismissExitedSession(_ sessionId: String) {
+        guard !isShutDown, let host else { return }
+        trackHostTask { [weak self] in
+            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                do {
+                    try host.dismissExitedSession(sessionId: sessionId)
                     return .success(())
                 } catch {
                     return .failure(error)
@@ -1108,6 +1193,7 @@ public final class AppStore {
     }
 
     public func browseWorkspace(_ workspace: WorkspaceOverviewInfo) {
+        releaseTransientPreview()
         rightInspectorVisible = true
         inspector.requestBrowseWorkspace(path: workspace.path, displayName: workspace.id, switchToFiles: true)
     }
@@ -1269,6 +1355,10 @@ public final class AppStore {
         }
     }
 
+    private nonisolated static func isDispatchedHistoryEntry(_ entry: SessionHistoryEntryInfo) -> Bool {
+        entry.jobId != nil || entry.role == .l3 || entry.role == .verify || entry.role == .l2Handoff
+    }
+
     public func resumeHistoryEntry(_ entry: SessionHistoryEntryInfo) {
         historyWorkspaceId = nil
         if let live = overview.sessions.first(where: { $0.sessionId == entry.sessionId }) {
@@ -1278,8 +1368,76 @@ public final class AppStore {
                 return
             }
         }
+        if Self.isDispatchedHistoryEntry(entry) {
+            openHistoryPreview(for: entry)
+            return
+        }
+        releaseTransientPreview()
         let request = historyResumeRequest(entry, previous: launchMetaBySession[entry.sessionId])
         restartSession(entry.sessionId, request: request, history: entry, mayResume: true)
+    }
+
+    private func openHistoryPreview(for entry: SessionHistoryEntryInfo) {
+        activeSession?.modelPopoverPresented = false
+        releaseTransientPreview()
+        let cwd = overview.workspaces.first(where: { $0.id == entry.workspace })?.path ?? ""
+        let previewOverview = SessionOverviewInfo(
+            sessionId: entry.sessionId,
+            label: entry.label,
+            title: entry.title.isEmpty ? nil : entry.title,
+            briefVersion: entry.briefVersion,
+            role: entry.role,
+            workspace: entry.workspace,
+            cwd: cwd,
+            engine: entry.engine,
+            model: entry.model,
+            requestedModel: nil,
+            jobId: entry.jobId,
+            taskId: entry.taskId,
+            governanceWorkspace: nil,
+            parentSessionId: nil,
+            parentJobId: nil,
+            handoffOrigin: nil,
+            batchId: nil,
+            waitingReply: false,
+            protocol: ProtocolSessionOverviewInfo(
+                protocol: entry.adapter,
+                state: .exited,
+                pendingApprovals: [],
+                pendingInboxCount: 0,
+                queuedUserTurns: [],
+                permissionMode: .interactive,
+                accessMode: .readOnly,
+                permissionLocked: true,
+                canSwitchPermissionLive: false,
+                controls: SessionControlsInfo(
+                    models: [],
+                    thoughtLevels: [],
+                    currentModelId: nil,
+                    currentThoughtLevelId: nil,
+                    modelConfigId: nil,
+                    thoughtLevelConfigId: nil
+                ),
+                activeTurn: nil,
+                capabilities: nil,
+                engineSessionId: entry.externalSessionId,
+                exit: SessionExitInfo(exitCode: 0, signal: nil)
+            )
+        )
+        let preview = SessionStore(
+            overview: previewOverview,
+            host: host,
+            controlPreferences: controlPreferences,
+            isHistoryPreview: true
+        )
+        transientPreviewStore = preview
+        activeSessionId = entry.sessionId
+        preview.attachIfNeeded()
+        preview.forceScrollToBottomCounter += 1
+        if inspector.mode == .files, !cwd.isEmpty {
+            let displayName = SidebarProjection.directoryLeafName(for: cwd) ?? entry.workspace
+            inspector.browseWorkspace(path: cwd, displayName: displayName, switchToFiles: true)
+        }
     }
 
     private func historyResumeRequest(
@@ -1337,6 +1495,7 @@ public final class AppStore {
         guard let host, !engine.isEmpty else { return }
         userDefaults.set(engine, forKey: Self.lastManualEngineKey)
         dismissSheet(id: sheet.id)
+        releaseTransientPreview()
 
         let trimmedModel = draft.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedLabel = draft.label.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1384,8 +1543,36 @@ public final class AppStore {
         }.value
     }
 
-    private func retrySession(sessionId: String, externalId: String?, canResume: Bool) {
-        guard let current = overview.sessions.first(where: { $0.sessionId == sessionId }) else { return }
+    private func retrySession(
+        sessionId: String,
+        externalId: String?,
+        canResume: Bool,
+        sourceOverview: SessionOverviewInfo? = nil
+    ) {
+        let current = overview.sessions.first(where: { $0.sessionId == sessionId })
+            ?? sourceOverview
+            ?? sessionStores[sessionId]?.overview
+        guard let current else {
+            guard !isShutDown, let host else { return }
+            let generation = startGeneration
+            trackHostTask { [weak self] in
+                let saved = try? await Task.detached(priority: .userInitiated) {
+                    try host.listSessionHistory(workspace: nil).first { $0.sessionId == sessionId }
+                }.value
+                guard let self, !Task.isCancelled, !self.isShutDown,
+                      self.host === host, self.startGeneration == generation,
+                      let saved else { return }
+                let request = self.historyResumeRequest(saved, previous: self.launchMetaBySession[sessionId])
+                self.restartSession(
+                    sessionId,
+                    request: request,
+                    history: saved,
+                    mayResume: canResume && (externalId?.isEmpty == false || saved.externalSessionId?.isEmpty == false),
+                    sourceEngine: saved.engine
+                )
+            }
+            return
+        }
         let savedSessionPref = controlPreferences.sessionPreference(for: sessionId)
         let preferredModel = savedSessionPref?.modelId ?? current.model ?? current.requestedModel
         var request = launchMetaBySession[sessionId] ?? SessionRequestInput(
@@ -1555,8 +1742,17 @@ public final class AppStore {
         }
     }
 
-    private func resumeExternalSession(sessionId: String, externalId: String) {
-        retrySession(sessionId: sessionId, externalId: externalId, canResume: true)
+    private func resumeExternalSession(
+        sessionId: String,
+        externalId: String,
+        sourceOverview: SessionOverviewInfo? = nil
+    ) {
+        retrySession(
+            sessionId: sessionId,
+            externalId: externalId,
+            canResume: true,
+            sourceOverview: sourceOverview
+        )
     }
 
     public func toggleBatchExpanded(_ batchKey: String) {

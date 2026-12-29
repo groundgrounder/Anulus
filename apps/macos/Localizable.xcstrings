@@ -67,6 +67,12 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新加载" } }
       }
     },
+    "action.remove_from_list": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Remove from List" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "移出列表" } }
+      }
+    },
     "action.resume_session": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Resume Session" } },
