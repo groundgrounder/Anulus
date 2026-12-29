@@ -27096,18 +27096,22 @@ fn xvfb_user_input_card_default_bool_and_toggle_do_not_borrow_panic() {
         assert!(card.toggle_bool_button("confirm_no", true, false));
         assert_eq!(card.bool_button_states("confirm_no"), Some((false, false)));
 
-        // Submit records updated value for required field and omits unset optional field.
+        // First submit warns about the unanswered optional field instead of submitting.
         card.submit_button().emit_clicked();
         assert!(submitted.borrow().is_none());
+        assert!(card.is_form_notice());
         assert_eq!(
             card.form_error_text(),
             i18n::text(i18n::Key::ChatUserInputConfirmBlankOptional)
         );
+
+        // Second submit records updated value for required field and omits unset optional field.
         card.submit_button().emit_clicked();
         let answers = submitted.borrow().clone().expect("submitted answers");
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].field_id, "confirm_yes");
         assert_eq!(answers[0].bool_value, Some(false));
+        assert!(!card.is_form_notice());
 
         // Clearing draft & secrets while mounted does not panic.
         card.clear_draft_and_secrets();
@@ -27215,15 +27219,18 @@ fn xvfb_user_input_card_confirms_blank_optional_fields_on_multi_question_forms()
         card.submit_button().emit_clicked();
         assert!(submitted.borrow().is_none());
         assert!(!card.is_submitting());
+        assert!(card.is_form_notice());
         assert_eq!(card.form_error_text(), notice);
         assert_eq!(card.field_error_text("required_choice"), "");
         assert_eq!(card.field_error_text("optional_note"), "");
 
         // Editing any field clears notice and resets confirmation so next submit warns again.
         assert!(card.click_single_option("required_choice", 1));
+        assert!(!card.is_form_notice());
         assert_eq!(card.form_error_text(), "");
         card.submit_button().emit_clicked();
         assert!(submitted.borrow().is_none());
+        assert!(card.is_form_notice());
         assert_eq!(card.form_error_text(), notice);
 
         // Clicking submit a second time sends the answered required field only.
@@ -27232,6 +27239,7 @@ fn xvfb_user_input_card_confirms_blank_optional_fields_on_multi_question_forms()
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].field_id, "required_choice");
         assert_eq!(answers[0].values, vec!["full".to_owned()]);
+        assert!(!card.is_form_notice());
         assert_eq!(card.form_error_text(), "");
 
         // 2. Answering all fields submits on the first click.
@@ -27266,15 +27274,20 @@ fn xvfb_user_input_card_confirms_blank_optional_fields_on_multi_question_forms()
         );
         assert!(reset_card.click_single_option("required_choice", 0));
         reset_card.submit_button().emit_clicked();
+        assert!(reset_card.is_form_notice());
         assert_eq!(reset_card.form_error_text(), notice);
         reset_card.set_error("temporary error");
+        assert!(!reset_card.is_form_notice());
         assert_eq!(reset_card.form_error_text(), "temporary error");
         reset_card.submit_button().emit_clicked();
         assert!(reset_submitted.borrow().is_none());
+        assert!(reset_card.is_form_notice());
         assert_eq!(reset_card.form_error_text(), notice);
         reset_card.skip_button().emit_clicked();
+        assert!(!reset_card.is_form_notice());
         assert!(reset_declined.get());
         reset_card.resolve(UserInputDisposition::Declined, None);
+        assert!(!reset_card.is_form_notice());
 
         // 4. Single optional field submits on first click without extra confirmation.
         let single_request = UserInputRequest {

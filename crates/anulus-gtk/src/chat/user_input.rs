@@ -1257,6 +1257,8 @@ impl UserInputCard {
 
     fn clear_field_error(&self, field_id: &str) {
         self.blank_optional_confirmed.set(false);
+        self.form_error_box
+            .remove_css_class("chat-user-input-form-notice");
         let target = self
             .fields
             .borrow()
@@ -1274,6 +1276,8 @@ impl UserInputCard {
     }
 
     fn apply_validation_error(&self, error: &UserInputValidationError) {
+        self.form_error_box
+            .remove_css_class("chat-user-input-form-notice");
         let updates: Vec<(gtk4::Label, gtk4::Box, Option<String>)> = self
             .fields
             .borrow()
@@ -1327,6 +1331,8 @@ impl UserInputCard {
                 field_errors: BTreeMap::new(),
                 form_error: Some(text(Key::ChatUserInputConfirmBlankOptional).to_owned()),
             });
+            self.form_error_box
+                .add_css_class("chat-user-input-form-notice");
             return;
         }
         self.blank_optional_confirmed.set(false);
@@ -1341,6 +1347,8 @@ impl UserInputCard {
             return;
         }
         self.blank_optional_confirmed.set(false);
+        self.form_error_box
+            .remove_css_class("chat-user-input-form-notice");
         self.apply_validation_error(&UserInputValidationError::default());
         self.set_submitting(true);
         (self.on_decline)(self.request_id);
@@ -1403,6 +1411,8 @@ impl UserInputCard {
             return;
         }
         self.blank_optional_confirmed.set(false);
+        self.form_error_box
+            .remove_css_class("chat-user-input-form-notice");
         self.set_submitting(false);
         let trimmed = message.trim();
         self.form_error_label.set_text(trimmed);
@@ -1414,6 +1424,8 @@ impl UserInputCard {
             return;
         }
         self.blank_optional_confirmed.set(false);
+        self.form_error_box
+            .remove_css_class("chat-user-input-form-notice");
         self.disposition.set(Some(disposition));
         self.submitting.set(false);
         self.clear_draft_and_secrets();
@@ -1488,6 +1500,14 @@ impl UserInputCard {
         } else {
             String::new()
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_form_notice(&self) -> bool {
+        self.form_error_box.is_visible()
+            && self
+                .form_error_box
+                .has_css_class("chat-user-input-form-notice")
     }
 
     #[cfg(test)]

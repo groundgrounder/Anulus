@@ -1179,6 +1179,12 @@ button.chat-user-input-bool-btn {
   border: 1px solid alpha(@destructive_color, 0.24);
 }
 
+.chat-user-input-form-error.chat-user-input-form-notice {
+  color: @warning_color;
+  background-color: alpha(@warning_color, 0.12);
+  border-color: alpha(@warning_color, 0.34);
+}
+
 /* User message bubble (right-aligned,
 soft rounded) */ .chat-user-row,
 .chat-user-input-actions {

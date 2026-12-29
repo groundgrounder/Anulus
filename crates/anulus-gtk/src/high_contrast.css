@@ -37,7 +37,8 @@
 .markdown-diagram-fallback, .chat-error-banner, .chat-gov-card, .chat-gov-body,
 .chat-subagent-card, .chat-subagent-body, .chat-plan-bar, .chat-plan-body,
 .chat-user-input-card, .chat-user-bubble, .chat-composer-card, .chat-queued-list,
-.chat-exited-bar, .chat-tool-scroll, .file-image-frame, .file-info-card,
+.chat-exited-bar, .chat-tool-scroll, .chat-user-input-form-error,
+.file-image-frame, .file-info-card,
 .settings-env-scroll, .stats-kpi-item + .stats-kpi-item,
 popover.history-popover > contents, popover.chat-control-popover > contents {
   border-color: @borders;
