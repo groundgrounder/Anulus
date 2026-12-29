@@ -5586,7 +5586,10 @@ fn acp_permission_choice_waits_in_auto_approve_and_read_only_and_keeps_acp_outco
 
         // 5. Regular single allow_once tool approval in AutoApprove still auto-allows without regression.
         peer.approval(json!("normal-approval"), "tool-ok");
-        let approval_req = approval(&session, turn);
+        let AgentEvent::ApprovalRequested(approval_req) = next(&session) else {
+            panic!("expected ApprovalRequested");
+        };
+        assert_eq!(approval_req.turn, turn);
         assert_eq!(
             peer.outbound.recv_timeout(WAIT).unwrap(),
             json!({
@@ -5602,6 +5605,7 @@ fn acp_permission_choice_waits_in_auto_approve_and_read_only_and_keeps_acp_outco
                 disposition: ApprovalDisposition::Allowed
             }
         );
+        assert_eq!(session.state(), SessionState::Running);
 
         // 6. Pending permission choice cancelled when turn is cancelled.
         peer.frame(json!({
