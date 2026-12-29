@@ -360,6 +360,12 @@ pub struct HostOverviewInfo {
     pub diagnostics: HashMap<String, String>,
 }
 
+#[derive(Clone, Debug, PartialEq, uniffi::Record)]
+pub struct HostOverviewUpdateInfo {
+    pub revision: u64,
+    pub overview: Option<HostOverviewInfo>,
+}
+
 impl HostOverviewInfo {
     pub(crate) fn from_core(mut value: HostOverview, filter: &RuntimeOutputFilter) -> Self {
         filter.scrub_overview(&mut value);
@@ -550,6 +556,12 @@ pub struct SessionHistoryEntryInfo {
     pub label: Option<String>,
     pub title: String,
     pub model: Option<String>,
+    #[uniffi(default = None)]
+    pub job_id: Option<String>,
+    #[uniffi(default = None)]
+    pub task_id: Option<String>,
+    #[uniffi(default = None)]
+    pub brief_version: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub status: HistorySessionStatusInfo,
@@ -569,6 +581,9 @@ impl SessionHistoryEntryInfo {
             label: value.label.map(|item| filter.text(item)),
             title: filter.text(value.title),
             model: value.model.map(|item| filter.text(item)),
+            job_id: value.job_id.map(|item| filter.text(item)),
+            task_id: value.task_id.map(|item| filter.text(item)),
+            brief_version: value.brief_version.map(|item| filter.text(item)),
             created_at_ms: value.created_at_ms,
             updated_at_ms: value.updated_at_ms,
             status: value.status.into(),

@@ -621,6 +621,16 @@ private final class SlowPollStubStream: SessionEventStream, @unchecked Sendable 
 
     override func initialEvents() -> [HostSessionEventInfo] { [] }
 
+    override func cancelWait() {
+        releaseGate()
+    }
+
+    override func nextEvents() async -> SessionEventBatch {
+        await Task.detached { [self] in
+            self.pollEvents(timeoutMs: 100)
+        }.value
+    }
+
     override func pollEvents(timeoutMs: UInt32) -> SessionEventBatch {
         let firstPoll = polled.withLock { state -> Bool in
             if state { return false }

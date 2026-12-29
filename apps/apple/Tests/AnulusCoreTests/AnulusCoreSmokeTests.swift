@@ -1014,3 +1014,46 @@ private func eventsThroughFinish(_ stream: SessionEventStream) throws -> [HostSe
     }
     throw SmokeFailure.turn
 }
+
+extension AnulusCoreSmokeTests {
+    @Test
+    func supportsIncrementalOverviewDismissAndAsyncEventStream() async throws {
+        let fixture = try HostFixture()
+        let host = try fixture.open()
+        defer { host.closeHost() }
+
+        let first = try host.overviewIfChanged(sinceRevision: nil)
+        #expect(first.overview != nil)
+        let unchanged = try host.overviewIfChanged(sinceRevision: first.revision)
+        #expect(unchanged.revision == first.revision)
+        #expect(unchanged.overview == nil)
+
+        let session = try host.openSession(request: fixture.request)
+        try fixture.waitForState(.ready, host: host, session: session)
+        let changed = try host.overviewIfChanged(sinceRevision: first.revision)
+        #expect(changed.revision > first.revision)
+        #expect(changed.overview != nil)
+        #expect(throws: AnulusFfiError.self) {
+            try host.dismissExitedSession(sessionId: session)
+        }
+
+        let stream = try host.subscribeSessionEvents(sessionId: session)
+        _ = stream.initialEvents()
+        let waiter = Task { await stream.nextEvents() }
+        try await Task.sleep(for: .milliseconds(15))
+        stream.cancelWait()
+        let cancelled = await waiter.value
+        #expect(cancelled.disconnected)
+        stream.closeStream()
+
+        try host.killSession(sessionId: session)
+        try fixture.waitForState(.exited, host: host, session: session)
+        #expect(try !(host.overview().sessions.contains { $0.sessionId == session }))
+        let history = try host.listSessionHistory(workspace: HostFixture.workspace)
+        let entry = try #require(history.first { $0.sessionId == session })
+        #expect(entry.jobId == nil)
+        #expect(entry.taskId == nil)
+        #expect(entry.briefVersion == nil)
+        #expect(entry.status == .exited)
+    }
+}

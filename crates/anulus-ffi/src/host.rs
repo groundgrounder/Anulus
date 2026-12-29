@@ -1,10 +1,11 @@
 use crate::{
     AnulusFfiError, CapabilitiesInfo, EngineCatalogEntryInfo, EngineConfigEntryInfo, EventKindInfo,
-    HostOverviewInfo, ObservabilityInfo, PermissionModeInfo, ProfileConfigEntryInfo,
-    ProtocolKindInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo, RoleInfo,
-    RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream,
-    SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo, UserInputAnswerInput,
-    UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version, settings::load_config,
+    HostOverviewInfo, HostOverviewUpdateInfo, ObservabilityInfo, PermissionModeInfo,
+    ProfileConfigEntryInfo, ProtocolKindInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo,
+    RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo,
+    SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo,
+    UserInputAnswerInput, UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version,
+    settings::load_config,
 };
 use anulus_core::{
     AnulusHost, StackCandidate, StatsReport,
@@ -21,7 +22,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc, Mutex, RwLock, Weak,
+        Arc, Mutex, OnceLock, RwLock, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -281,6 +282,27 @@ impl AnulusHostHandle {
         })
     }
 
+    pub fn overview_if_changed(
+        &self,
+        since_revision: Option<u64>,
+    ) -> Result<HostOverviewUpdateInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .overview_if_changed(since_revision)
+                .map(|update| HostOverviewUpdateInfo {
+                    revision: update.revision,
+                    overview: update
+                        .overview
+                        .map(|overview| HostOverviewInfo::from_core(overview, &open.filter)),
+                })
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn dismiss_exited_session(&self, session_id: String) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.dismiss_exited_session(&session_id))
+    }
+
     pub fn has_active_sessions(&self) -> bool {
         self.with_host(|host| Ok(host.has_active_sessions()))
             .unwrap_or_default()
@@ -494,15 +516,24 @@ impl AnulusHostHandle {
         session_id: String,
     ) -> Result<Arc<SessionEventStream>, AnulusFfiError> {
         let open = self.open_handle()?;
+        let stream_slot: Arc<OnceLock<Weak<SessionEventStream>>> = Arc::new(OnceLock::new());
+        let wake_slot = stream_slot.clone();
+        let wake = Arc::new(move || {
+            if let Some(stream) = wake_slot.get().and_then(Weak::upgrade) {
+                stream.notify();
+            }
+        });
         let (initial, receiver) = open
             .host
-            .subscribe_session_events(&session_id)
+            .subscribe_session_events_with_wake(&session_id, Some(wake))
             .ok_or_else(|| AnulusFfiError::invalid("unknown session_id"))?;
         let stream = Arc::new(SessionEventStream::new(
             initial,
             receiver,
             open.filter.clone(),
         ));
+        let _ = stream_slot.set(Arc::downgrade(&stream));
+        stream.notify();
         {
             let mut streams = self.streams.lock().unwrap_or_else(|e| e.into_inner());
             streams.retain(|stream| stream.strong_count() != 0);

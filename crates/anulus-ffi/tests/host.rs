@@ -2175,3 +2175,137 @@ general = [{{engine = "acp_ask"}}]
 
     host.close_host();
 }
+
+#[test]
+fn ffi_overview_if_changed_dismiss_exited_and_async_stream_work_end_to_end() {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn flag_waker(flag: Arc<AtomicBool>) -> Waker {
+        unsafe fn clone(ptr: *const ()) -> RawWaker {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+            let cloned = arc.clone();
+            std::mem::forget(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake(ptr: *const ()) {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+            arc.store(true, Ordering::Release);
+        }
+        unsafe fn wake_by_ref(ptr: *const ()) {
+            let arc = unsafe { &*(ptr as *const AtomicBool) };
+            arc.store(true, Ordering::Release);
+        }
+        unsafe fn drop_waker(ptr: *const ()) {
+            unsafe { drop(Arc::from_raw(ptr as *const AtomicBool)) };
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+        unsafe { Waker::from_raw(RawWaker::new(Arc::into_raw(flag) as *const (), &VTABLE)) }
+    }
+
+    let fixture = Fixture::new();
+    let host = fixture.host();
+
+    let first = host.overview_if_changed(None).unwrap();
+    assert!(first.overview.is_some());
+    let second = host.overview_if_changed(Some(first.revision)).unwrap();
+    assert_eq!(second.revision, first.revision);
+    assert!(second.overview.is_none());
+
+    let session = host.open_session(Fixture::request()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+    let after_open = host.overview_if_changed(Some(first.revision)).unwrap();
+    assert!(after_open.revision > first.revision);
+    assert!(after_open.overview.is_some());
+    assert!(matches!(
+        host.dismiss_exited_session(session.clone()),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+
+    // Async next_events() wakes immediately when the session emits events through TurnFinished.
+    let stream = host.subscribe_session_events(session.clone()).unwrap();
+    let _ = stream.initial_events();
+    host.submit_turn(session.clone(), "HELLO_ASYNC".into())
+        .unwrap();
+    let mut saw_submitted = false;
+    let mut saw_finished = false;
+    let turn_deadline = Instant::now() + Duration::from_secs(5);
+    while !(saw_submitted && saw_finished) && Instant::now() < turn_deadline {
+        let mut next_fut = Box::pin(stream.next_events());
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = flag_waker(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let batch = match next_fut.as_mut().poll(&mut cx) {
+            Poll::Ready(batch) => batch,
+            Poll::Pending => {
+                while !woken.load(Ordering::Acquire) && Instant::now() < turn_deadline {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                assert!(woken.load(Ordering::Acquire), "next_events waker timed out");
+                match next_fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(batch) => batch,
+                    Poll::Pending => panic!("expected Ready after wake"),
+                }
+            }
+        };
+        assert!(!batch.disconnected);
+        for event in batch.events {
+            if matches!(event, HostSessionEventInfo::TurnSubmitted { .. }) {
+                saw_submitted = true;
+            }
+            if matches!(event, HostSessionEventInfo::TurnFinished { .. }) {
+                saw_finished = true;
+            }
+        }
+    }
+    assert!(saw_submitted);
+    assert!(saw_finished);
+
+    let cancel_woken = Arc::new(AtomicBool::new(false));
+    let cancel_waker = flag_waker(cancel_woken.clone());
+    let mut cancel_cx = Context::from_waker(&cancel_waker);
+    let mut cancel_fut = Box::pin(stream.next_events());
+    // Drain any remaining buffered events before asserting Pending + cancel_wait.
+    while let Poll::Ready(b) = cancel_fut.as_mut().poll(&mut cancel_cx) {
+        assert!(!b.disconnected);
+        cancel_fut = Box::pin(stream.next_events());
+    }
+    let start_cancel = Instant::now();
+    stream.cancel_wait();
+    assert!(cancel_woken.load(Ordering::Acquire));
+    assert!(matches!(
+        cancel_fut.as_mut().poll(&mut cancel_cx),
+        Poll::Ready(SessionEventBatch {
+            disconnected: true,
+            ..
+        })
+    ));
+    assert!(start_cancel.elapsed() < Duration::from_millis(50));
+    stream.close_stream();
+
+    // Clean exit removes session from overview, keeps session_protocol() Exited, and persists history.
+    host.kill_session(session.clone()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Exited);
+    let after_kill = host.overview().unwrap();
+    assert!(
+        !after_kill
+            .sessions
+            .iter()
+            .any(|row| row.session_id == session)
+    );
+    let history = host.list_session_history(None).unwrap();
+    let entry = history
+        .iter()
+        .find(|row| row.session_id == session)
+        .unwrap();
+    assert!(entry.has_transcript);
+    assert_eq!(entry.job_id, None);
+    assert_eq!(entry.task_id, None);
+    assert_eq!(entry.brief_version, None);
+    assert_eq!(entry.status, HistorySessionStatusInfo::Exited);
+    let loaded = host.load_session_transcript(session).unwrap().unwrap();
+    assert!(!parse_transcript_json(loaded).is_empty());
+
+    host.close_host();
+}

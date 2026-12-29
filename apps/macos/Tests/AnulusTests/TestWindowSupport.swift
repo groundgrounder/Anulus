@@ -650,6 +650,7 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     }
     override func confirmDispatch(jobId: String, allow: Bool) throws -> String { "" }
     override func decideApproval(sessionId: String, approvalId: UInt64, decision: ApprovalDecisionInput) throws {}
+    override func dismissExitedSession(sessionId: String) throws {}
     override func pendingUserInputs(sessionId: String) throws -> [UserInputRequestInfo] { [] }
     override func respondUserInput(sessionId: String, id: UInt64, answers: [UserInputAnswerInput]?) throws {}
     override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String { "" }
@@ -662,6 +663,10 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
         throw AnulusFfiError.Operation(message: "stub")
     }
     override func overview() throws -> HostOverviewInfo { AppStore.emptyOverview }
+    override func overviewIfChanged(sinceRevision: UInt64?) throws -> HostOverviewUpdateInfo {
+        let next = (sinceRevision ?? 0) &+ 1
+        return HostOverviewUpdateInfo(revision: max(1, next), overview: try overview())
+    }
     override func probeEngineCatalog(engine: String) throws -> EngineCatalogEntryInfo {
         if let handler = catalogStubLock.withLock({ _probeCatalogHandler }) {
             return try handler(engine)

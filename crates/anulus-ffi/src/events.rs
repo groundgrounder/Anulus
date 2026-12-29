@@ -10,16 +10,17 @@ use anulus_core::{
 };
 use std::{
     collections::VecDeque,
+    future::Future,
+    pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        Arc, Condvar, Mutex,
+        mpsc::{Receiver, TryRecvError},
     },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant},
 };
 
-const BATCH_WINDOW: Duration = Duration::from_millis(32);
-const CLOSE_INTERVAL: Duration = Duration::from_millis(4);
+const BATCH_WINDOW: Duration = Duration::from_millis(8);
 const MAX_BATCH_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -493,10 +494,33 @@ impl EventBuffer {
 }
 
 struct Subscription {
-    receiver: Receiver<HostSessionEvent>,
+    receiver: Option<Receiver<HostSessionEvent>>,
     initial: Vec<HostSessionEventInfo>,
     buffer: EventBuffer,
     disconnected: bool,
+    closed: bool,
+    cancel_wait: bool,
+    wakers: Vec<Waker>,
+}
+
+impl Subscription {
+    fn drain_available(&mut self, filter: &RuntimeOutputFilter) {
+        let Some(receiver) = self.receiver.as_ref() else {
+            self.disconnected = true;
+            return;
+        };
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => self.buffer.handle(event, filter),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.buffer.flush(filter);
+                    self.disconnected = true;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
@@ -507,8 +531,8 @@ pub struct SessionEventBatch {
 
 #[derive(uniffi::Object)]
 pub struct SessionEventStream {
-    subscription: Mutex<Option<Subscription>>,
-    closed: AtomicBool,
+    subscription: Mutex<Subscription>,
+    condvar: Condvar,
     filter: Arc<RuntimeOutputFilter>,
 }
 
@@ -524,27 +548,100 @@ impl SessionEventStream {
         }
         let initial = buffer.ready.drain(..).collect();
         Self {
-            subscription: Mutex::new(Some(Subscription {
-                receiver,
+            subscription: Mutex::new(Subscription {
+                receiver: Some(receiver),
                 initial,
                 buffer,
                 disconnected: false,
-            })),
-            closed: AtomicBool::new(false),
+                closed: false,
+                cancel_wait: false,
+                wakers: Vec::new(),
+            }),
+            condvar: Condvar::new(),
             filter,
         }
+    }
+
+    pub(crate) fn notify(&self) {
+        let wakers = {
+            let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+            self.condvar.notify_all();
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    fn poll_next_batch(&self, cx: &mut Context<'_>) -> Poll<SessionEventBatch> {
+        let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.cancel_wait {
+            return Poll::Ready(SessionEventBatch {
+                events: Vec::new(),
+                disconnected: true,
+            });
+        }
+        state.drain_available(&self.filter);
+        let mut events = Vec::new();
+        let mut batch_bytes = 0;
+        state.buffer.take_batch(&mut events, &mut batch_bytes);
+        if !events.is_empty() {
+            return Poll::Ready(SessionEventBatch {
+                events,
+                disconnected: state.disconnected && state.buffer.ready.is_empty(),
+            });
+        }
+        if state.disconnected {
+            return Poll::Ready(SessionEventBatch {
+                events: Vec::new(),
+                disconnected: true,
+            });
+        }
+        let new_waker = cx.waker();
+        if !state.wakers.iter().any(|waker| waker.will_wake(new_waker)) {
+            state.wakers.push(new_waker.clone());
+        }
+        Poll::Pending
+    }
+}
+
+struct NextEventsFuture<'a> {
+    stream: &'a SessionEventStream,
+}
+
+impl Future for NextEventsFuture<'_> {
+    type Output = SessionEventBatch;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.stream.poll_next_batch(cx)
     }
 }
 
 #[uniffi::export]
 impl SessionEventStream {
     pub fn initial_events(&self) -> Vec<HostSessionEventInfo> {
-        self.subscription
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_mut()
-            .map(|state| std::mem::take(&mut state.initial))
-            .unwrap_or_default()
+        let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return Vec::new();
+        }
+        std::mem::take(&mut state.initial)
+    }
+
+    pub async fn next_events(&self) -> SessionEventBatch {
+        NextEventsFuture { stream: self }.await
+    }
+
+    /// Wake any pending `next_events` / `poll_events` waiters without closing or destroying the subscription.
+    pub fn cancel_wait(&self) {
+        let wakers = {
+            let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+            state.cancel_wait = true;
+            self.condvar.notify_all();
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
     }
 
     pub fn poll_events(&self, timeout_ms: u32) -> SessionEventBatch {
@@ -552,21 +649,19 @@ impl SessionEventStream {
             events: Vec::new(),
             disconnected: true,
         };
-        if self.closed.load(Ordering::Acquire) {
+        let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed || state.cancel_wait {
             return disconnected();
         }
-        let mut subscription = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(state) = subscription.as_mut() else {
-            return disconnected();
-        };
         let mut events = Vec::new();
         let mut batch_bytes = 0;
         let initial_deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
         let mut batch_deadline = None;
         loop {
-            if self.closed.load(Ordering::Acquire) {
+            if state.closed || state.cancel_wait {
                 return disconnected();
             }
+            state.drain_available(&self.filter);
             state.buffer.take_batch(&mut events, &mut batch_bytes);
             if batch_bytes >= MAX_BATCH_BYTES || state.disconnected {
                 break;
@@ -575,21 +670,16 @@ impl SessionEventStream {
                 batch_deadline = Some(Instant::now() + BATCH_WINDOW);
             }
             let now = Instant::now();
-            if batch_deadline.is_some_and(|deadline| now >= deadline) {
+            let target = batch_deadline.unwrap_or(initial_deadline);
+            let remaining = target.saturating_duration_since(now);
+            if remaining.is_zero() {
                 break;
             }
-            let remaining = batch_deadline
-                .unwrap_or(initial_deadline)
-                .saturating_duration_since(now);
-            match state.receiver.recv_timeout(remaining.min(CLOSE_INTERVAL)) {
-                Ok(event) => state.buffer.handle(event, &self.filter),
-                Err(RecvTimeoutError::Disconnected) => {
-                    state.buffer.flush(&self.filter);
-                    state.disconnected = true;
-                }
-                Err(RecvTimeoutError::Timeout) if remaining.is_zero() => break,
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+            let (next, _) = self
+                .condvar
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
         }
         SessionEventBatch {
             events,
@@ -598,11 +688,20 @@ impl SessionEventStream {
     }
 
     pub fn close_stream(&self) {
-        self.closed.store(true, Ordering::Release);
-        self.subscription
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let wakers = {
+            let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
+            state.closed = true;
+            state.receiver = None;
+            state.disconnected = true;
+            state.initial.clear();
+            state.buffer.ready.clear();
+            state.buffer.partial = None;
+            self.condvar.notify_all();
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
     }
 }
 
@@ -689,5 +788,114 @@ mod tests {
         assert!(stream.initial_events().is_empty());
         assert!(stream.poll_events(10).disconnected);
         stream.close_stream();
+    }
+
+    #[test]
+    fn next_events_handles_32_concurrent_pending_futures_without_blocking_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{RawWaker, RawWakerVTable};
+
+        fn noop_waker(counter: Arc<AtomicUsize>) -> Waker {
+            unsafe fn clone(ptr: *const ()) -> RawWaker {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+                let cloned = arc.clone();
+                std::mem::forget(arc);
+                RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+            }
+            unsafe fn wake(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicUsize) };
+                arc.fetch_add(1, Ordering::Release);
+            }
+            unsafe fn wake_by_ref(ptr: *const ()) {
+                let arc = unsafe { &*(ptr as *const AtomicUsize) };
+                arc.fetch_add(1, Ordering::Release);
+            }
+            unsafe fn drop_waker(ptr: *const ()) {
+                unsafe { drop(Arc::from_raw(ptr as *const AtomicUsize)) };
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+            let raw = RawWaker::new(Arc::into_raw(counter) as *const (), &VTABLE);
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        let count = 32;
+        let mut senders = Vec::with_capacity(count);
+        let mut streams = Vec::with_capacity(count);
+        let mut wakes = Vec::with_capacity(count);
+        let mut futs = Vec::with_capacity(count);
+        for _ in 0..count {
+            let (tx, rx) = mpsc::channel();
+            senders.push(tx);
+            streams.push(Arc::new(SessionEventStream::new(
+                Vec::new(),
+                rx,
+                Arc::new(RuntimeOutputFilter::default()),
+            )));
+            wakes.push(Arc::new(AtomicUsize::new(0)));
+        }
+        for stream in &streams {
+            futs.push(Box::pin(stream.next_events()));
+        }
+
+        // Poll all 32 futures on the single current thread — every one returns Poll::Pending without blocking.
+        let poll_start = Instant::now();
+        for (fut, wake_counter) in futs.iter_mut().zip(&wakes) {
+            let waker = noop_waker(wake_counter.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        }
+        assert!(poll_start.elapsed() < Duration::from_millis(50));
+
+        // 1. Push an event to stream 0 and confirm wake + batch delivery in < 50ms.
+        let event_start = Instant::now();
+        senders[0].send(delta(1, 1, "hello-async")).unwrap();
+        streams[0].notify();
+        assert!(wakes[0].load(Ordering::Acquire) >= 1);
+        let waker0 = noop_waker(wakes[0].clone());
+        let mut cx0 = Context::from_waker(&waker0);
+        match futs[0].as_mut().poll(&mut cx0) {
+            Poll::Ready(batch) => {
+                assert!(!batch.disconnected);
+                assert!(matches!(
+                    batch.events.as_slice(),
+                    [HostSessionEventInfo::TextDelta { text, .. }] if text == "hello-async"
+                ));
+            }
+            Poll::Pending => panic!("expected Ready batch after notify"),
+        }
+        assert!(event_start.elapsed() < Duration::from_millis(50));
+
+        // 2. cancel_wait() wakes immediately with disconnected: true while preserving receiver until close_stream().
+        let cancel_start = Instant::now();
+        streams[1].cancel_wait();
+        assert!(wakes[1].load(Ordering::Acquire) >= 1);
+        assert!(streams[1].subscription.lock().unwrap().receiver.is_some());
+        let waker1 = noop_waker(wakes[1].clone());
+        let mut cx1 = Context::from_waker(&waker1);
+        assert!(matches!(
+            futs[1].as_mut().poll(&mut cx1),
+            Poll::Ready(SessionEventBatch { disconnected: true, events }) if events.is_empty()
+        ));
+        assert!(cancel_start.elapsed() < Duration::from_millis(50));
+
+        // 3. close_stream() wakes remaining 30 futures immediately with disconnected: true and clears receiver.
+        let close_start = Instant::now();
+        for stream in &streams[2..] {
+            stream.close_stream();
+        }
+        for ((fut, wake_counter), stream) in
+            futs[2..].iter_mut().zip(&wakes[2..]).zip(&streams[2..])
+        {
+            assert!(wake_counter.load(Ordering::Acquire) >= 1);
+            assert!(stream.subscription.lock().unwrap().receiver.is_none());
+            let waker = noop_waker(wake_counter.clone());
+            let mut cx = Context::from_waker(&waker);
+            assert!(matches!(
+                fut.as_mut().poll(&mut cx),
+                Poll::Ready(SessionEventBatch { disconnected: true, events }) if events.is_empty()
+            ));
+        }
+        assert!(close_start.elapsed() < Duration::from_millis(50));
     }
 }
