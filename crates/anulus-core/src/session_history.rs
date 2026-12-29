@@ -126,6 +126,12 @@ pub struct SessionHistoryEntry {
     pub label: Option<String>,
     pub title: String,
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_version: Option<String>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
     pub status: HistorySessionStatus,
@@ -239,7 +245,12 @@ impl HistoryStore {
         entry.format = FORMAT;
         entry.created_at_ms = now();
         entry.updated_at_ms = entry.created_at_ms;
-        entry.title = title(entry.label.as_deref().unwrap_or(&entry.session_id));
+        let has_preset_title = !entry.title.trim().is_empty();
+        entry.title = if has_preset_title {
+            title(&entry.title)
+        } else {
+            title(entry.label.as_deref().unwrap_or(&entry.session_id))
+        };
         if let Err(error) = write_meta(&directory, &entry) {
             let _ = fs::remove_dir(&directory);
             return Err(error);
@@ -248,7 +259,7 @@ impl HistoryStore {
             entry.session_id.clone(),
             Record {
                 entry,
-                needs_title: true,
+                needs_title: !has_preset_title,
                 transcript_version: 0,
             },
         );
@@ -413,6 +424,31 @@ impl HistoryStore {
             .map_err(operation)
     }
 
+    pub(crate) fn transcript_turn_count(&self, id: &str) -> Result<Option<usize>> {
+        let Some(raw) = self.load_transcript(id)? else {
+            return Ok(None);
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return Ok(Some(usize::MAX));
+        };
+        if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(FORMAT)) {
+            return Ok(Some(usize::MAX));
+        }
+        let Some(entries) = value.get("entries").and_then(serde_json::Value::as_array) else {
+            return Ok(Some(usize::MAX));
+        };
+        let count = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.get("kind").and_then(serde_json::Value::as_str),
+                    Some("user" | "governance")
+                )
+            })
+            .count();
+        Ok(Some(count))
+    }
+
     fn update(
         &self,
         id: &str,
@@ -540,6 +576,446 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn count_submitted_turns(history: &[crate::HostSessionEvent]) -> usize {
+    history
+        .iter()
+        .filter(|event| matches!(event, crate::HostSessionEvent::TurnSubmitted { .. }))
+        .count()
+}
+
+/// Encode session events (or replay entries if no live turns occurred) into the v1 transcript format.
+/// Never serializes `UserInputRequested`/`UserInputResolved` form data or secrets.
+pub(crate) fn encode_session_transcript(
+    history: &[crate::HostSessionEvent],
+    replay: &[anulus_agent::ReplayedEntry],
+    clean_exit: bool,
+) -> Option<String> {
+    use crate::{HostSessionEvent, TurnOrigin};
+    use anulus_agent::{AgentEvent, ApprovalDisposition, ReplayedEntryKind, TurnStatus};
+    use serde_json::{Map, Value, json};
+
+    struct DraftTool {
+        item_id: u64,
+        title: Option<String>,
+        kind: Option<String>,
+        status: Option<String>,
+        output: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct DraftAssistant {
+        text: String,
+        thoughts: Vec<String>,
+        tools: Vec<DraftTool>,
+        approvals: Vec<(String, ApprovalDisposition)>,
+        status: Option<TurnStatus>,
+        model: Option<String>,
+        usage: Option<anulus_agent::TurnUsage>,
+    }
+
+    impl DraftAssistant {
+        fn has_content(&self) -> bool {
+            !self.text.trim().is_empty()
+                || !self.thoughts.is_empty()
+                || !self.tools.is_empty()
+                || !self.approvals.is_empty()
+        }
+
+        fn into_value(self, fallback_status: TurnStatus) -> Value {
+            let mut obj = Map::new();
+            obj.insert("kind".into(), Value::String("assistant".into()));
+            obj.insert("text".into(), Value::String(self.text));
+            obj.insert(
+                "thoughts".into(),
+                Value::Array(self.thoughts.into_iter().map(Value::String).collect()),
+            );
+            obj.insert(
+                "tools".into(),
+                Value::Array(
+                    self.tools
+                        .into_iter()
+                        .map(|tool| {
+                            json!({
+                                "title": tool.title,
+                                "kind": tool.kind,
+                                "status": tool.status,
+                                "output": tool.output,
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            obj.insert(
+                "approvals".into(),
+                Value::Array(
+                    self.approvals
+                        .into_iter()
+                        .map(|(title, disposition)| {
+                            json!({
+                                "title": title,
+                                "disposition": match disposition {
+                                    ApprovalDisposition::Allowed => "allowed",
+                                    ApprovalDisposition::Denied => "denied",
+                                    ApprovalDisposition::Cancelled => "cancelled",
+                                    ApprovalDisposition::Expired => "expired",
+                                },
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            let status = self.status.unwrap_or(fallback_status);
+            obj.insert(
+                "status".into(),
+                Value::String(
+                    match status {
+                        TurnStatus::Completed => "completed",
+                        TurnStatus::Cancelled => "cancelled",
+                        TurnStatus::Failed => "failed",
+                    }
+                    .into(),
+                ),
+            );
+            if let Some(model) = self.model {
+                obj.insert("model".into(), Value::String(model));
+            }
+            if let Some(usage) = self.usage {
+                let mut u = Map::new();
+                if let Some(v) = usage.input {
+                    u.insert("input".into(), json!(v));
+                }
+                if let Some(v) = usage.output {
+                    u.insert("output".into(), json!(v));
+                }
+                if let Some(v) = usage.total {
+                    u.insert("total".into(), json!(v));
+                }
+                if let Some(cost) = usage.cost
+                    && cost.amount.is_finite()
+                {
+                    u.insert(
+                        "cost".into(),
+                        json!({"amount": cost.amount, "currency": cost.currency}),
+                    );
+                }
+                if !u.is_empty() {
+                    obj.insert("usage".into(), Value::Object(u));
+                }
+            }
+            Value::Object(obj)
+        }
+    }
+
+    let fallback_status = if clean_exit {
+        TurnStatus::Completed
+    } else {
+        TurnStatus::Failed
+    };
+    let mut entries: Vec<Value> = Vec::new();
+    let mut current: Option<DraftAssistant> = None;
+    let mut pending_approvals: BTreeMap<u64, String> = BTreeMap::new();
+    let mut saw_live_turn = false;
+    let flush = |entries: &mut Vec<Value>, slot: &mut Option<DraftAssistant>, status| {
+        if let Some(assistant) = slot.take()
+            && assistant.has_content()
+        {
+            entries.push(assistant.into_value(status));
+        }
+    };
+
+    for event in history {
+        match event {
+            HostSessionEvent::TurnSubmitted { text, origin, .. } => {
+                saw_live_turn = true;
+                flush(&mut entries, &mut current, fallback_status);
+                pending_approvals.clear();
+                match origin {
+                    TurnOrigin::User => entries.push(json!({"kind": "user", "text": text})),
+                    TurnOrigin::Dispatch | TurnOrigin::Receipt | TurnOrigin::Reply => {
+                        let origin_wire = match origin {
+                            TurnOrigin::Dispatch => "dispatch",
+                            TurnOrigin::Receipt => "receipt",
+                            TurnOrigin::Reply => "reply",
+                            TurnOrigin::User => "user",
+                        };
+                        entries.push(
+                            json!({"kind": "governance", "origin": origin_wire, "text": text}),
+                        );
+                    }
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::TurnStarted { .. }) => {
+                flush(&mut entries, &mut current, fallback_status);
+                current = Some(DraftAssistant::default());
+            }
+            HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) => {
+                if !text.is_empty() {
+                    current
+                        .get_or_insert_with(DraftAssistant::default)
+                        .text
+                        .push_str(text);
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::ThoughtDelta { text, .. }) => {
+                if !text.trim().is_empty() {
+                    let slot = current.get_or_insert_with(DraftAssistant::default);
+                    if let Some(last) = slot.thoughts.last_mut() {
+                        last.push_str(text);
+                    } else {
+                        slot.thoughts.push(text.clone());
+                    }
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::ToolUpdated(update)) => {
+                let slot = current.get_or_insert_with(DraftAssistant::default);
+                let output = (!update.content.is_empty()).then(|| update.content.join("\n"));
+                if let Some(existing) = slot
+                    .tools
+                    .iter_mut()
+                    .find(|tool| tool.item_id == update.item.0)
+                {
+                    if update.title.is_some() {
+                        existing.title.clone_from(&update.title);
+                    }
+                    if update.kind.is_some() {
+                        existing.kind.clone_from(&update.kind);
+                    }
+                    if update.status.is_some() {
+                        existing.status.clone_from(&update.status);
+                    }
+                    if output.is_some() {
+                        existing.output = output;
+                    }
+                } else {
+                    slot.tools.push(DraftTool {
+                        item_id: update.item.0,
+                        title: update.title.clone(),
+                        kind: update.kind.clone(),
+                        status: update.status.clone(),
+                        output,
+                    });
+                }
+            }
+            HostSessionEvent::Agent(AgentEvent::ApprovalRequested(request)) => {
+                pending_approvals.insert(
+                    request.id.0,
+                    request
+                        .title
+                        .clone()
+                        .unwrap_or_else(|| "Approval request".into()),
+                );
+            }
+            HostSessionEvent::Agent(AgentEvent::ApprovalResolved { id, disposition }) => {
+                let title = pending_approvals
+                    .remove(&id.0)
+                    .unwrap_or_else(|| "Approval request".into());
+                current
+                    .get_or_insert_with(DraftAssistant::default)
+                    .approvals
+                    .push((title, *disposition));
+            }
+            HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                status,
+                usage,
+                resolved_model,
+                ..
+            }) => {
+                let slot = current.get_or_insert_with(DraftAssistant::default);
+                slot.status = Some(*status);
+                if let Some(model) = resolved_model {
+                    slot.model = Some(model.0.clone());
+                }
+                if usage.is_some() {
+                    slot.usage.clone_from(usage);
+                }
+                flush(&mut entries, &mut current, *status);
+            }
+            _ => {}
+        }
+    }
+    flush(&mut entries, &mut current, fallback_status);
+
+    if entries.is_empty() && !saw_live_turn && !replay.is_empty() {
+        for item in replay {
+            match item.kind {
+                ReplayedEntryKind::UserMessage => {
+                    flush(&mut entries, &mut current, TurnStatus::Completed);
+                    if let Some(text) = item.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                        entries.push(json!({"kind": "user", "text": text}));
+                    }
+                }
+                ReplayedEntryKind::AgentMessage => {
+                    if let Some(text) = item.text.as_deref().filter(|t| !t.is_empty()) {
+                        current
+                            .get_or_insert_with(DraftAssistant::default)
+                            .text
+                            .push_str(text);
+                    }
+                }
+                ReplayedEntryKind::AgentThought => {
+                    if let Some(text) = item.text.as_deref().filter(|t| !t.trim().is_empty()) {
+                        current
+                            .get_or_insert_with(DraftAssistant::default)
+                            .thoughts
+                            .push(text.to_owned());
+                    }
+                }
+                ReplayedEntryKind::Tool => {
+                    let output = (!item.content.is_empty()).then(|| item.content.join("\n"));
+                    current
+                        .get_or_insert_with(DraftAssistant::default)
+                        .tools
+                        .push(DraftTool {
+                            item_id: 0,
+                            title: item.title.clone(),
+                            kind: item.tool_kind.clone(),
+                            status: item.status.clone(),
+                            output,
+                        });
+                }
+            }
+        }
+        flush(&mut entries, &mut current, TurnStatus::Completed);
+    }
+
+    (!entries.is_empty()).then(|| json!({"version": FORMAT, "entries": entries}).to_string())
+}
+
+/// Lazily reconstruct lightweight session events from a persisted v1 transcript without caching them in memory.
+pub(crate) fn decode_transcript_events(
+    raw: &str,
+    exit: Option<&crate::SessionExit>,
+) -> Vec<crate::HostSessionEvent> {
+    use crate::{HostSessionEvent, TurnOrigin};
+    use anulus_agent::{AgentEvent, ExitOutcome, ItemId, ModelId, ToolUpdate, TurnId, TurnStatus};
+    use serde_json::Value;
+
+    let mut events = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(raw)
+        && value.get("version").and_then(Value::as_u64) == Some(u64::from(FORMAT))
+        && let Some(entries) = value.get("entries").and_then(Value::as_array)
+    {
+        let mut turn_serial: u64 = 0;
+        let mut item_serial: u64 = 0;
+        for entry in entries {
+            match entry.get("kind").and_then(Value::as_str) {
+                Some("user") => {
+                    if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                        turn_serial += 1;
+                        events.push(HostSessionEvent::TurnSubmitted {
+                            turn: TurnId(turn_serial),
+                            text: text.to_owned(),
+                            origin: TurnOrigin::User,
+                        });
+                    }
+                }
+                Some("governance") => {
+                    if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                        turn_serial += 1;
+                        let origin = match entry.get("origin").and_then(Value::as_str) {
+                            Some("dispatch") => TurnOrigin::Dispatch,
+                            Some("receipt") => TurnOrigin::Receipt,
+                            Some("reply") => TurnOrigin::Reply,
+                            _ => TurnOrigin::User,
+                        };
+                        events.push(HostSessionEvent::TurnSubmitted {
+                            turn: TurnId(turn_serial),
+                            text: text.to_owned(),
+                            origin,
+                        });
+                    }
+                }
+                Some("assistant") => {
+                    if turn_serial == 0 {
+                        turn_serial = 1;
+                    }
+                    let turn = TurnId(turn_serial);
+                    events.push(HostSessionEvent::Agent(AgentEvent::TurnStarted { turn }));
+                    if let Some(thoughts) = entry.get("thoughts").and_then(Value::as_array) {
+                        for thought in thoughts.iter().filter_map(Value::as_str) {
+                            if !thought.is_empty() {
+                                item_serial += 1;
+                                events.push(HostSessionEvent::Agent(AgentEvent::ThoughtDelta {
+                                    turn,
+                                    item: ItemId(item_serial),
+                                    text: thought.to_owned(),
+                                }));
+                            }
+                        }
+                    }
+                    if let Some(tools) = entry.get("tools").and_then(Value::as_array) {
+                        for tool in tools {
+                            item_serial += 1;
+                            let content = tool
+                                .get("output")
+                                .and_then(Value::as_str)
+                                .filter(|text| !text.is_empty())
+                                .map(|text| vec![text.to_owned()])
+                                .unwrap_or_default();
+                            events.push(HostSessionEvent::Agent(AgentEvent::ToolUpdated(
+                                ToolUpdate {
+                                    turn,
+                                    item: ItemId(item_serial),
+                                    kind: tool
+                                        .get("kind")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    title: tool
+                                        .get("title")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    status: tool
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned),
+                                    structured_content: Vec::new(),
+                                    content,
+                                    subagent: None,
+                                },
+                            )));
+                        }
+                    }
+                    if let Some(text) = entry.get("text").and_then(Value::as_str)
+                        && !text.is_empty()
+                    {
+                        item_serial += 1;
+                        events.push(HostSessionEvent::Agent(AgentEvent::TextDelta {
+                            turn,
+                            item: ItemId(item_serial),
+                            text: text.to_owned(),
+                        }));
+                    }
+                    let status = match entry.get("status").and_then(Value::as_str) {
+                        Some("cancelled") => TurnStatus::Cancelled,
+                        Some("failed") => TurnStatus::Failed,
+                        _ => TurnStatus::Completed,
+                    };
+                    let resolved_model = entry
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(|m| ModelId(m.to_owned()));
+                    events.push(HostSessionEvent::Agent(AgentEvent::TurnFinished {
+                        turn,
+                        status,
+                        usage: None,
+                        resolved_model,
+                    }));
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(exit) = exit {
+        events.push(HostSessionEvent::Agent(AgentEvent::Exited(ExitOutcome {
+            code: exit.exit_code,
+            signal: exit.signal,
+            requested: true,
+            group_reaped: true,
+        })));
+    }
+    events
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -557,6 +1033,9 @@ mod tests {
             label: Some("Local session".into()),
             title: String::new(),
             model: None,
+            job_id: None,
+            task_id: None,
+            brief_version: None,
             created_at_ms: 0,
             updated_at_ms: 0,
             status: HistorySessionStatus::Running,

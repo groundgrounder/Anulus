@@ -629,7 +629,9 @@ impl State {
         }
         let stored = self.jobs.get_mut(id).expect("job exists");
         stored.phase = Phase::Complete;
+        stored.read_only_snapshot = None;
         stored.result = Some(result.clone());
+        self.record_completed_job(id);
         let completion = PendingCompletion {
             result,
             notify_caller,
@@ -669,12 +671,16 @@ impl State {
                     .map(|delivery| delivery.observed.clone())
                     .unwrap_or_default();
                 stored.phase = Phase::Complete;
+                stored.read_only_snapshot = None;
                 stored.result = Some(parent_result);
+                self.record_completed_job(&parent.id);
             }
         }
         let stored = self.jobs.get_mut(id).expect("job exists");
         stored.phase = Phase::Complete;
+        stored.read_only_snapshot = None;
         stored.result = Some(result.clone());
+        self.record_completed_job(id);
 
         let batch_only = job
             .batch
@@ -694,6 +700,7 @@ impl State {
             self.notify_outcome(&job, &result);
         }
         self.notify_batches();
+        self.prune_completed_records();
     }
 
     pub(super) fn notify_batches(&mut self) {
@@ -770,8 +777,10 @@ impl State {
             };
             if self.notify_with_receipts(&key.0, message.clone(), receipts.clone()) {
                 self.batches.get_mut(&key).unwrap().notified = true;
+                self.record_completed_batch(key);
             } else if self.caller_closed(&key.0) && is_receipt_caller {
                 self.batches.get_mut(&key).unwrap().notified = true;
+                self.record_completed_batch(key);
                 self.retain_receipts(Ok(receipts));
             }
         }
@@ -802,11 +811,15 @@ impl State {
             self.pending_auto_verify.remove(&child_id);
             let child = self.jobs[&child_id].clone();
             if child.phase == Phase::Verifying {
-                self.jobs.get_mut(&child_id).unwrap().phase = Phase::Complete;
+                let stored = self.jobs.get_mut(&child_id).unwrap();
+                stored.phase = Phase::Complete;
+                stored.read_only_snapshot = None;
+                self.record_completed_job(&child_id);
             } else {
                 self.abort_child(&child, "aborted because parent L2_HANDOFF session ended");
             }
         }
+        self.prune_completed_records();
     }
 
     fn abort_child(&mut self, child: &Job, summary: &str) {
@@ -825,7 +838,9 @@ impl State {
         aborted.observed = observed.clone();
         let stored = self.jobs.get_mut(&child.id).unwrap();
         stored.phase = Phase::Complete;
+        stored.read_only_snapshot = None;
         stored.result = Some(aborted);
+        self.record_completed_job(&child.id);
         if let Ok(mut event) = self.job_event(child, EventKind::Aborted, Some(observed)) {
             event.reason_code = Some(ReasonCode::EnvIssue);
             event.summary = Some(summary.into());
@@ -836,6 +851,7 @@ impl State {
                 self.diagnostics.insert(child.id.clone(), error.to_string());
             }
         }
+        self.prune_completed_records();
     }
 
     fn notify_outcome(&mut self, job: &Job, result: &JobResult) -> bool {

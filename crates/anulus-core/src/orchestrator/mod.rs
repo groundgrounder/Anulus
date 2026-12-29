@@ -11,7 +11,8 @@ mod receipts;
 mod status;
 mod structured;
 pub use overview::{
-    BatchOverview, HostOverview, PendingDispatch, SessionOverview, TaskOverview, WorkspaceOverview,
+    BatchOverview, HostOverview, HostOverviewUpdate, PendingDispatch, SessionOverview,
+    TaskOverview, WorkspaceOverview,
 };
 pub use receipts::UndeliveredReceipt;
 use receipts::{AckReceipt, ReceiptCaller, ReceiptStore};
@@ -49,15 +50,19 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime},
 };
 
 const TICK: Duration = Duration::from_millis(25);
+const SUPERVISOR_IDLE_TICK: Duration = Duration::from_millis(250);
 const EXIT_ATTEMPTS: u8 = 3;
 pub(crate) const MAX_EXITED_SESSIONS: usize = 64;
+pub(crate) const MAX_COMPLETED_JOBS: usize = 256;
+pub(crate) const MAX_COMPLETED_BATCHES: usize = 128;
+pub(crate) const MAX_EPHEMERAL_SESSION_TOKENS: usize = 256;
 
 #[derive(Clone)]
 pub struct HostOptions {
@@ -164,16 +169,122 @@ impl HostError {
 
 type Result<T> = std::result::Result<T, HostError>;
 
+#[derive(Default)]
+struct SessionTokenStore {
+    /// Eviction order for session tokens (oldest first).
+    order: VecDeque<String>,
+    /// Map from `session_id` to raw `ANULUS_SESSION_TOKEN`.
+    tokens: BTreeMap<String, String>,
+    /// Exact and JSON-escaped variants of all currently retained session tokens.
+    values: BTreeSet<String>,
+}
+
+impl SessionTokenStore {
+    fn insert(&mut self, session_id: &str, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        let changed = self
+            .tokens
+            .insert(session_id.to_owned(), token.to_owned())
+            .as_deref()
+            != Some(token);
+        if changed {
+            self.order.retain(|existing| existing != session_id);
+            self.order.push_back(session_id.to_owned());
+            remember_secret(&mut self.values, token);
+        }
+        changed
+    }
+
+    fn prune(&mut self, protected: &BTreeSet<String>) -> bool {
+        let mut unprotected_count = self
+            .order
+            .iter()
+            .filter(|id| !protected.contains(id.as_str()))
+            .count();
+        if unprotected_count <= MAX_EPHEMERAL_SESSION_TOKENS {
+            return false;
+        }
+        let mut kept = VecDeque::with_capacity(self.order.len());
+        let mut removed_any = false;
+        while let Some(id) = self.order.pop_front() {
+            if !protected.contains(id.as_str()) && unprotected_count > MAX_EPHEMERAL_SESSION_TOKENS
+            {
+                self.tokens.remove(&id);
+                unprotected_count -= 1;
+                removed_any = true;
+            } else {
+                kept.push_back(id);
+            }
+        }
+        self.order = kept;
+        if removed_any {
+            let mut values = BTreeSet::new();
+            for token in self.tokens.values() {
+                remember_secret(&mut values, token);
+            }
+            self.values = values;
+        }
+        removed_any
+    }
+}
+
 /// Redacts values a local UI must not return from its runtime APIs.
 #[derive(Default)]
 pub struct RuntimeOutputFilter {
-    secrets: RwLock<BTreeSet<String>>,
+    /// Permanent configuration, environment, and user-entered secrets.
+    pub(super) secrets: RwLock<BTreeSet<String>>,
+    /// Bounded ephemeral per-session `ANULUS_SESSION_TOKEN` store.
+    session_tokens: RwLock<SessionTokenStore>,
+    version: AtomicU64,
 }
 
 impl RuntimeOutputFilter {
+    pub(crate) fn version(&self) -> u64 {
+        self.version.load(Ordering::Acquire)
+    }
+
+    fn bump_version(&self) {
+        self.version.fetch_add(1, Ordering::Release);
+    }
+
+    fn has_any_secrets(&self) -> bool {
+        !self.secrets.read().unwrap().is_empty()
+            || !self.session_tokens.read().unwrap().values.is_empty()
+    }
+
+    fn remember_session_token(&self, session_id: &str, token: &str, protected: &BTreeSet<String>) {
+        let changed = {
+            let mut store = self.session_tokens.write().unwrap();
+            let inserted = store.insert(session_id, token);
+            let pruned = store.prune(protected);
+            inserted || pruned
+        };
+        if changed {
+            self.bump_version();
+        }
+    }
+
+    fn prune_session_tokens(&self, protected: &BTreeSet<String>) {
+        if self.session_tokens.write().unwrap().prune(protected) {
+            self.bump_version();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_token_count(&self) -> usize {
+        self.session_tokens.read().unwrap().tokens.len()
+    }
+
     fn remember_user_input(&self, value: &str) {
         if rememberable_user_secret(value) {
-            remember_secret(&mut self.secrets.write().unwrap(), value);
+            let mut secrets = self.secrets.write().unwrap();
+            let before = secrets.len();
+            remember_secret(&mut secrets, value);
+            if secrets.len() != before {
+                self.bump_version();
+            }
         }
     }
 
@@ -184,17 +295,25 @@ impl RuntimeOutputFilter {
             .flat_map(|engine| &engine.protocol_env);
         let proxies = config.proxy.profiles.values().flat_map(|proxy| &proxy.env);
         let mut secrets = self.secrets.write().unwrap();
+        let before = secrets.len();
         for (name, value) in configured.chain(proxies) {
             remember_env_value(&mut secrets, name, value);
+        }
+        if secrets.len() != before {
+            self.bump_version();
         }
     }
 
     fn remember_environment(&self, environment: impl IntoIterator<Item = (OsString, OsString)>) {
         let mut secrets = self.secrets.write().unwrap();
+        let before = secrets.len();
         for (name, value) in environment {
             if let (Some(name), Some(value)) = (name.to_str(), value.to_str()) {
                 remember_env_value(&mut secrets, name, value);
             }
+        }
+        if secrets.len() != before {
+            self.bump_version();
         }
     }
 
@@ -250,7 +369,7 @@ impl RuntimeOutputFilter {
 
     pub(crate) fn scrub_json(&self, text: &str) -> Result<String> {
         let invalid = |error| HostError::invalid(format!("invalid transcript JSON: {error}"));
-        if self.secrets.read().unwrap().is_empty() {
+        if !self.has_any_secrets() {
             serde_json::from_str::<serde::de::IgnoredAny>(text).map_err(invalid)?;
             return Ok(text.into());
         }
@@ -263,7 +382,7 @@ impl RuntimeOutputFilter {
     }
 
     pub fn scrub_json_lossy(&self, text: String) -> String {
-        if self.secrets.read().unwrap().is_empty() {
+        if !self.has_any_secrets() {
             return text;
         }
         match serde_json::from_str::<Value>(&text) {
@@ -409,6 +528,9 @@ impl RuntimeOutputFilter {
             &mut entry.external_session_id,
             &mut entry.label,
             &mut entry.model,
+            &mut entry.job_id,
+            &mut entry.task_id,
+            &mut entry.brief_version,
         ]
         .into_iter()
         .flatten()
@@ -484,12 +606,14 @@ impl RuntimeOutputFilter {
     /// Take a safe prefix, retaining an incomplete credential until the next delta.
     pub fn take_text(&self, text: &mut String, finished: bool) -> String {
         let secrets = self.secrets.read().unwrap();
-        if secrets.is_empty() {
+        let tokens = self.session_tokens.read().unwrap();
+        if secrets.is_empty() && tokens.values.is_empty() {
             return std::mem::take(text);
         }
+        let all_secrets = || secrets.iter().chain(tokens.values.iter());
         let mut safe_end = text.len();
         if !finished {
-            let max_len = secrets.iter().map(String::len).max().unwrap_or(0);
+            let max_len = all_secrets().map(String::len).max().unwrap_or(0);
             safe_end = text
                 .char_indices()
                 .rev()
@@ -497,8 +621,7 @@ impl RuntimeOutputFilter {
                 .take_while(|index| text.len() - index < max_len)
                 .filter(|&index| {
                     let suffix = &text[index..];
-                    secrets
-                        .iter()
+                    all_secrets()
                         .any(|secret| secret.len() > suffix.len() && secret.starts_with(suffix))
                 })
                 .last()
@@ -508,8 +631,7 @@ impl RuntimeOutputFilter {
         let mut consumed = 0;
         while consumed < safe_end {
             let remaining = &text[consumed..];
-            let next = secrets
-                .iter()
+            let next = all_secrets()
                 .filter_map(|secret| remaining.find(secret).map(|start| (start, secret.len())))
                 .filter(|(start, _)| consumed + start < safe_end)
                 .min_by_key(|(start, len)| (*start, std::cmp::Reverse(*len)));
@@ -820,16 +942,20 @@ impl AnulusHost {
             closing_rollbacks: BTreeMap::new(),
             exited: BTreeMap::new(),
             exited_order: VecDeque::new(),
+            killed_sessions: BTreeSet::new(),
             final_observed: BTreeMap::new(),
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
+            completed_batch_order: VecDeque::new(),
             receipt_callers: BTreeMap::new(),
             receipts,
             diagnostics: initial_diagnostics,
             ledger_cache: Arc::default(),
             plan_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),
+            overview_snapshot: None,
         }));
         let weak = Arc::downgrade(&state);
         let bus = Bus::start(registry, move |identity, tool, args| {
@@ -845,13 +971,12 @@ impl AnulusHost {
             .name("anulus-supervisor".into())
             .spawn(move || {
                 while !stop_signal.load(Ordering::Acquire) {
-                    let (rollbacks, path_env) = {
+                    let (rollbacks, path_env, idle) = {
                         let mut state = managed.lock().unwrap();
                         state.tick();
-                        (
-                            std::mem::take(&mut state.checkout_rollbacks),
-                            state.options.path_env.clone(),
-                        )
+                        let rollbacks = std::mem::take(&mut state.checkout_rollbacks);
+                        let idle = rollbacks.is_empty() && !state.has_pending_supervisor_work();
+                        (rollbacks, state.options.path_env.clone(), idle)
                     };
                     if !rollbacks.is_empty() {
                         let mut completed = Vec::with_capacity(rollbacks.len());
@@ -864,7 +989,7 @@ impl AnulusHost {
                             state.finish_rollback(pending);
                         }
                     }
-                    thread::park_timeout(TICK);
+                    thread::park_timeout(if idle { SUPERVISOR_IDLE_TICK } else { TICK });
                 }
             })
             .map_err(HostError::operation)?;
@@ -954,8 +1079,9 @@ impl AnulusHost {
             .ok_or_else(|| HostError::invalid("session history is disabled"))?
             .update_title(session_id, &filter.text(title.into()))?;
         filter.scrub_history(&mut entry);
-        if let Some((overview, _)) = self.state.lock().unwrap().exited.get_mut(session_id) {
-            overview.title = overview::history_title(&entry, &filter);
+        let updated_title = overview::history_title(&entry, &filter);
+        if let Some(exited) = self.state.lock().unwrap().exited.get_mut(session_id) {
+            exited.overview.title = updated_title;
         }
         Ok(entry)
     }
@@ -1053,6 +1179,8 @@ impl AnulusHost {
         if history_id.is_some() {
             state.exited.remove(&id);
             state.exited_order.retain(|old| old != &id);
+            state.diagnostics.remove(&id);
+            state.killed_sessions.remove(&id);
         }
         state.activate_protocol(&id);
         Ok(id)
@@ -1199,14 +1327,63 @@ impl AnulusHost {
         Vec<HostSessionEvent>,
         std::sync::mpsc::Receiver<HostSessionEvent>,
     )> {
-        let state = self.state.lock().unwrap();
-        if let Some(session) = state.protocols.get(session_id) {
-            return Some(session.subscribe());
+        self.subscribe_session_events_with_wake(session_id, None)
+    }
+
+    pub fn subscribe_session_events_with_wake(
+        &self,
+        session_id: &str,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<(
+        Vec<HostSessionEvent>,
+        std::sync::mpsc::Receiver<HostSessionEvent>,
+    )> {
+        let fallback_exit = {
+            let state = self.state.lock().unwrap();
+            if let Some(session) = state.protocols.get(session_id) {
+                return Some(session.subscribe_with_wake(wake));
+            }
+            let entry = state.exited.get(session_id)?;
+            if !entry.events.is_empty() || !entry.clean_exit {
+                let (_, receiver) = std::sync::mpsc::channel();
+                return Some((entry.events.clone(), receiver));
+            }
+            entry.overview.protocol.exit.clone()
+        };
+        let events = self
+            .history
+            .as_ref()
+            .and_then(|history| history.load_transcript(session_id).ok().flatten())
+            .and_then(|json| self.runtime_output_filter().scrub_json(&json).ok())
+            .map(|json| {
+                crate::session_history::decode_transcript_events(&json, fallback_exit.as_ref())
+            })
+            .unwrap_or_default();
+        let (_, receiver) = std::sync::mpsc::channel();
+        Some((events, receiver))
+    }
+
+    /// Dismiss a retained exited session (and any associated session diagnostic) from host overview memory.
+    pub fn dismiss_exited_session(&self, session_id: &str) -> Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if state.protocols.contains_key(session_id)
+            || state.closing_rollbacks.contains_key(session_id)
+        {
+            return Err(HostError::invalid("session is still active"));
         }
-        state.exited.get(session_id).map(|(_, history)| {
-            let (_, receiver) = std::sync::mpsc::channel();
-            (history.clone(), receiver)
-        })
+        let removed_exited = state.exited.remove(session_id).is_some();
+        if removed_exited {
+            state.exited_order.retain(|old| old != session_id);
+        }
+        let removed_diag = state.diagnostics.remove(session_id).is_some();
+        state.killed_sessions.remove(session_id);
+        if !removed_exited && !removed_diag {
+            return Err(HostError::invalid("unknown exited session"));
+        }
+        state.prune_completed_records();
+        let protected = state.protected_token_sessions();
+        state.output_filter.prune_session_tokens(&protected);
+        Ok(())
     }
 
     pub fn confirm_dispatch(&self, job_id: &str, allow: bool) -> Result<Value> {
@@ -1261,8 +1438,15 @@ impl Drop for AnulusHost {
         }
         let mut orphaned = Vec::new();
         let mut final_observed = BTreeMap::new();
+        let mut dropped_history = Vec::new();
         for (id, session) in protocols {
-            let (_, observed, receipts) = session.join_with_final_state();
+            let replay = session.replayed_entries();
+            let (history, observed, receipts) = session.join_with_final_state();
+            let exit = history.iter().rev().find_map(|event| match event {
+                HostSessionEvent::Agent(anulus_agent::AgentEvent::Exited(exit)) => Some(*exit),
+                _ => None,
+            });
+            dropped_history.push((id.clone(), history, replay, exit));
             final_observed.insert(id, observed);
             orphaned.extend(receipts);
         }
@@ -1285,6 +1469,22 @@ impl Drop for AnulusHost {
                 state.finalize_job(&id, completion);
             }
             state.notify_batches();
+            for (id, history, replay, exit) in dropped_history {
+                let job_result = state
+                    .sessions
+                    .get(&id)
+                    .and_then(|session| session.job_id.as_deref())
+                    .and_then(|job_id| state.jobs.get(job_id))
+                    .and_then(|job| job.result.as_ref());
+                let clean_exit = if state.diagnostics.contains_key(&id) {
+                    false
+                } else if let Some(result) = job_result {
+                    result.aborted || !result.missing_outcome
+                } else {
+                    exit.is_some_and(|outcome| outcome.requested || outcome.code == Some(0))
+                };
+                state.persist_exit_history(&id, clean_exit, &history, &replay, true);
+            }
             let _ = state.receipts.flush_now();
             (
                 std::mem::take(&mut state.checkout_rollbacks),
@@ -1417,10 +1617,21 @@ struct PendingRollback {
     session_id: String,
     overview: SessionOverview,
     history: Vec<HostSessionEvent>,
+    replay: Vec<anulus_agent::ReplayedEntry>,
     created: git::WorktreeCreation,
 }
 
-type ExitedSession = (SessionOverview, Vec<HostSessionEvent>);
+pub(super) struct ExitedSessionEntry {
+    pub(super) overview: SessionOverview,
+    pub(super) events: Vec<HostSessionEvent>,
+    pub(super) clean_exit: bool,
+}
+
+struct OverviewSnapshot {
+    revision: u64,
+    filter_version: u64,
+    overview: HostOverview,
+}
 
 struct State {
     config: Config,
@@ -1444,18 +1655,22 @@ struct State {
     waiting_handoff_turns: BTreeMap<String, structured::SessionFeedback>,
     sessions: BTreeMap<String, Session>,
     closing_rollbacks: BTreeMap<String, SessionOverview>,
-    exited: BTreeMap<String, ExitedSession>,
+    exited: BTreeMap<String, ExitedSessionEntry>,
     exited_order: VecDeque<String>,
+    killed_sessions: BTreeSet<String>,
     final_observed: BTreeMap<String, Observability>,
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
+    completed_job_order: VecDeque<String>,
     batches: BTreeMap<(String, String), Batch>,
+    completed_batch_order: VecDeque<(String, String)>,
     receipt_callers: BTreeMap<String, ReceiptCaller>,
     receipts: ReceiptStore,
     diagnostics: BTreeMap<String, String>,
     ledger_cache: Arc<Mutex<status::LedgerCache>>,
     plan_cache: Arc<Mutex<status::PlanCache>>,
     checkout_rollbacks: Vec<PendingRollback>,
+    overview_snapshot: Option<OverviewSnapshot>,
 }
 
 impl State {
@@ -1519,11 +1734,10 @@ impl State {
         })?;
         let credentials = Credentials::issue(id, role, workspace).map_err(HostError::operation)?;
         self.output_filter.remember_config(&self.config);
+        let mut protected = self.protected_token_sessions();
+        protected.insert(id.into());
         self.output_filter
-            .secrets
-            .write()
-            .unwrap()
-            .insert(credentials.token().into());
+            .remember_session_token(id, credentials.token(), &protected);
         let mut env = credentials.environment(&self.bus_address);
         env.insert(
             "ANULUS_SKILL_PATH".into(),
@@ -1630,8 +1844,47 @@ impl State {
             self.output_filter.clone(),
             Some(self.supervisor_thread.clone()),
         )?;
-        if let Some(history) = &self.history
-            && let Err(error) = history.start(
+        if let Some(history) = &self.history {
+            let (job_id, task_id, brief_version, default_title) = if let Some(job) = job {
+                let version = (job.role != Role::L2Handoff).then(|| job.version.to_string());
+                let title = if label.is_none() {
+                    if job.role == Role::L2Handoff {
+                        job.summary
+                            .as_deref()
+                            .and_then(|summary| {
+                                summary
+                                    .trim()
+                                    .lines()
+                                    .next()
+                                    .map(str::trim)
+                                    .filter(|line| !line.is_empty())
+                            })
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                let origin = job
+                                    .handoff
+                                    .as_ref()
+                                    .map_or(job.target.as_str(), |meta| meta.origin.as_str());
+                                format!("{} · {origin}", job.role)
+                            })
+                    } else if let Some(ver) = &version {
+                        format!("{} · {} · {ver}", job.task, job.role)
+                    } else {
+                        format!("{} · {}", job.task, job.role)
+                    }
+                } else {
+                    String::new()
+                };
+                (
+                    Some(self.output_filter.text(job.id.clone())),
+                    Some(self.output_filter.text(job.task.clone())),
+                    version.map(|v| self.output_filter.text(v)),
+                    self.output_filter.text(title),
+                )
+            } else {
+                (None, None, None, String::new())
+            };
+            if let Err(error) = history.start(
                 SessionHistoryEntry {
                     format: 1,
                     session_id: id.into(),
@@ -1641,19 +1894,22 @@ impl State {
                     adapter: protocol_kind,
                     external_session_id: None,
                     label: label.map(|label| self.output_filter.text(label.into())),
-                    title: String::new(),
+                    title: default_title,
                     model: None,
+                    job_id,
+                    task_id,
+                    brief_version,
                     created_at_ms: 0,
                     updated_at_ms: 0,
                     status: HistorySessionStatus::Running,
                     has_transcript: false,
                 },
                 launch.reuse_history,
-            )
-        {
-            protocol.close(true);
-            self.discarded_protocols.push(protocol);
-            return Err(error);
+            ) {
+                protocol.close(true);
+                self.discarded_protocols.push(protocol);
+                return Err(error);
+            }
         }
         self.registry.register(credentials);
         self.protocols.insert(id.into(), protocol);
@@ -1828,7 +2084,7 @@ impl State {
                 id.into(),
                 format!("Failed to write exit event after {attempts} attempts: {error}"),
             );
-            self.finish_unlogged_exit(id, exit);
+            self.finish_unlogged_exit(id, exit.clone());
         }
         if let Some(protocol) = self.protocols.remove(id)
             && let Some(session) = self.sessions.remove(id)
@@ -1848,7 +2104,16 @@ impl State {
             }
             self.cancel_pending_dispatches(id);
             let overview = self.structured_overview_raw(id, &session, &protocol);
-            let (history, observed, orphaned) = protocol.join_with_final_state();
+            let killed_explicitly = self.killed_sessions.remove(id);
+            let clean_exit = self.compute_clean_exit(
+                id,
+                exited_job_id.as_deref(),
+                &protocol,
+                &exit,
+                killed_explicitly,
+            );
+            let replay = protocol.replayed_entries();
+            let (mut history, observed, orphaned) = protocol.join_with_final_state();
             if !orphaned.is_empty() {
                 self.retain_receipts(Ok(orphaned));
             }
@@ -1863,10 +2128,22 @@ impl State {
                     session_id: id.into(),
                     overview,
                     history,
+                    replay,
                     created,
                 });
             } else {
-                self.record_exited(id.into(), (overview, history));
+                self.persist_exit_history(id, clean_exit, &history, &replay, false);
+                if clean_exit && self.history.is_some() {
+                    history = Vec::new();
+                }
+                self.record_exited(
+                    id.into(),
+                    ExitedSessionEntry {
+                        overview,
+                        events: history,
+                        clean_exit,
+                    },
+                );
                 if let Some(job_id) = exited_job_id {
                     self.locks.release(&job_id);
                     if let Some(pending) = self.pending_outcomes.remove(&job_id) {
@@ -1881,15 +2158,28 @@ impl State {
                         self.finalize_job(&job_id, completion);
                     }
                 }
+                self.prune_completed_records();
+                let protected = self.protected_token_sessions();
+                self.output_filter.prune_session_tokens(&protected);
             }
         }
         self.exit_retries.remove(id);
     }
 
-    fn finish_rollback(&mut self, pending: PendingRollback) {
+    fn finish_rollback(&mut self, mut pending: PendingRollback) {
         self.closing_rollbacks.remove(&pending.session_id);
         let session_id = pending.session_id.clone();
-        self.record_exited(pending.session_id, (pending.overview, pending.history));
+        self.killed_sessions.remove(&session_id);
+        self.persist_exit_history(&session_id, false, &pending.history, &pending.replay, false);
+        pending.replay.clear();
+        self.record_exited(
+            pending.session_id,
+            ExitedSessionEntry {
+                overview: pending.overview,
+                events: pending.history,
+                clean_exit: false,
+            },
+        );
         self.locks.release(&pending.job_id);
         if let Some(outcome) = self.pending_outcomes.remove(&pending.job_id) {
             self.commit_pending_outcome(&pending.job_id, outcome);
@@ -1901,9 +2191,72 @@ impl State {
         if let Some(completion) = self.pending_completions.remove(&pending.job_id) {
             self.finalize_job(&pending.job_id, completion);
         }
+        self.prune_completed_records();
+        let protected = self.protected_token_sessions();
+        self.output_filter.prune_session_tokens(&protected);
     }
 
-    fn record_exited(&mut self, id: String, session: ExitedSession) {
+    fn compute_clean_exit(
+        &self,
+        id: &str,
+        exited_job_id: Option<&str>,
+        protocol: &ProtocolSession,
+        exit: &SessionExit,
+        killed_explicitly: bool,
+    ) -> bool {
+        if self.diagnostics.contains_key(id) {
+            return false;
+        }
+        if let Some(job_id) = exited_job_id {
+            let result = self
+                .pending_outcomes
+                .get(job_id)
+                .or_else(|| {
+                    self.pending_completions
+                        .get(job_id)
+                        .map(|completion| &completion.result)
+                })
+                .or_else(|| self.jobs.get(job_id).and_then(|job| job.result.as_ref()));
+            return match result {
+                Some(result) => result.aborted || killed_explicitly || !result.missing_outcome,
+                None => killed_explicitly,
+            };
+        }
+        protocol.was_exit_requested()
+            || killed_explicitly
+            || (protocol.was_ready()
+                && exit.exit_code == Some(0)
+                && exit.signal.is_none()
+                && !protocol.had_abnormal_error())
+    }
+
+    fn persist_exit_history(
+        &self,
+        id: &str,
+        clean_exit: bool,
+        history: &[HostSessionEvent],
+        replay: &[anulus_agent::ReplayedEntry],
+        only_if_missing: bool,
+    ) {
+        let Some(store) = &self.history else {
+            return;
+        };
+        let submitted_count = crate::session_history::count_submitted_turns(history);
+        let existing_turns = store.transcript_turn_count(id).ok().flatten();
+        let should_write_fallback = match existing_turns {
+            None => true,
+            Some(count) => !only_if_missing && count < submitted_count,
+        };
+        if should_write_fallback
+            && let Some(json) =
+                crate::session_history::encode_session_transcript(history, replay, clean_exit)
+        {
+            let _ = store.save_transcript_bounded(id, &json, &self.output_filter);
+        }
+        let _ = store.exit(id, clean_exit);
+    }
+
+    fn record_exited(&mut self, id: String, session: ExitedSessionEntry) {
         if self.exited.contains_key(&id) {
             self.exited_order.retain(|existing| existing != &id);
         }
@@ -1915,6 +2268,134 @@ impl State {
             } else {
                 break;
             }
+        }
+    }
+
+    fn protected_token_sessions(&self) -> BTreeSet<String> {
+        self.protocols
+            .keys()
+            .chain(self.sessions.keys())
+            .chain(self.closing_rollbacks.keys())
+            .chain(self.exited.keys())
+            .cloned()
+            .collect()
+    }
+
+    fn has_pending_supervisor_work(&self) -> bool {
+        !self.exit_retries.is_empty()
+            || !self.discarded_protocols.is_empty()
+            || !self.checkout_rollbacks.is_empty()
+            || !self.pending_outcomes.is_empty()
+            || !self.pending_auto_verify.is_empty()
+            || !self.pending_completions.is_empty()
+            || !self.waiting_handoff_turns.is_empty()
+            || self.protocols.values().any(ProtocolSession::is_finished)
+    }
+
+    fn record_completed_job(&mut self, job_id: &str) {
+        if !self.completed_job_order.iter().any(|id| id == job_id) {
+            self.completed_job_order.push_back(job_id.to_owned());
+        }
+    }
+
+    fn record_completed_batch(&mut self, key: (String, String)) {
+        if !self.completed_batch_order.iter().any(|item| item == &key) {
+            self.completed_batch_order.push_back(key);
+        }
+    }
+
+    fn is_job_protected(&self, job_id: &str) -> bool {
+        let Some(job) = self.jobs.get(job_id) else {
+            return false;
+        };
+        job.phase != Phase::Complete
+            || self.pending_outcomes.contains_key(job_id)
+            || self.pending_auto_verify.contains_key(job_id)
+            || self.pending_completions.contains_key(job_id)
+            || self.protocols.contains_key(&job.session_id)
+            || self.sessions.contains_key(&job.session_id)
+            || self.closing_rollbacks.contains_key(&job.session_id)
+            || self.exited.contains_key(&job.session_id)
+            || self.diagnostics.contains_key(job_id)
+            || self.diagnostics.contains_key(&job.session_id)
+    }
+
+    fn prune_completed_records(&mut self) {
+        // Prune settled batches first so they no longer pin completed member jobs.
+        let mut protected_batches = BTreeSet::new();
+        for (key, batch) in &self.batches {
+            let active_member = batch.members.iter().any(|member| {
+                self.is_job_protected(member)
+                    || self.jobs.values().any(|job| {
+                        job.parent.as_deref() == Some(member.as_str())
+                            && self.is_job_protected(&job.id)
+                    })
+            });
+            if !batch.notified || active_member {
+                protected_batches.insert(key.clone());
+            }
+        }
+        let mut prunable_batches = self
+            .batches
+            .keys()
+            .filter(|key| !protected_batches.contains(*key))
+            .count();
+        if prunable_batches > MAX_COMPLETED_BATCHES {
+            let mut retained = VecDeque::with_capacity(self.completed_batch_order.len());
+            while let Some(key) = self.completed_batch_order.pop_front() {
+                if !self.batches.contains_key(&key) {
+                    continue;
+                }
+                if !protected_batches.contains(&key) && prunable_batches > MAX_COMPLETED_BATCHES {
+                    self.batches.remove(&key);
+                    prunable_batches -= 1;
+                } else {
+                    retained.push_back(key);
+                }
+            }
+            self.completed_batch_order = retained;
+        }
+
+        // Now prune completed jobs not pinned by live/exited sessions, diagnostics, remaining batches, or protected children.
+        let mut protected_jobs: BTreeSet<String> = self
+            .jobs
+            .keys()
+            .filter(|id| self.is_job_protected(id))
+            .cloned()
+            .collect();
+        for batch in self.batches.values() {
+            for member in &batch.members {
+                protected_jobs.insert(member.clone());
+            }
+        }
+        let parents: Vec<String> = self
+            .jobs
+            .values()
+            .filter(|job| protected_jobs.contains(&job.id))
+            .filter_map(|job| job.parent.clone())
+            .collect();
+        for parent in parents {
+            protected_jobs.insert(parent);
+        }
+        let mut prunable_jobs = self
+            .jobs
+            .keys()
+            .filter(|id| !protected_jobs.contains(*id))
+            .count();
+        if prunable_jobs > MAX_COMPLETED_JOBS {
+            let mut retained = VecDeque::with_capacity(self.completed_job_order.len());
+            while let Some(id) = self.completed_job_order.pop_front() {
+                if !self.jobs.contains_key(&id) {
+                    continue;
+                }
+                if !protected_jobs.contains(&id) && prunable_jobs > MAX_COMPLETED_JOBS {
+                    self.jobs.remove(&id);
+                    prunable_jobs -= 1;
+                } else {
+                    retained.push_back(id);
+                }
+            }
+            self.completed_job_order = retained;
         }
     }
 
@@ -1954,6 +2435,7 @@ impl State {
                 .protocols
                 .get(id)
                 .ok_or_else(|| HostError::invalid("unknown live session"))?;
+            self.killed_sessions.insert(id.to_owned());
             session.close(true);
             session.take_orphaned_receipts()
         };
@@ -1995,7 +2477,7 @@ impl State {
             .or_else(|| {
                 self.exited
                     .get(id)
-                    .map(|(overview, _)| overview.protocol.clone())
+                    .map(|entry| entry.overview.protocol.clone())
             })
     }
 

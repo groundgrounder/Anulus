@@ -133,6 +133,7 @@ impl AnulusHost {
         );
         let filter = RuntimeOutputFilter {
             secrets: RwLock::new(secrets),
+            ..RuntimeOutputFilter::default()
         };
         filter.remember_environment(
             parent

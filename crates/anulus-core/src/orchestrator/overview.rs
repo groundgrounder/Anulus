@@ -9,7 +9,7 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct HostOverview {
     pub workspaces: Vec<WorkspaceOverview>,
     pub tasks: Vec<TaskOverview>,
@@ -22,6 +22,12 @@ pub struct HostOverview {
 }
 
 #[derive(Clone, Debug)]
+pub struct HostOverviewUpdate {
+    pub revision: u64,
+    pub overview: Option<HostOverview>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct WorkspaceOverview {
     pub id: String,
     pub path: PathBuf,
@@ -29,7 +35,7 @@ pub struct WorkspaceOverview {
     pub parent: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct TaskOverview {
     pub workspace: String,
     pub task_id: String,
@@ -40,7 +46,7 @@ pub struct TaskOverview {
     pub plan_line: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionOverview {
     pub session_id: String,
     pub label: Option<String>,
@@ -63,7 +69,7 @@ pub struct SessionOverview {
     pub protocol: ProtocolSessionOverview,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PendingDispatch {
     pub job_id: String,
     pub task_id: String,
@@ -72,7 +78,7 @@ pub struct PendingDispatch {
     pub parent_session_id: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct BatchOverview {
     pub batch_id: String,
     pub parent_session_id: String,
@@ -93,8 +99,53 @@ pub(super) fn history_title(
 impl AnulusHost {
     /// Read the planning files and runtime state for the local human interface.
     pub fn overview_status(&self) -> Result<HostOverview> {
-        let state = self.state.lock().unwrap();
-        Ok(state.overview(state.receipts.list()?))
+        let mut state = self.state.lock().unwrap();
+        let current = state.overview(state.receipts.list()?);
+        let filter_version = state.output_filter.version();
+        let unchanged = state.overview_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.filter_version == filter_version && snapshot.overview == current
+        });
+        if !unchanged {
+            let revision = state
+                .overview_snapshot
+                .as_ref()
+                .map_or(1, |snapshot| snapshot.revision.wrapping_add(1).max(1));
+            state.overview_snapshot = Some(OverviewSnapshot {
+                revision,
+                filter_version,
+                overview: current.clone(),
+            });
+        }
+        Ok(current)
+    }
+
+    /// Return the current overview only when its contents or redaction filter version changed since `since_revision`.
+    pub fn overview_if_changed(&self, since_revision: Option<u64>) -> Result<HostOverviewUpdate> {
+        let mut state = self.state.lock().unwrap();
+        let current = state.overview(state.receipts.list()?);
+        let filter_version = state.output_filter.version();
+        if let Some(snapshot) = &state.overview_snapshot
+            && snapshot.filter_version == filter_version
+            && snapshot.overview == current
+        {
+            return Ok(HostOverviewUpdate {
+                revision: snapshot.revision,
+                overview: (since_revision != Some(snapshot.revision)).then_some(current),
+            });
+        }
+        let revision = state
+            .overview_snapshot
+            .as_ref()
+            .map_or(1, |snapshot| snapshot.revision.wrapping_add(1).max(1));
+        state.overview_snapshot = Some(OverviewSnapshot {
+            revision,
+            filter_version,
+            overview: current.clone(),
+        });
+        Ok(HostOverviewUpdate {
+            revision,
+            overview: Some(current),
+        })
     }
 
     pub fn interactive_activity(&self) -> (Vec<String>, Vec<PendingDispatch>) {
@@ -785,49 +836,69 @@ impl State {
                     None
                 }
             };
-            let events = match discovered_plans.as_deref() {
-                Some(discovered) => self.read_events_with_plans(&workspace.id, discovered),
-                None => self.read_events(Some(&workspace.id)),
+            let indexed = match discovered_plans.as_deref() {
+                Some(discovered) => self.read_events_indexed_with_plans(&workspace.id, discovered),
+                None => self.read_events_indexed(Some(&workspace.id)),
             }
             .unwrap_or_else(|error| {
                 diagnostics.insert(format!("{}:ledger", workspace.id), error.to_string());
-                Vec::new()
+                status::IndexedLedgers {
+                    events: Arc::from([]),
+                    by_task: Arc::default(),
+                }
             });
-            let workspace_jobs = self
+            let by_task = indexed.by_task.get(&workspace.id);
+            let mut blocked_tasks: BTreeSet<&str> = BTreeSet::new();
+            let mut workspace_task_ids: BTreeSet<&str> = BTreeSet::new();
+            for job in self
                 .jobs
                 .values()
-                .filter(|job| job.workspace == workspace.id);
+                .filter(|job| job.workspace == workspace.id)
+            {
+                workspace_task_ids.insert(job.task.as_str());
+                if job.phase == Phase::GapBlocked
+                    || (self.diagnostics.contains_key(&job.session_id)
+                        && job.phase == Phase::Complete)
+                {
+                    blocked_tasks.insert(job.task.as_str());
+                }
+            }
             let known: BTreeSet<_> = planned.iter().map(|(_, _, task)| task.id.clone()).collect();
-            let other: BTreeSet<_> = events
-                .iter()
-                .filter(|row| row.event.event != EventKind::InteractiveTurn)
-                .map(|row| &row.event.task_id)
-                .chain(workspace_jobs.clone().map(|job| &job.task))
-                .filter(|id| !known.contains(*id))
-                .collect();
+            let mut other: BTreeSet<&str> = BTreeSet::new();
+            if let Some(ws_tasks) = by_task {
+                for id in ws_tasks.keys() {
+                    if !known.contains(id) {
+                        other.insert(id.as_str());
+                    }
+                }
+            }
+            for id in workspace_task_ids {
+                if !known.contains(id) {
+                    other.insert(id);
+                }
+            }
             planned.extend(other.into_iter().map(|id| {
                 (
                     None,
                     None,
                     PlanTask {
-                        id: id.clone(),
-                        title: id.clone(),
+                        id: id.to_owned(),
+                        title: id.to_owned(),
                         ..PlanTask::default()
                     },
                 )
             }));
             tasks.extend(planned.into_iter().map(|(project, plan_path, task)| {
-                let mut derived = derive_task_state(&workspace.id, &task, &events, &active);
+                let task_events = by_task
+                    .and_then(|map| map.get(&task.id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut derived = derive_task_state(&workspace.id, &task, task_events, &active);
                 if matches!(derived.status, TaskStatus::Pending | TaskStatus::Running)
                     && !active
                         .iter()
                         .any(|job| job.workspace == workspace.id && job.task_id == task.id)
-                    && workspace_jobs.clone().any(|job| {
-                        job.task == task.id
-                            && (job.phase == Phase::GapBlocked
-                                || self.diagnostics.contains_key(&job.session_id)
-                                    && job.phase == Phase::Complete)
-                    })
+                    && blocked_tasks.contains(task.id.as_str())
                 {
                     derived.status = TaskStatus::Blocked;
                 }
@@ -858,22 +929,47 @@ impl State {
             })
             .collect();
         sessions.extend(self.closing_rollbacks.values().cloned());
-        sessions.extend(self.exited.values().map(|(session, _)| session.clone()));
+        sessions.extend(
+            self.exited
+                .values()
+                .filter(|entry| !entry.clean_exit)
+                .map(|entry| entry.overview.clone()),
+        );
         let pending_dispatches = self.pending_dispatches();
+        let visible_job_ids: BTreeSet<&str> = sessions
+            .iter()
+            .flat_map(|session| [session.job_id.as_deref(), session.parent_job_id.as_deref()])
+            .flatten()
+            .collect();
         let batches = self
             .batches
             .iter()
-            .map(|((parent, id), batch)| BatchOverview {
-                batch_id: id.clone(),
-                parent_session_id: parent.clone(),
-                workspace: batch.workspace.clone(),
-                task_id: batch.task.clone(),
-                completed: batch
+            .filter_map(|((parent, id), batch)| {
+                let total = batch.members.len();
+                let completed = batch
                     .members
                     .iter()
-                    .filter(|id| self.jobs[*id].phase == Phase::Complete)
-                    .count(),
-                total: batch.members.len(),
+                    .filter(|member| {
+                        self.jobs
+                            .get(*member)
+                            .is_none_or(|job| job.phase == Phase::Complete)
+                    })
+                    .count();
+                let has_visible_member = batch
+                    .members
+                    .iter()
+                    .any(|member| visible_job_ids.contains(member.as_str()));
+                if completed >= total && !has_visible_member {
+                    return None;
+                }
+                Some(BatchOverview {
+                    batch_id: id.clone(),
+                    parent_session_id: parent.clone(),
+                    workspace: batch.workspace.clone(),
+                    task_id: batch.task.clone(),
+                    completed,
+                    total,
+                })
             })
             .collect();
         HostOverview {

@@ -26,7 +26,7 @@ pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
 pub use orchestrator::{
-    AnulusHost, BatchOverview, HostOverview, HostSessionEvent, PendingDispatch,
+    AnulusHost, BatchOverview, HostOverview, HostOverviewUpdate, HostSessionEvent, PendingDispatch,
     ProtocolSessionOverview, QueuedUserTurn, SessionExit, SessionOverview, TaskOverview,
     TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
 };

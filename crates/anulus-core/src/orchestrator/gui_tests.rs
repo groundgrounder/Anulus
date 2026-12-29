@@ -712,7 +712,14 @@ fn gui_labels_ledger_cache_and_exited_session_cap_work_together() {
             let mut item = template.clone();
             let id = format!("exited_{index:03}");
             item.session_id = id.clone();
-            state.record_exited(id, (item, Vec::new()));
+            state.record_exited(
+                id,
+                ExitedSessionEntry {
+                    overview: item,
+                    events: Vec::new(),
+                    clean_exit: false,
+                },
+            );
         }
         assert_eq!(state.exited.len(), MAX_EXITED_SESSIONS);
         assert!(!state.exited.contains_key("exited_000"));
@@ -1619,7 +1626,12 @@ fn run_scratch_job(fixture: &Fixture, mode: HomeMode, role: Role, task: &str, ex
         matches!(exit, ScratchExit::Unexpected)
     );
     if matches!(exit, ScratchExit::Unexpected) {
-        let exit = state.exited[session].0.protocol.exit.as_ref().unwrap();
+        let exit = state.exited[session]
+            .overview
+            .protocol
+            .exit
+            .as_ref()
+            .unwrap();
         assert_eq!(exit.exit_code, Some(41));
         assert!(!record.with_extension("closed").exists());
     } else {
@@ -4158,4 +4170,412 @@ fn job_event_falls_back_for_start_and_early_exit_without_overwriting_replied() {
         .find(|r| r["job_id"] == "job-legacy")
         .unwrap();
     assert_eq!(status_legacy["model_family"], "gemini");
+}
+
+#[test]
+fn clean_exit_archives_transcript_hides_from_overview_and_dismiss_clears_abnormal() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+    let mut settings = host.runtime_settings();
+    settings.skip_auto_verify = true;
+    host.update_runtime_settings(settings, None).unwrap();
+
+    // 1. Background dispatched L3 job that never had UI save_session_transcript_bounded called:
+    //    report delivered -> clean_exit -> hidden from overview, events emptied in memory,
+    //    readable title + job_id/task_id/brief_version + redacted v1 transcript persisted,
+    //    lazy subscribe_session_events reconstructs events without re-caching in State.exited.
+    let (job_id, child_session) = fixture.dispatch("one");
+    host.confirm_dispatch(&job_id, true).unwrap();
+    wait(|| {
+        host.session_protocol(&child_session)
+            .is_some_and(|proto| proto.state == SessionState::Running)
+    });
+    let report_path = {
+        let state = host.state.lock().unwrap();
+        dispatch::result_path(Role::L3, &state.jobs[&job_id].paths).to_path_buf()
+    };
+    fs::create_dir_all(report_path.parent().unwrap()).unwrap();
+    fs::write(&report_path, "# Task delivery\n").unwrap();
+    let child_identity = Identity {
+        session_id: child_session.clone(),
+        role: Role::L3,
+        workspace: "area/code".into(),
+    };
+    let outcome = State::call(
+        &host.state,
+        &child_identity,
+        Tool::AnulusReportOutcome,
+        json!({
+            "job_id": job_id,
+            "status": "delivered",
+            "reason_code": "ok",
+            "artifact_version": "art-1",
+            "summary": "Delivered cleanly",
+        }),
+    );
+    assert_eq!(outcome["ok"], true, "{outcome}");
+    let _ = host.cancel_turn(&child_session);
+    wait(|| {
+        host.session_protocol(&child_session)
+            .is_some_and(|proto| proto.state == SessionState::Exited)
+    });
+
+    // Clean exit removes L3 session from overview.sessions, keeps session_protocol Exited, and clears events buffer.
+    let overview = host.overview_status().unwrap();
+    assert!(
+        !overview
+            .sessions
+            .iter()
+            .any(|row| row.session_id == child_session)
+    );
+    assert_eq!(
+        host.session_protocol(&child_session).unwrap().state,
+        SessionState::Exited
+    );
+    {
+        let state = host.state.lock().unwrap();
+        let entry = &state.exited[&child_session];
+        assert!(entry.clean_exit);
+        assert!(entry.events.is_empty());
+    }
+
+    // History metadata carries readable title, job_id, task_id, brief_version, Exited status, and transcript.
+    let history_entry = host
+        .list_session_history(Some("area/code"))
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.session_id == child_session)
+        .expect("dispatched job must appear in history");
+    assert!(history_entry.has_transcript);
+    assert_eq!(history_entry.status, HistorySessionStatus::Exited);
+    assert_eq!(history_entry.job_id.as_deref(), Some(job_id.as_str()));
+    assert_eq!(history_entry.task_id.as_deref(), Some("TASK"));
+    assert_eq!(history_entry.brief_version.as_deref(), Some("v1"));
+    assert!(!history_entry.title.starts_with("sess_"));
+    assert!(history_entry.title.contains("TASK"));
+
+    let transcript_raw = host
+        .load_session_transcript(&child_session)
+        .unwrap()
+        .expect("fallback transcript must be written on exit");
+    let transcript_val: serde_json::Value = serde_json::from_str(&transcript_raw).unwrap();
+    assert_eq!(transcript_val["version"], 1);
+    let entries = transcript_val["entries"].as_array().unwrap();
+    assert!(!entries.is_empty());
+    assert!(entries.iter().any(|entry| entry["kind"] == "governance"));
+    assert!(!transcript_raw.contains("ANULUS_SESSION_TOKEN"));
+
+    // Lazy subscribe reconstructs events from disk without populating State.exited.events.
+    let (reconstructed, rx) = host.subscribe_session_events(&child_session).unwrap();
+    assert!(!reconstructed.is_empty());
+    assert!(matches!(
+        rx.try_recv(),
+        Err(std::sync::mpsc::TryRecvError::Disconnected)
+    ));
+    assert!(
+        host.state.lock().unwrap().exited[&child_session]
+            .events
+            .is_empty()
+    );
+
+    // 2. UI-saved up-to-date transcript is NOT overwritten on clean exit.
+    let ui_session = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| {
+        host.session_protocol(&ui_session)
+            .is_some_and(|proto| proto.state == SessionState::Ready)
+    });
+    host.submit_turn(&ui_session, "interactive-usage".into())
+        .unwrap();
+    wait(|| {
+        host.session_protocol(&ui_session)
+            .is_some_and(|proto| proto.state == SessionState::Ready && proto.active_turn.is_none())
+    });
+    let ui_transcript = json!({
+        "version": 1,
+        "entries": [
+            {"kind": "user", "text": "ui-saved-turn"},
+            {"kind": "assistant", "text": "ui-rich-block", "thoughts": ["t"], "tools": [], "approvals": [], "status": "completed"}
+        ]
+    })
+    .to_string();
+    host.save_session_transcript_bounded(&ui_session, &ui_transcript)
+        .unwrap();
+    host.kill_session(&ui_session).unwrap();
+    wait(|| {
+        host.session_protocol(&ui_session)
+            .is_some_and(|proto| proto.state == SessionState::Exited)
+    });
+    assert_eq!(
+        host.load_session_transcript(&ui_session)
+            .unwrap()
+            .as_deref(),
+        Some(ui_transcript.as_str())
+    );
+
+    // 3. Running session rejects dismiss_exited_session; abnormal exit stays visible until dismissed.
+    assert!(matches!(
+        host.dismiss_exited_session(&fixture.parent),
+        Err(HostError::Invalid(_))
+    ));
+    {
+        let mut state = host.state.lock().unwrap();
+        state
+            .config
+            .engines
+            .get_mut("mock")
+            .unwrap()
+            .protocol_args
+            .push("--fail-open".into());
+    }
+    let failed = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| {
+        host.session_protocol(&failed)
+            .is_some_and(|proto| proto.state == SessionState::Exited)
+    });
+    assert!(
+        host.overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|row| row.session_id == failed)
+    );
+    host.dismiss_exited_session(&failed).unwrap();
+    assert!(
+        !host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|row| row.session_id == failed)
+    );
+    assert!(
+        host.state
+            .lock()
+            .unwrap()
+            .history
+            .as_ref()
+            .unwrap()
+            .get(&failed)
+            .is_ok()
+    );
+    assert!(matches!(
+        host.dismiss_exited_session(&failed),
+        Err(HostError::Invalid(_))
+    ));
+}
+
+#[test]
+fn ledger_cache_overview_if_changed_and_bounded_memory_work() {
+    let fixture = Fixture::new();
+    let host = &fixture.host;
+
+    // Seed ledger with InteractiveTurn + task events and verify zero re-reads on unchanged polls.
+    let ledger_path = fixture.root.path().join("area/runs/sample.jsonl");
+    let mut turn_ev = Event::new(
+        "sample".into(),
+        "sess-chat".into(),
+        Role::L2Interactive,
+        EventKind::InteractiveTurn,
+    )
+    .unwrap();
+    turn_ev.usage = Some(crate::Usage {
+        input_tokens: Some(10),
+        ..Default::default()
+    });
+    crate::ledger::append_event(&ledger_path, &turn_ev).unwrap();
+    host.record_human_event(
+        "area",
+        "CACHE-TASK",
+        EventKind::HumanSignedOff,
+        None,
+        None,
+        "done",
+    )
+    .unwrap();
+
+    let first = host.overview_if_changed(None).unwrap();
+    assert!(first.overview.is_some());
+    let reads_after_first = host
+        .state
+        .lock()
+        .unwrap()
+        .ledger_cache
+        .lock()
+        .unwrap()
+        .reads;
+
+    let second = host.overview_if_changed(Some(first.revision)).unwrap();
+    assert_eq!(second.revision, first.revision);
+    assert!(second.overview.is_none());
+    let reads_after_second = host
+        .state
+        .lock()
+        .unwrap()
+        .ledger_cache
+        .lock()
+        .unwrap()
+        .reads;
+    assert_eq!(reads_after_second, reads_after_first);
+
+    // Changing ledger bumps revision and returns Some(overview).
+    host.record_human_event(
+        "area",
+        "CACHE-TASK-2",
+        EventKind::ManualOverride,
+        None,
+        None,
+        "updated",
+    )
+    .unwrap();
+    let third = host.overview_if_changed(Some(first.revision)).unwrap();
+    assert!(third.revision > first.revision);
+    assert!(third.overview.is_some());
+
+    // Bounded memory: jobs, batches, and ephemeral session tokens respect their caps while protecting live/exited sessions.
+    let mut state = host.state.lock().unwrap();
+    let live_session = fixture.parent.clone();
+    let live_token = "live-session-secret-token-999999";
+    let retained_exited_id = "sess-retained-exited";
+    let retained_token = "retained-exited-secret-token-888888";
+    let mut retained_overview = state.structured_overview(
+        &live_session,
+        &state.sessions[&live_session],
+        &state.protocols[&live_session],
+    );
+    retained_overview.session_id = retained_exited_id.into();
+    state.record_exited(
+        retained_exited_id.into(),
+        ExitedSessionEntry {
+            overview: retained_overview,
+            events: Vec::new(),
+            clean_exit: false,
+        },
+    );
+    let mut protected = state.protected_token_sessions();
+    protected.insert(live_session.clone());
+    protected.insert(retained_exited_id.into());
+    state
+        .output_filter
+        .remember_session_token(&live_session, live_token, &protected);
+    state
+        .output_filter
+        .remember_session_token(retained_exited_id, retained_token, &protected);
+
+    for idx in 0..(MAX_EPHEMERAL_SESSION_TOKENS + 25) {
+        let sid = format!("dead-sess-{idx:04}");
+        let tok = format!("dead-token-{idx:04}-abcdef");
+        state
+            .output_filter
+            .remember_session_token(&sid, &tok, &protected);
+    }
+    assert_eq!(
+        state.output_filter.session_token_count(),
+        MAX_EPHEMERAL_SESSION_TOKENS + 2
+    );
+    assert_eq!(state.output_filter.text(live_token.into()), "[redacted]");
+    assert_eq!(
+        state.output_filter.text(retained_token.into()),
+        "[redacted]"
+    );
+
+    // Completed jobs and settled batches are pruned FIFO.
+    let template_job = Job {
+        id: "template".into(),
+        session_id: "sess-old".into(),
+        caller_session: live_session.clone(),
+        workspace: "area".into(),
+        target: "area/code".into(),
+        role: Role::L3,
+        task: "TASK".into(),
+        version: BriefVersion::FIRST,
+        tier: crate::ledger::Tier::Standard,
+        kind: DispatchKind::Initial,
+        access: AccessMode::ReadOnly,
+        cwd: fixture.root.path().join("code/one"),
+        lock_path: fixture.root.path().join("code/one"),
+        paths: state
+            .config
+            .resolve_task_paths("area", "TASK", BriefVersion::FIRST)
+            .unwrap(),
+        chain: vec!["area".into(), "area/code".into()],
+        stack: SelectedStack {
+            engine: "mock".into(),
+            model: None,
+            model_family: "mock".into(),
+            thought_level: None,
+        },
+        profile: "general".into(),
+        proxy: ProxyOverride::FollowRules,
+        batch: None,
+        parent: None,
+        auto_verify: false,
+        verify_profile: None,
+        phase: Phase::Complete,
+        started: None,
+        summary: None,
+        result: None,
+        gap_replies: 0,
+        gap_notified_turn: None,
+        startup_retries: 0,
+        handoff: None,
+        created_worktree: None,
+        worktree_branch: None,
+        read_only_snapshot: None,
+    };
+    for idx in 0..(MAX_COMPLETED_JOBS + 20) {
+        let mut job = template_job.clone();
+        job.id = format!("job-done-{idx:04}");
+        job.session_id = format!("sess-done-{idx:04}");
+        state.jobs.insert(job.id.clone(), job);
+        state.record_completed_job(&format!("job-done-{idx:04}"));
+    }
+    for idx in 0..(MAX_COMPLETED_BATCHES + 10) {
+        let key = (live_session.clone(), format!("batch-done-{idx:04}"));
+        state.batches.insert(
+            key.clone(),
+            Batch {
+                task: "TASK".into(),
+                workspace: "area".into(),
+                version: BriefVersion::FIRST,
+                mode: NotifyMode::OnBatchComplete,
+                members: Vec::new(),
+                sealed: true,
+                notified: true,
+            },
+        );
+        state.record_completed_batch(key);
+    }
+    state.prune_completed_records();
+    assert_eq!(state.jobs.len(), MAX_COMPLETED_JOBS);
+    assert_eq!(state.batches.len(), MAX_COMPLETED_BATCHES);
+    assert!(!state.jobs.contains_key("job-done-0000"));
+    assert!(
+        state
+            .jobs
+            .contains_key(&format!("job-done-{:04}", MAX_COMPLETED_JOBS + 19))
+    );
+    assert!(
+        !state
+            .batches
+            .contains_key(&(live_session.clone(), "batch-done-0000".into()))
+    );
+    assert!(state.batches.contains_key(&(
+        live_session,
+        format!("batch-done-{:04}", MAX_COMPLETED_BATCHES + 9)
+    )));
+    // Completed jobs never retain read_only_snapshot.
+    assert!(
+        state
+            .jobs
+            .values()
+            .all(|job| job.read_only_snapshot.is_none())
+    );
+    drop(state);
+    // Completed batch with zero visible member sessions is hidden from overview.batches.
+    let ov = host.overview_status().unwrap();
+    assert!(ov.batches.is_empty());
 }

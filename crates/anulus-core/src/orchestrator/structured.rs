@@ -24,7 +24,6 @@ const HISTORY_LIMIT: usize = 4096;
 const SUBSCRIBER_CHANNEL_LIMIT: usize = 1024;
 const INBOX_LIMIT: usize = 256;
 const MAX_PROMPT_BYTES: usize = 128 * 1024;
-const WORKER_POLL: Duration = Duration::from_millis(5);
 
 pub(super) fn sweep_orphan_job_temp_dirs(root: &Path) {
     let Some(uid) = current_uid() else {
@@ -356,6 +355,7 @@ impl ProtocolLaunch {
         }
         let error_filter = RuntimeOutputFilter {
             secrets: RwLock::new(error_secrets),
+            ..RuntimeOutputFilter::default()
         };
         let access_scope = if read_only {
             AccessScope::ReadOnly
@@ -578,6 +578,7 @@ pub(super) struct ProtocolSession {
     kind: ProtocolKind,
     view: Arc<Mutex<SessionView>>,
     control: Sender<Control>,
+    wake_pending: Arc<AtomicBool>,
     worker: JoinHandle<()>,
     finished: Arc<AtomicBool>,
     started: bool,
@@ -600,6 +601,11 @@ struct PendingUserInput {
     request: UserInputRequest,
     field_ids: BTreeMap<String, String>,
     option_values: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+struct EventSubscriber {
+    sender: SyncSender<HostSessionEvent>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 struct SessionView {
@@ -625,6 +631,7 @@ struct SessionView {
     ever_ready: bool,
     submitted_turns: u64,
     exit_requested: bool,
+    had_abnormal_error: bool,
     exit: Option<SessionExit>,
     secret_token: Option<String>,
     error_filter: RuntimeOutputFilter,
@@ -638,7 +645,8 @@ struct SessionView {
     last_turn_error: Option<String>,
     last_session_error: Option<String>,
     history: VecDeque<HostSessionEvent>,
-    subscribers: Vec<SyncSender<HostSessionEvent>>,
+    subscribers: Vec<EventSubscriber>,
+    wake_supervisor: Option<Arc<Mutex<Option<thread::Thread>>>>,
 }
 
 impl Default for SessionView {
@@ -666,6 +674,7 @@ impl Default for SessionView {
             ever_ready: false,
             submitted_turns: 0,
             exit_requested: false,
+            had_abnormal_error: false,
             exit: None,
             secret_token: None,
             error_filter: RuntimeOutputFilter::default(),
@@ -679,6 +688,7 @@ impl Default for SessionView {
             last_session_error: None,
             history: VecDeque::new(),
             subscribers: Vec::new(),
+            wake_supervisor: None,
         }
     }
 }
@@ -900,6 +910,14 @@ impl SessionView {
     fn publish(&mut self, event: HostSessionEvent) {
         let event = self.redact(event);
         if let HostSessionEvent::Agent(AgentEvent::Error(error)) = &event {
+            let is_idle_eof = error.code == ErrorCode::TransportClosed
+                && error.stage == "eof"
+                && !self.active
+                && self.active_turn.is_none();
+            let is_closing_transport = error.code == ErrorCode::TransportClosed && self.closing;
+            if !is_idle_eof && !is_closing_transport {
+                self.had_abnormal_error = true;
+            }
             // EOF and teardown errors can follow the provider error that explains the exit.
             if error.code != ErrorCode::TransportClosed || self.last_session_error.is_none() {
                 self.last_session_error = Some(error.to_string());
@@ -923,9 +941,37 @@ impl SessionView {
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
-        self.subscribers
-            .retain(|sender| sender.try_send(event.clone()).is_ok());
+        let mut wakes = Vec::new();
+        self.subscribers.retain(|subscriber| {
+            if subscriber.sender.try_send(event.clone()).is_ok() {
+                if let Some(wake) = &subscriber.wake {
+                    wakes.push(wake.clone());
+                }
+                true
+            } else {
+                if let Some(wake) = &subscriber.wake {
+                    wakes.push(wake.clone());
+                }
+                false
+            }
+        });
         self.history.push_back(event);
+        for wake in wakes {
+            wake();
+        }
+    }
+
+    fn has_ready_inbox(&self) -> bool {
+        !self.closing
+            && !self.outcome_pending
+            && self.capabilities.is_some()
+            && !self.inbox.is_empty()
+    }
+
+    fn supervisor_thread(&self) -> Option<thread::Thread> {
+        self.wake_supervisor
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().clone())
     }
 
     fn delta(&mut self, thought: bool, turn: TurnId, item: ItemId, text: String) {
@@ -1057,6 +1103,7 @@ pub(super) enum SessionChange {
 
 enum Control {
     Start,
+    Wake,
     Change(SessionChange, Sender<anulus_agent::RuntimeResult<()>>),
     Cancel,
     Decide(ApprovalId, ApprovalDecision),
@@ -1068,6 +1115,12 @@ enum Control {
     Close {
         cancel: bool,
     },
+}
+
+fn wake_session(control: &Sender<Control>, wake_pending: &AtomicBool) {
+    if !wake_pending.swap(true, Ordering::AcqRel) {
+        let _ = control.send(Control::Wake);
+    }
 }
 
 pub(super) struct HistorySession {
@@ -1192,12 +1245,7 @@ impl InteractiveTurnRecorder {
 }
 
 impl HistorySession {
-    fn record(
-        &self,
-        event: &HostSessionEvent,
-        observed_model: Option<String>,
-        was_ready: bool,
-    ) -> Result<()> {
+    fn record(&self, event: &HostSessionEvent, observed_model: Option<String>) -> Result<()> {
         match event {
             HostSessionEvent::Agent(AgentEvent::Ready { identity, .. }) => self.store.ready(
                 &self.id,
@@ -1222,10 +1270,7 @@ impl HistorySession {
                         .or(observed_model),
                 )
             }
-            HostSessionEvent::Agent(AgentEvent::Exited(exit)) => self.store.exit(
-                &self.id,
-                exit.requested || (was_ready && exit.code == Some(0)),
-            ),
+            HostSessionEvent::Agent(AgentEvent::Exited(_)) => Ok(()),
             _ => Ok(()),
         }
     }
@@ -1288,6 +1333,7 @@ impl ProtocolSession {
             permission_mode,
             access_mode,
             can_switch_permission_live,
+            wake_supervisor: wake_supervisor.clone(),
             ..SessionView::default()
         }));
         let shared = view.clone();
@@ -1295,6 +1341,9 @@ impl ProtocolSession {
         let finished_signal = finished.clone();
         let kind = launch.kind;
         let (control, commands) = mpsc::channel();
+        let wake_pending = Arc::new(AtomicBool::new(false));
+        let worker_wake_tx = control.clone();
+        let worker_wake_flag = wake_pending.clone();
         let worker = thread::Builder::new()
             .name("anulus-protocol".into())
             .spawn(move || {
@@ -1306,9 +1355,17 @@ impl ProtocolSession {
                         thread.unpark();
                     }
                 };
-                if !matches!(commands.recv(), Ok(Control::Start)) {
-                    notify_finished();
-                    return;
+                loop {
+                    match commands.recv() {
+                        Ok(Control::Start) => break,
+                        Ok(Control::Wake) => {
+                            worker_wake_flag.store(false, Ordering::Release);
+                        }
+                        _ => {
+                            notify_finished();
+                            return;
+                        }
+                    }
                 }
                 let paths = match launch.prepare() {
                     Ok(paths) => paths,
@@ -1326,6 +1383,8 @@ impl ProtocolSession {
                     Ok(handle) => run_session(
                         handle,
                         &commands,
+                        &worker_wake_tx,
+                        worker_wake_flag,
                         &shared,
                         history.as_ref(),
                         catalog.as_ref(),
@@ -1341,6 +1400,7 @@ impl ProtocolSession {
             kind,
             view,
             control,
+            wake_pending,
             worker,
             finished,
             started: false,
@@ -1381,24 +1441,27 @@ impl ProtocolSession {
         receipts: Vec<UndeliveredReceipt>,
         before_enqueue: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let mut view = self.view.lock().unwrap();
-        view.validate(&text)?;
-        let id = view.next_queued_id;
-        let next_id = id
-            .checked_add(1)
-            .ok_or_else(|| HostError::invalid("protocol queue ID space exhausted"))?;
-        before_enqueue()?;
-        view.next_queued_id = next_id;
-        view.inbox.push_back(QueuedTurn {
-            id,
-            text,
-            extra_context,
-            origin,
-            receipts,
-        });
-        if origin == TurnOrigin::User {
-            view.queue_updated();
+        {
+            let mut view = self.view.lock().unwrap();
+            view.validate(&text)?;
+            let id = view.next_queued_id;
+            let next_id = id
+                .checked_add(1)
+                .ok_or_else(|| HostError::invalid("protocol queue ID space exhausted"))?;
+            before_enqueue()?;
+            view.next_queued_id = next_id;
+            view.inbox.push_back(QueuedTurn {
+                id,
+                text,
+                extra_context,
+                origin,
+                receipts,
+            });
+            if origin == TurnOrigin::User {
+                view.queue_updated();
+            }
         }
+        wake_session(&self.control, &self.wake_pending);
         Ok(())
     }
 
@@ -1583,6 +1646,14 @@ impl ProtocolSession {
         view.ever_ready || view.capabilities.is_some()
     }
 
+    pub fn was_exit_requested(&self) -> bool {
+        self.view.lock().unwrap().exit_requested
+    }
+
+    pub fn had_abnormal_error(&self) -> bool {
+        self.view.lock().unwrap().had_abnormal_error
+    }
+
     pub fn can_retry_startup(&self) -> bool {
         let view = self.view.lock().unwrap();
         !view.exit_requested
@@ -1628,11 +1699,19 @@ impl ProtocolSession {
         self.view.lock().unwrap().observed.clone()
     }
 
+    #[cfg(test)]
     pub fn subscribe(&self) -> EventSubscription {
+        self.subscribe_with_wake(None)
+    }
+
+    pub fn subscribe_with_wake(
+        &self,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> EventSubscription {
         let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_LIMIT);
         let mut view = self.view.lock().unwrap();
         if view.exit.is_none() {
-            view.subscribers.push(sender);
+            view.subscribers.push(EventSubscriber { sender, wake });
         }
         (view.history.iter().cloned().collect(), receiver)
     }
@@ -1699,11 +1778,7 @@ fn record_history(
     } else {
         None
     };
-    let was_ready = matches!(event, HostSessionEvent::Agent(AgentEvent::Exited(_))) && {
-        let view = view.lock().unwrap();
-        view.ever_ready || view.capabilities.is_some()
-    };
-    if history.record(event, observed_model, was_ready).is_err() {
+    if history.record(event, observed_model).is_err() {
         view.lock()
             .unwrap()
             .publish(HostSessionEvent::Agent(AgentEvent::Error(
@@ -1715,21 +1790,38 @@ fn record_history(
 fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exit: ExitOutcome) {
     let event = HostSessionEvent::Agent(AgentEvent::Exited(exit));
     record_history(view, history, &event);
-    let mut view = view.lock().unwrap();
-    view.flush_delta();
-    view.state = SessionState::Exited;
-    view.active = false;
-    view.active_turn = None;
-    view.clear_inbox();
-    view.approvals.clear();
-    view.user_inputs.clear();
-    view.exit_requested = exit.requested || view.closing;
-    view.exit = Some(SessionExit {
-        exit_code: exit.code,
-        signal: exit.signal,
-    });
-    view.publish(event);
-    view.subscribers.clear();
+    let (dropped_wakes, supervisor) = {
+        let mut view = view.lock().unwrap();
+        let requested = exit.requested || view.closing;
+        if !requested && (view.active || view.active_turn.is_some()) {
+            view.had_abnormal_error = true;
+        }
+        view.flush_delta();
+        view.state = SessionState::Exited;
+        view.active = false;
+        view.active_turn = None;
+        view.clear_inbox();
+        view.approvals.clear();
+        view.user_inputs.clear();
+        view.exit_requested = requested;
+        view.exit = Some(SessionExit {
+            exit_code: exit.code,
+            signal: exit.signal,
+        });
+        view.publish(event);
+        let wakes: Vec<_> = view
+            .subscribers
+            .drain(..)
+            .filter_map(|subscriber| subscriber.wake)
+            .collect();
+        (wakes, view.supervisor_thread())
+    };
+    for wake in dropped_wakes {
+        wake();
+    }
+    if let Some(thread) = supervisor {
+        thread.unpark();
+    }
 }
 
 struct ActiveTurn {
@@ -2005,6 +2097,7 @@ fn handle_agent_event(
         recorder.append(&event);
         view = view_mutex.lock().unwrap();
     }
+    let mut wake_supervisor_thread = None;
     if let Some(status) = finished_turn {
         // Publish Ready only after the interactive turn is durably appended
         // and its ledger cache entry is invalidated.
@@ -2015,8 +2108,13 @@ fn handle_agent_event(
         }
         view.active = false;
         view.active_turn = None;
+        wake_supervisor_thread = view.supervisor_thread();
     }
     view.publish(event);
+    drop(view);
+    if let Some(thread) = wake_supervisor_thread {
+        thread.unpark();
+    }
     false
 }
 
@@ -2036,7 +2134,7 @@ fn close_and_drain(
         if drain_handle_events(handle, view, history, catalog, interactive, active, usage) {
             break;
         }
-        match handle.events().recv_timeout(WORKER_POLL) {
+        match handle.events().recv() {
             Ok(event) => {
                 if handle_agent_event(
                     event,
@@ -2051,8 +2149,7 @@ fn close_and_drain(
                     break;
                 }
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(_) => {
                 session_exit(
                     view,
                     history,
@@ -2068,14 +2165,22 @@ fn close_and_drain(
     let _ = handle.close();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_session(
     handle: SessionHandle,
     commands: &Receiver<Control>,
+    wake_tx: &Sender<Control>,
+    wake_pending: Arc<AtomicBool>,
     view: &Mutex<SessionView>,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
     interactive: Option<&InteractiveTurnRecorder>,
 ) {
+    let event_wake_tx = wake_tx.clone();
+    let event_wake_flag = wake_pending.clone();
+    handle.set_event_waker(Arc::new(move || {
+        wake_session(&event_wake_tx, &event_wake_flag);
+    }));
     let mut active = None;
     let mut usage = UsageAccumulator::default();
     let mut command = None;
@@ -2108,7 +2213,7 @@ fn run_session(
         }
         while let Some(control) = command.take().or_else(|| commands.try_recv().ok()) {
             let result = match control {
-                Control::Start => continue,
+                Control::Start | Control::Wake => continue,
                 Control::Change(change, reply) => {
                     {
                         let mut view = view.lock().unwrap();
@@ -2255,10 +2360,18 @@ fn run_session(
                 }
             }
         }
-        match commands.recv_timeout(WORKER_POLL) {
+        if active.is_none()
+            && handle.state() == SessionState::Ready
+            && view.lock().unwrap().has_ready_inbox()
+        {
+            continue;
+        }
+        if wake_pending.swap(false, Ordering::AcqRel) {
+            continue;
+        }
+        match commands.recv() {
             Ok(control) => command = Some(control),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(_) => {
                 close_and_drain(
                     &handle,
                     view,

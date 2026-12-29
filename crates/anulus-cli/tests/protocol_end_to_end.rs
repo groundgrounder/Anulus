@@ -572,11 +572,8 @@ fail = [{{engine = "fail"}}]
     fn state(&self, id: &str, state: SessionState) {
         wait(|| {
             self.host()
-                .overview_status()
-                .unwrap()
-                .sessions
-                .into_iter()
-                .find(|session| session.session_id == id && session.protocol.state == state)
+                .session_protocol(id)
+                .filter(|session| session.state == state)
         });
     }
 

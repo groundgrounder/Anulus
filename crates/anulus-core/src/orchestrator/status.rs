@@ -16,9 +16,24 @@ struct CachedLedgerFile {
     events: Vec<Event>,
 }
 
+#[derive(Clone)]
+pub(super) struct IndexedLedgers {
+    pub(super) events: Arc<[ScopedEvent]>,
+    pub(super) by_task: Arc<BTreeMap<String, BTreeMap<String, Vec<ScopedEvent>>>>,
+}
+
+type LedgerSourceKey = Vec<(String, PathBuf)>;
+type LedgerSignature = Vec<(String, PathBuf, SystemTime, u64)>;
+
+struct CachedMergedLedgers {
+    signature: LedgerSignature,
+    indexed: IndexedLedgers,
+}
+
 #[derive(Default)]
 pub(super) struct LedgerCache {
     files: BTreeMap<PathBuf, CachedLedgerFile>,
+    merged: BTreeMap<LedgerSourceKey, CachedMergedLedgers>,
     #[cfg(test)]
     pub(super) reads: usize,
 }
@@ -26,13 +41,19 @@ pub(super) struct LedgerCache {
 impl LedgerCache {
     pub(super) fn clear(&mut self) {
         self.files.clear();
+        self.merged.clear();
     }
 
     pub(super) fn invalidate(&mut self, path: &Path) {
         self.files.remove(path);
+        self.merged
+            .retain(|key, _| !key.iter().any(|(_, entry_path)| entry_path == path));
     }
 
-    fn read_directories(&mut self, sources: &[LedgerDirectory<'_>]) -> Result<Vec<ScopedEvent>> {
+    fn read_directories_indexed(
+        &mut self,
+        sources: &[LedgerDirectory<'_>],
+    ) -> Result<IndexedLedgers> {
         let mut discovered = Vec::new();
         for source in sources {
             let entries = match fs::read_dir(source.directory) {
@@ -62,22 +83,19 @@ impl LedgerCache {
             !path.parent().is_some_and(|dir| scanned_dirs.contains(dir))
                 || active_paths.contains(path.as_path())
         });
-        let mut seen = BTreeSet::new();
-        let mut events = Vec::new();
-        for (workspace, path) in discovered {
-            let meta = fs::metadata(&path).map_err(HostError::operation)?;
+        let mut signature: LedgerSignature = Vec::with_capacity(discovered.len());
+        let mut any_reloaded = false;
+        for (workspace, path) in &discovered {
+            let meta = fs::metadata(path).map_err(HostError::operation)?;
             let modified = meta.modified().map_err(HostError::operation)?;
             let len = meta.len();
             let hit = self
                 .files
-                .get(&path)
+                .get(path)
                 .is_some_and(|entry| entry.modified == modified && entry.len == len);
             if !hit {
-                let loaded = read_ledgers(&[LedgerFile {
-                    workspace: &workspace,
-                    path: &path,
-                }])
-                .map_err(HostError::operation)?;
+                let loaded = read_ledgers(&[LedgerFile { workspace, path }])
+                    .map_err(HostError::operation)?;
                 #[cfg(test)]
                 {
                     self.reads += 1;
@@ -90,8 +108,20 @@ impl LedgerCache {
                         events: loaded.into_iter().map(|row| row.event).collect(),
                     },
                 );
+                any_reloaded = true;
             }
-            if let Some(cached) = self.files.get(&path) {
+            signature.push((workspace.clone(), path.clone(), modified, len));
+        }
+        if !any_reloaded
+            && let Some(cached) = self.merged.get(&discovered)
+            && cached.signature == signature
+        {
+            return Ok(cached.indexed.clone());
+        }
+        let mut seen = BTreeSet::new();
+        let mut events = Vec::new();
+        for (workspace, path) in &discovered {
+            if let Some(cached) = self.files.get(path) {
                 for event in &cached.events {
                     if seen.insert(event.event_id.clone()) {
                         events.push(ScopedEvent {
@@ -103,7 +133,32 @@ impl LedgerCache {
             }
         }
         events.sort_by(|a, b| event_order(&a.event, &b.event));
-        Ok(events)
+        let mut by_task: BTreeMap<String, BTreeMap<String, Vec<ScopedEvent>>> = BTreeMap::new();
+        for row in &events {
+            if row.event.event != EventKind::InteractiveTurn {
+                by_task
+                    .entry(row.workspace.clone())
+                    .or_default()
+                    .entry(row.event.task_id.clone())
+                    .or_default()
+                    .push(row.clone());
+            }
+        }
+        let indexed = IndexedLedgers {
+            events: Arc::from(events),
+            by_task: Arc::new(by_task),
+        };
+        if self.merged.len() >= 64 && !self.merged.contains_key(&discovered) {
+            self.merged.clear();
+        }
+        self.merged.insert(
+            discovered,
+            CachedMergedLedgers {
+                signature,
+                indexed: indexed.clone(),
+            },
+        );
+        Ok(indexed)
     }
 }
 
@@ -343,20 +398,31 @@ impl State {
 
     pub(super) fn read_events(&self, workspace: Option<&str>) -> Result<Vec<ScopedEvent>> {
         let paths = self.ledger_directories_cached(workspace)?;
-        self.read_events_from_directories(&paths)
+        Ok(self
+            .read_events_indexed_from_directories(&paths)?
+            .events
+            .to_vec())
     }
 
-    pub(super) fn read_events_with_plans(
+    pub(super) fn read_events_indexed_with_plans(
         &self,
         workspace: &str,
         discovered: &[DiscoveredPlan],
-    ) -> Result<Vec<ScopedEvent>> {
+    ) -> Result<IndexedLedgers> {
         let paths =
             collect_ledger_directories(&self.config, Some(workspace), |_| Ok(discovered.to_vec()))?;
-        self.read_events_from_directories(&paths)
+        self.read_events_indexed_from_directories(&paths)
     }
 
-    fn read_events_from_directories(&self, paths: &[(&str, PathBuf)]) -> Result<Vec<ScopedEvent>> {
+    pub(super) fn read_events_indexed(&self, workspace: Option<&str>) -> Result<IndexedLedgers> {
+        let paths = self.ledger_directories_cached(workspace)?;
+        self.read_events_indexed_from_directories(&paths)
+    }
+
+    fn read_events_indexed_from_directories(
+        &self,
+        paths: &[(&str, PathBuf)],
+    ) -> Result<IndexedLedgers> {
         let directories = paths
             .iter()
             .map(|(workspace, directory)| LedgerDirectory {
@@ -367,7 +433,7 @@ impl State {
         self.ledger_cache
             .lock()
             .unwrap()
-            .read_directories(&directories)
+            .read_directories_indexed(&directories)
     }
 
     pub(super) fn status(&self, identity: &Identity, request: Status) -> Result<Value> {
