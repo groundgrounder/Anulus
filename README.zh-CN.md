@@ -25,13 +25,13 @@ Anulus 是一个面向本机 CLI Agent 的原生桌面与终端宿主（支持 m
 
 1. **准备一个 CLI 工具**。 Anulus 本身不内置模型或 API 密钥。请先在终端安装并登录至少一个支持的官方 CLI 工具（例如 Codex、Claude Code / `claude-agent-acp`、OpenCode 或 Gemini CLI）。
 
-2. **安装 Anulus**。 公开版本 `v0.4.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
-   - `Anulus-0.4.0-arm64.dmg`
-   - `anulus-cli-0.4.0-arm64.tar.gz`
-   - `anulus-linux_0.4.0_amd64.deb`
-   - `anulus-linux-0.4.0-1.x86_64.rpm`
-   - `anulus-linux-0.4.0-x86_64-linux.tar.gz`
-   - `anulus-cli-0.4.0-x86_64-linux.tar.gz`
+2. **安装 Anulus**。 公开版本 `v0.4.1` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
+   - `Anulus-0.4.1-arm64.dmg`
+   - `anulus-cli-0.4.1-arm64.tar.gz`
+   - `anulus-linux_0.4.1_amd64.deb`
+   - `anulus-linux-0.4.1-1.x86_64.rpm`
+   - `anulus-linux-0.4.1-x86_64-linux.tar.gz`
+   - `anulus-cli-0.4.1-x86_64-linux.tar.gz`
 
    **macOS**（要求 macOS 26.0+ 及 Apple 芯片）发布包采用 ad-hoc 签名；将 `Anulus.app` 拖入 `/Applications` 后，首次启动前执行以下命令放行：
 
