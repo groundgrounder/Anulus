@@ -38,9 +38,9 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, RecvTimeoutError},
+        mpsc::{Receiver, TryRecvError},
     },
     time::Duration,
 };
@@ -48,7 +48,6 @@ use std::{
 const INITIAL_RESTORED_ENTRIES: usize = 32;
 const RESTORED_LOAD_BATCH: usize = 24;
 const HISTORY_AUTOLOAD_TOP_MARGIN_PX: f64 = 200.0;
-const EVENT_PUMP_RECV_TIMEOUT_MS: u64 = 250;
 const EVENT_PUMP_MAX_BATCH: usize = 64;
 
 static NEXT_EVENT_PUMP_ID: AtomicU64 = AtomicU64::new(1);
@@ -63,11 +62,17 @@ struct EventPumpState {
     wake_pending: bool,
     disconnected: bool,
     stop: bool,
+    notified: bool,
+}
+
+struct EventPumpShared {
+    state: Mutex<EventPumpState>,
+    condvar: Condvar,
 }
 
 struct EventPumpHandle {
     id: u64,
-    state: Arc<Mutex<EventPumpState>>,
+    shared: Arc<EventPumpShared>,
 }
 
 pub type ResumeSessionCallback = Rc<dyn Fn(EngineSessionId)>;
@@ -90,6 +95,7 @@ pub struct ChatSessionInit {
     pub job_id: Option<String>,
     pub requested_model: Option<String>,
     pub is_resumed: bool,
+    pub history_preview: bool,
     pub ui_prefs: Rc<UiPrefsStore>,
 }
 
@@ -185,7 +191,11 @@ enum ScrollIntent {
 
 type BootstrapData = (
     Option<transcript::ParsedTranscript>,
-    (Vec<HostSessionEvent>, Receiver<HostSessionEvent>),
+    (
+        Vec<HostSessionEvent>,
+        Receiver<HostSessionEvent>,
+        Arc<EventPumpShared>,
+    ),
     Vec<UserInputRequest>,
 );
 
@@ -213,6 +223,7 @@ pub struct ChatSessionView {
     ui_prefs: Rc<UiPrefsStore>,
     is_dispatched_job: Cell<bool>,
     is_resumed: Cell<bool>,
+    history_preview: Cell<bool>,
     explicit_requested_model: RefCell<Option<String>>,
     error_banner: gtk4::Box,
     error_label: gtk4::Label,
@@ -319,6 +330,7 @@ impl ChatSessionView {
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: Rc::new(UiPrefsStore::in_memory()),
             },
             callbacks,
@@ -528,8 +540,9 @@ impl ChatSessionView {
             home: init.home,
             worker: worker.clone(),
             ui_prefs: init.ui_prefs,
-            is_dispatched_job: Cell::new(init.job_id.is_some()),
+            is_dispatched_job: Cell::new(init.job_id.is_some() || init.history_preview),
             is_resumed: Cell::new(init.is_resumed),
+            history_preview: Cell::new(init.history_preview),
             explicit_requested_model: RefCell::new(requested_model),
             error_banner,
             error_label,
@@ -574,15 +587,23 @@ impl ChatSessionView {
             fallback_model: RefCell::new(None),
             permission_mode: Cell::new(PermissionMode::Interactive),
             confirmed_permission_mode: Cell::new(PermissionMode::Interactive),
-            permission_locked: Cell::new(false),
-            can_switch_permission_live: Cell::new(true),
+            permission_locked: Cell::new(init.history_preview),
+            can_switch_permission_live: Cell::new(!init.history_preview),
             permission_in_flight: Cell::new(false),
             pending_permission_modes: RefCell::new(VecDeque::new()),
             queued_user_turns: RefCell::new(Vec::new()),
             pending_inbox_count: Cell::new(0),
-            session_state: Cell::new(SessionState::Starting),
-            live_stream_state: Cell::new(LiveStreamState::None),
-            exited: Cell::new(false),
+            session_state: Cell::new(if init.history_preview {
+                SessionState::Exited
+            } else {
+                SessionState::Starting
+            }),
+            live_stream_state: Cell::new(if init.history_preview {
+                LiveStreamState::Exited
+            } else {
+                LiveStreamState::None
+            }),
+            exited: Cell::new(init.history_preview),
             torn_down: Cell::new(false),
             abnormal_exit: Cell::new(false),
             had_retryable_error: Cell::new(false),
@@ -661,7 +682,20 @@ impl ChatSessionView {
         view.widget.add_controller(view_keys);
 
         view.bind_scroll_and_resize();
-        view.subscribe_events();
+        if init.history_preview {
+            view.composer.set_busy(false);
+            view.composer.set_ready(false);
+            view.composer.set_enabled(false);
+            view.composer
+                .set_permission_state(PermissionMode::Interactive, true, false);
+            view.exited_label
+                .set_text(text(Key::ChatSessionExitedLabel));
+            view.refresh_exited_bar();
+            view.welcome_box.set_title(text(Key::Loading));
+            view.load_history_preview_transcript();
+        } else {
+            view.subscribe_events();
+        }
         view
     }
 
@@ -828,6 +862,36 @@ impl ChatSessionView {
         }
     }
 
+    fn load_history_preview_transcript(self: &Rc<Self>) {
+        let id = self.session_id.clone();
+        self.worker.call(
+            move |state| {
+                state
+                    .host
+                    .as_ref()?
+                    .load_session_transcript(&id)
+                    .ok()
+                    .flatten()
+                    .map(|raw| transcript::parse_transcript(&raw))
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |parsed_transcript: Option<transcript::ParsedTranscript>| {
+                    if this.torn_down.get() {
+                        return;
+                    }
+                    let restored = parsed_transcript
+                        .is_some_and(|parsed| this.restore_parsed_transcript(parsed));
+                    if !restored && this.timeline.borrow().is_empty() {
+                        this.welcome_box
+                            .set_title(text(Key::ChatSessionExitedLabel));
+                    }
+                }
+            ),
+        );
+    }
+
     fn subscribe_events(self: &Rc<Self>) {
         let id = self.session_id.clone();
         self.worker.call(
@@ -839,9 +903,31 @@ impl ChatSessionView {
                     .ok()
                     .flatten()
                     .map(|raw| transcript::parse_transcript(&raw));
-                let subscription = state.host.as_ref()?.subscribe_session_events(&id)?;
+                let shared = Arc::new(EventPumpShared {
+                    state: Mutex::new(EventPumpState {
+                        queue: VecDeque::new(),
+                        wake_pending: false,
+                        disconnected: false,
+                        stop: false,
+                        notified: false,
+                    }),
+                    condvar: Condvar::new(),
+                });
+                let wake_cb = {
+                    let shared = shared.clone();
+                    Arc::new(move || {
+                        if let Ok(mut guard) = shared.state.lock() {
+                            guard.notified = true;
+                            shared.condvar.notify_all();
+                        }
+                    }) as Arc<dyn Fn() + Send + Sync>
+                };
+                let (history, receiver) = state
+                    .host
+                    .as_ref()?
+                    .subscribe_session_events_with_wake(&id, Some(wake_cb))?;
                 let pending_inputs = state.pending_user_inputs(&id);
-                Some((transcript, subscription, pending_inputs))
+                Some((transcript, (history, receiver, shared), pending_inputs))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
@@ -850,13 +936,15 @@ impl ChatSessionView {
                     if this.torn_down.get() || this.exited.get() {
                         return;
                     }
-                    if let Some((parsed_transcript, (history, receiver), pending_inputs)) = loaded {
+                    if let Some((parsed_transcript, (history, receiver, shared), pending_inputs)) =
+                        loaded
+                    {
                         if let Some(parsed) = parsed_transcript {
                             this.restore_parsed_transcript(parsed);
                         }
                         this.apply_initial_events(history);
                         this.apply_pending_user_inputs(pending_inputs);
-                        this.start_polling(receiver);
+                        this.start_polling(receiver, shared);
                     }
                 }
             ),
@@ -960,24 +1048,22 @@ impl ChatSessionView {
         }
     }
 
-    fn start_polling(self: &Rc<Self>, receiver: Receiver<HostSessionEvent>) {
+    fn start_polling(
+        self: &Rc<Self>,
+        receiver: Receiver<HostSessionEvent>,
+        shared: Arc<EventPumpShared>,
+    ) {
         self.stop_event_pump();
         if self.torn_down.get() || self.exited.get() {
             return;
         }
         let pump_id = NEXT_EVENT_PUMP_ID.fetch_add(1, Ordering::Relaxed);
-        let state = Arc::new(Mutex::new(EventPumpState {
-            queue: VecDeque::new(),
-            wake_pending: false,
-            disconnected: false,
-            stop: false,
-        }));
         SESSION_WAKE_REGISTRY.with(|registry| {
             registry.borrow_mut().insert(pump_id, Rc::downgrade(self));
         });
         *self.event_pump.borrow_mut() = Some(EventPumpHandle {
             id: pump_id,
-            state: state.clone(),
+            shared: shared.clone(),
         });
         self.event_sub_active.set(true);
 
@@ -986,67 +1072,61 @@ impl ChatSessionView {
             .name("anulus-session-events".to_owned())
             .spawn(move || {
                 loop {
-                    match receiver.recv_timeout(Duration::from_millis(EVENT_PUMP_RECV_TIMEOUT_MS)) {
-                        Ok(first) => {
-                            let should_wake = {
-                                let Ok(mut guard) = state.lock() else {
-                                    break;
-                                };
-                                if guard.stop {
-                                    break;
-                                }
-                                guard.queue.push_back(first);
-                                for _ in 1..EVENT_PUMP_MAX_BATCH {
-                                    match receiver.try_recv() {
-                                        Ok(event) => guard.queue.push_back(event),
-                                        Err(_) => break,
-                                    }
-                                }
-                                if guard.wake_pending {
-                                    false
-                                } else {
-                                    guard.wake_pending = true;
-                                    true
-                                }
-                            };
-                            if should_wake {
-                                main_context.invoke(move || {
-                                    ChatSessionView::drain_event_pump(pump_id);
-                                });
-                            }
-                        }
-                        Err(RecvTimeoutError::Timeout) => {
-                            let Ok(guard) = state.lock() else {
-                                break;
-                            };
-                            if guard.stop {
+                    let mut disconnected = false;
+                    let mut drained = false;
+                    let mut should_wake = false;
+                    let mut batch = Vec::new();
+                    for _ in 0..EVENT_PUMP_MAX_BATCH {
+                        match receiver.try_recv() {
+                            Ok(event) => batch.push(event),
+                            Err(TryRecvError::Empty) => break,
+                            Err(TryRecvError::Disconnected) => {
+                                disconnected = true;
                                 break;
                             }
-                        }
-                        Err(RecvTimeoutError::Disconnected) => {
-                            let should_wake = {
-                                let Ok(mut guard) = state.lock() else {
-                                    break;
-                                };
-                                if guard.stop {
-                                    break;
-                                }
-                                guard.disconnected = true;
-                                if guard.wake_pending {
-                                    false
-                                } else {
-                                    guard.wake_pending = true;
-                                    true
-                                }
-                            };
-                            if should_wake {
-                                main_context.invoke(move || {
-                                    ChatSessionView::drain_event_pump(pump_id);
-                                });
-                            }
-                            break;
                         }
                     }
+                    if !batch.is_empty() || disconnected {
+                        drained = true;
+                        let Ok(mut guard) = shared.state.lock() else {
+                            break;
+                        };
+                        if guard.stop {
+                            break;
+                        }
+                        guard.queue.extend(batch);
+                        if disconnected {
+                            guard.disconnected = true;
+                        }
+                        if !guard.wake_pending {
+                            guard.wake_pending = true;
+                            should_wake = true;
+                        }
+                    }
+                    if should_wake {
+                        main_context.invoke(move || {
+                            ChatSessionView::drain_event_pump(pump_id);
+                        });
+                    }
+                    if disconnected {
+                        break;
+                    }
+                    if drained {
+                        continue;
+                    }
+                    let Ok(mut guard) = shared.state.lock() else {
+                        break;
+                    };
+                    while !guard.stop && !guard.notified {
+                        guard = match shared.condvar.wait(guard) {
+                            Ok(next) => next,
+                            Err(_) => return,
+                        };
+                    }
+                    if guard.stop {
+                        break;
+                    }
+                    guard.notified = false;
                 }
             });
     }
@@ -1064,12 +1144,12 @@ impl ChatSessionView {
             });
             return;
         };
-        let state = match this.event_pump.borrow().as_ref() {
-            Some(handle) if handle.id == pump_id => handle.state.clone(),
+        let shared = match this.event_pump.borrow().as_ref() {
+            Some(handle) if handle.id == pump_id => handle.shared.clone(),
             _ => return,
         };
         let (batch, has_more, disconnected, stopped) = {
-            let Ok(mut guard) = state.lock() else {
+            let Ok(mut guard) = shared.state.lock() else {
                 this.stop_event_pump();
                 return;
             };
@@ -1119,9 +1199,10 @@ impl ChatSessionView {
             SESSION_WAKE_REGISTRY.with(|registry| {
                 registry.borrow_mut().remove(&handle.id);
             });
-            if let Ok(mut guard) = handle.state.lock() {
+            if let Ok(mut guard) = handle.shared.state.lock() {
                 guard.stop = true;
                 guard.queue.clear();
+                handle.shared.condvar.notify_all();
             }
         }
     }
@@ -1148,7 +1229,7 @@ impl ChatSessionView {
     }
 
     pub fn apply_acp_replay(self: &Rc<Self>, replayed: &[ReplayedEntry]) -> bool {
-        if self.restored_history.get() {
+        if self.history_preview.get() || self.restored_history.get() {
             return false;
         }
         let mut scrubbed = replayed.to_vec();
@@ -1309,6 +1390,7 @@ impl ChatSessionView {
 
     fn maybe_load_acp_replay(self: &Rc<Self>) {
         if self.torn_down.get()
+            || self.history_preview.get()
             || self.restored_history.get()
             || self.acp_replay_checked.replace(true)
         {
@@ -2268,7 +2350,7 @@ impl ChatSessionView {
     }
 
     pub fn sync_overview(self: &Rc<Self>, session: &SessionOverview) {
-        if self.torn_down.get() {
+        if self.torn_down.get() || self.history_preview.get() {
             return;
         }
         if !session.engine.trim().is_empty() && *self.engine.borrow() != session.engine {
@@ -3096,6 +3178,9 @@ impl ChatSessionView {
     }
 
     pub fn transcript_save_payload(&self) -> Option<(String, u64, String)> {
+        if self.history_preview.get() {
+            return None;
+        }
         let entries = self.snapshot_transcript_entries();
         if entries.is_empty() {
             return None;
@@ -3119,7 +3204,7 @@ impl ChatSessionView {
     }
 
     fn persist_transcript(self: &Rc<Self>) {
-        if self.torn_down.get() {
+        if self.torn_down.get() || self.history_preview.get() {
             return;
         }
         let entries = self.snapshot_transcript_entries();
@@ -3157,6 +3242,9 @@ impl ChatSessionView {
 
     #[cfg(test)]
     fn persist_transcript_on_teardown(self: &Rc<Self>) {
+        if self.history_preview.get() {
+            return;
+        }
         let Some((id, save_version, json)) = self.transcript_save_payload() else {
             return;
         };
@@ -3312,6 +3400,9 @@ impl ChatSessionView {
     }
 
     pub fn take_teardown_transcript_payload(&self) -> Option<(String, u64, String)> {
+        if self.history_preview.get() {
+            return None;
+        }
         if self.transcript_dirty.get() || !self.timeline.borrow().is_empty() {
             self.transcript_save_payload()
         } else {
@@ -3320,6 +3411,9 @@ impl ChatSessionView {
     }
 
     pub fn mark_missing_from_overview(self: &Rc<Self>) {
+        if self.history_preview.get() {
+            return;
+        }
         self.stop_event_pump();
         if let Some(source) = self.resize_source.borrow_mut().take() {
             source.remove();
@@ -3528,6 +3622,11 @@ impl ChatSessionView {
     #[cfg(test)]
     pub fn test_is_exited(&self) -> bool {
         self.exited.get() || self.abnormal_exit.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_is_history_preview(&self) -> bool {
+        self.history_preview.get()
     }
 
     #[cfg(test)]

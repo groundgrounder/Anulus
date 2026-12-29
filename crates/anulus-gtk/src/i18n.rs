@@ -219,6 +219,7 @@ resources! {
     ReceiptDismissBtn => ("已处理", "Mark Handled"),
     ReturnBtn => ("返回上级", "Return to Parent"),
     StopBtn => ("中止", "Terminate"),
+    RemoveFromListBtn => ("移出列表", "Remove from List"),
     BackBtn => ("返回文件夹", "Back to Folder"),
     ExternalBtn => ("外部打开", "Open Externally"),
     EditSourceBtn => ("编辑源码", "Edit Source"),

@@ -1,5 +1,6 @@
 use anulus_core::{
-    AnulusHost, Config, EngineCatalogEntry, HostOverview, StatsFilter, StatsReport,
+    AnulusHost, Config, EngineCatalogEntry, HostOverview, HostOverviewUpdate, StatsFilter,
+    StatsReport,
     agent::{ReplayedEntry, SessionControls, SubagentInfo},
     orchestrator::{HostOptions, RuntimeOutputFilter},
 };
@@ -134,6 +135,7 @@ pub struct Backend {
     pub host: Option<Arc<AnulusHost>>,
     pub config_path: PathBuf,
     pub config_fingerprint: Option<crate::settings::model::ConfigFingerprint>,
+    last_overview_host: RefCell<Option<std::sync::Weak<AnulusHost>>>,
     home: PathBuf,
     xdg_config_home: Option<OsString>,
     resolved_path_env: Option<OsString>,
@@ -166,6 +168,7 @@ impl Backend {
             host: None,
             config_path: PathBuf::new(),
             config_fingerprint: None,
+            last_overview_host: RefCell::new(None),
             home: PathBuf::new(),
             xdg_config_home: None,
             resolved_path_env: None,
@@ -346,6 +349,7 @@ impl Backend {
     }
 
     pub fn clear_host(&mut self) {
+        self.last_overview_host.borrow_mut().take();
         drop(self.host.take());
     }
 
@@ -373,6 +377,38 @@ impl Backend {
         let filter = host.runtime_output_filter();
         scrub_overview(&mut overview, &filter);
         Ok(overview)
+    }
+
+    pub fn overview_status_if_changed(
+        &self,
+        since_revision: Option<u64>,
+    ) -> Outcome<HostOverviewUpdate> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| "host unavailable".to_owned())?;
+        let same_host = self
+            .last_overview_host
+            .borrow()
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|prev| Arc::ptr_eq(&prev, host));
+        let effective_since = if same_host { since_revision } else { None };
+        let mut update = host
+            .overview_if_changed(effective_since)
+            .map_err(|error| self.error(error))?;
+        *self.last_overview_host.borrow_mut() = Some(Arc::downgrade(host));
+        if let Some(overview) = update.overview.as_mut() {
+            let filter = host.runtime_output_filter();
+            scrub_overview(overview, &filter);
+        }
+        Ok(update)
+    }
+
+    pub fn dismiss_exited_session(&self, session_id: &str) -> Outcome<()> {
+        self.host()?
+            .dismiss_exited_session(session_id)
+            .map_err(|error| self.error(error))
     }
 
     pub fn stats_report(&self, filter: &StatsFilter<'_>) -> Outcome<StatsReport> {

@@ -387,12 +387,6 @@ impl SessionStage {
         self.sessions.borrow().keys().cloned().collect()
     }
 
-    pub fn mark_session_missing_from_overview(&self, id: &str) {
-        if let Some(view) = self.sessions.borrow().get(id).cloned() {
-            view.mark_missing_from_overview();
-        }
-    }
-
     pub fn evict_missing_session(&self, worker: &Worker, id: &str) {
         let old = self.sessions.borrow_mut().remove(id);
         if let Some(old) = old {
@@ -409,6 +403,10 @@ impl SessionStage {
                 self.stack.set_visible_child_name("welcome");
             }
         }
+    }
+
+    pub fn show_welcome(&self) {
+        self.stack.set_visible_child_name("welcome");
     }
 
     pub fn select_session(&self, id: &str) {
@@ -504,6 +502,11 @@ impl SessionStage {
     #[cfg(test)]
     pub fn test_session_view(&self, id: &str) -> Option<Rc<ChatSessionView>> {
         self.sessions.borrow().get(id).cloned()
+    }
+
+    #[cfg(test)]
+    pub fn test_visible_child_name(&self) -> Option<String> {
+        self.stack.visible_child_name().map(|name| name.to_string())
     }
 }
 

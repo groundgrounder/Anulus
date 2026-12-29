@@ -14,9 +14,10 @@ use crate::{
     },
 };
 use anulus_core::{
-    AnulusHost, HistorySessionStatus, HostOverview, ProtocolPermissionMode, Role,
-    SessionHistoryEntry, UndeliveredReceipt, WorkspaceOverview,
-    agent::{PermissionMode, SessionState},
+    AccessMode, AnulusHost, HistorySessionStatus, HostOverview, ProtocolPermissionMode,
+    ProtocolSessionOverview, Role, SessionHistoryEntry, SessionOverview, UndeliveredReceipt,
+    WorkspaceOverview,
+    agent::{PermissionMode, SessionControls, SessionState},
     config::ProxyOverride,
     orchestrator::{HostError, SessionRequest},
     routing::StackCandidate,
@@ -496,6 +497,8 @@ pub struct Window {
     diagnostics: gtk4::Button,
     toast: adw::ToastOverlay,
     overview: RefCell<Option<HostOverview>>,
+    transient_preview: RefCell<Option<SessionOverview>>,
+    last_overview_revision: Cell<Option<u64>>,
     choices: RefCell<Option<Choices>>,
     launch_meta: RefCell<BTreeMap<String, SessionLaunchMeta>>,
     restarting_sessions: RefCell<BTreeSet<String>>,
@@ -707,6 +710,8 @@ impl Window {
             diagnostics,
             toast,
             overview: RefCell::new(None),
+            transient_preview: RefCell::new(None),
+            last_overview_revision: Cell::new(None),
             choices: RefCell::new(None),
             launch_meta: RefCell::new(BTreeMap::new()),
             restarting_sessions: RefCell::new(BTreeSet::new()),
@@ -1035,6 +1040,7 @@ impl Window {
     pub(crate) fn finish_host_start(self: &Rc<Self>, choices: Choices) {
         self.config_reload_gen
             .set(self.config_reload_gen.get().wrapping_add(1));
+        self.last_overview_revision.set(None);
         *self.choices.borrow_mut() = Some(choices);
         self.stage.show_ready();
         self.render_context();
@@ -1314,6 +1320,7 @@ impl Window {
                     }
                     match result {
                         Ok(choices) => {
+                            this.last_overview_revision.set(None);
                             this.refresh_choices(choices);
                             this.notice(Key::ConfigReloadedToast);
                             if let Some(ctrl) = this
@@ -1577,7 +1584,21 @@ impl Window {
     #[cfg(test)]
     pub fn test_render_overview(self: &Rc<Self>, overview: HostOverview) {
         self.test_pause_auto_refresh();
+        self.last_overview_revision.set(None);
         self.render(overview);
+    }
+
+    #[cfg(test)]
+    pub fn test_last_overview_revision(&self) -> Option<u64> {
+        self.last_overview_revision.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_transient_preview_id(&self) -> Option<String> {
+        self.transient_preview
+            .borrow()
+            .as_ref()
+            .map(|preview| preview.session_id.clone())
     }
 
     #[cfg(test)]
@@ -1671,6 +1692,11 @@ impl Window {
     #[cfg(test)]
     pub fn test_has_session_context_popover(&self) -> bool {
         self.active_session_context_popover.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub fn test_session_context_popover(&self) -> Option<gtk4::PopoverMenu> {
+        self.active_session_context_popover.borrow().clone()
     }
 
     #[cfg(test)]
@@ -1811,9 +1837,36 @@ impl Window {
     }
 
     fn current(&self) -> Option<anulus_core::SessionOverview> {
-        let active = self.active.borrow();
-        let id = active.as_deref()?;
-        self.session_by_id(id)
+        let id = self.active.borrow().clone()?;
+        self.session_by_id(&id).or_else(|| {
+            self.transient_preview
+                .borrow()
+                .as_ref()
+                .filter(|preview| preview.session_id == id)
+                .cloned()
+        })
+    }
+
+    fn evict_transient_preview_except(&self, keep_id: Option<&str>) -> bool {
+        let old_id = {
+            let mut slot = self.transient_preview.borrow_mut();
+            match slot.as_ref() {
+                Some(preview) if keep_id != Some(preview.session_id.as_str()) => {
+                    slot.take().map(|preview| preview.session_id)
+                }
+                _ => None,
+            }
+        };
+        if let Some(id) = old_id {
+            let was_active = self.active.borrow().as_deref() == Some(id.as_str());
+            self.stage.remove_session_view(&id);
+            if was_active && keep_id.is_none() {
+                *self.active.borrow_mut() = None;
+                self.stage.show_welcome();
+                return true;
+            }
+        }
+        false
     }
 
     fn attach(self: &Rc<Self>, app: &adw::Application) {
@@ -2084,6 +2137,8 @@ impl Window {
         self.editor.dismiss_context_popover();
         self.cancel_all_restart_waits();
         self.ui_prefs.flush();
+        self.last_overview_revision.set(None);
+        self.evict_transient_preview_except(None);
         self.stage.teardown_after_flush();
         self.worker.call(
             |state| state.clear_host(),
@@ -2144,12 +2199,24 @@ impl Window {
         y: f64,
     ) {
         self.dismiss_session_context_popover();
-        let popover = ui::context_popover_menu(
-            anchor,
-            x,
-            y,
-            "session-ctx",
-            vec![vec![ui::MenuAction::new(
+        let is_exited = self.session_by_id(&session_id).is_some_and(|session| {
+            session.protocol.exit.is_some() || session.protocol.state == SessionState::Exited
+        });
+        let action = if is_exited {
+            ui::MenuAction::new(
+                "remove",
+                text(Key::RemoveFromListBtn),
+                true,
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || {
+                        this.dismiss_exited_session(session_id.clone());
+                    }
+                ),
+            )
+        } else {
+            ui::MenuAction::new(
                 "stop",
                 text(Key::StopBtn),
                 true,
@@ -2160,8 +2227,9 @@ impl Window {
                         this.kill_session(session_id.clone());
                     }
                 ),
-            )]],
-        );
+            )
+        };
+        let popover = ui::context_popover_menu(anchor, x, y, "session-ctx", vec![vec![action]]);
         popover.connect_closed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -2398,10 +2466,16 @@ impl Window {
                         || entry.status == HistorySessionStatus::Running)
             })
         });
-        if live {
+        let in_overview = self.session_by_id(&entry.session_id).is_some();
+        if live || (is_dispatched_history_entry(&entry) && in_overview) {
             self.select(&entry.session_id);
             return;
         }
+        if is_dispatched_history_entry(&entry) {
+            self.open_history_preview(entry);
+            return;
+        }
+        self.evict_transient_preview_except(None);
         let external_id = nonblank_owned(entry.external_session_id.as_deref());
         if external_id.is_none() {
             alert(&self.widget, Key::ChatHistoryResumeNoExternalError, None);
@@ -2481,6 +2555,108 @@ impl Window {
         );
     }
 
+    fn open_history_preview(self: &Rc<Self>, entry: SessionHistoryEntry) {
+        self.evict_transient_preview_except(Some(&entry.session_id));
+        let cwd = self
+            .overview
+            .borrow()
+            .as_ref()
+            .and_then(|overview| {
+                overview
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.id == entry.workspace)
+                    .map(|ws| ws.path.clone())
+            })
+            .unwrap_or_else(|| self.home.clone());
+        let job_id = Some(
+            entry
+                .job_id
+                .clone()
+                .unwrap_or_else(|| entry.session_id.clone()),
+        );
+        let preview = SessionOverview {
+            session_id: entry.session_id.clone(),
+            label: entry.label.clone(),
+            title: nonblank_owned(Some(entry.title.as_str())),
+            brief_version: entry.brief_version.clone(),
+            role: entry.role,
+            workspace: entry.workspace.clone(),
+            cwd: cwd.clone(),
+            engine: entry.engine.clone(),
+            model: entry.model.clone(),
+            requested_model: entry.model.clone(),
+            job_id: job_id.clone(),
+            task_id: entry.task_id.clone(),
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: ProtocolSessionOverview {
+                protocol: entry.adapter,
+                state: SessionState::Exited,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: PermissionMode::Interactive,
+                access_mode: if entry.role == Role::Verify {
+                    AccessMode::ReadOnly
+                } else {
+                    AccessMode::Write
+                },
+                permission_locked: true,
+                can_switch_permission_live: false,
+                controls: SessionControls::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: entry.external_session_id.clone(),
+                exit: None,
+            },
+        };
+        let on_open = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |location| {
+                this.right.set_show_sidebar(true);
+                this.editor.open(location);
+            }
+        ));
+        let on_toast = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |message: String| {
+                this.show_toast(&message);
+            }
+        ));
+        *self.transient_preview.borrow_mut() = Some(preview.clone());
+        self.stage.open_session_view(
+            &self.worker,
+            ChatSessionInit {
+                session_id: entry.session_id.clone(),
+                engine: entry.engine,
+                cwd,
+                home: self.home.clone(),
+                job_id,
+                requested_model: preview.requested_model,
+                is_resumed: false,
+                history_preview: true,
+                ui_prefs: self.ui_prefs.clone(),
+            },
+            ChatSessionCallbacks {
+                on_open,
+                on_resume: Rc::new(|_| {}),
+                on_retry: Rc::new(|_| {}),
+                on_toast,
+            },
+        );
+        *self.active.borrow_mut() = Some(entry.session_id.clone());
+        self.stage.select_session(&entry.session_id);
+        self.render_tree();
+        self.render_context();
+    }
+
     fn refresh(self: &Rc<Self>) {
         if self.closing.get() {
             return;
@@ -2490,8 +2666,9 @@ impl Window {
             return;
         }
         let generation = self.refresh_generation.get();
+        let since_revision = self.last_overview_revision.get();
         self.worker.call(
-            |state| state.overview_status(),
+            move |state| state.overview_status_if_changed(since_revision),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -2501,8 +2678,11 @@ impl Window {
                         this.refresh_pending.set(false);
                         return;
                     }
-                    if let Ok(overview) = result {
-                        this.render(overview);
+                    if let Ok(update) = result {
+                        this.last_overview_revision.set(Some(update.revision));
+                        if let Some(overview) = update.overview {
+                            this.render(overview);
+                        }
                     }
                     if this.refresh_pending.replace(false) && !this.closing.get() {
                         this.refresh();
@@ -2519,6 +2699,34 @@ impl Window {
             .map(|session| session.session_id.clone())
             .collect();
         let restarting = self.restarting_sessions.borrow().clone();
+        let active_id = self.active.borrow().clone();
+        let previous_active = active_id.as_deref().and_then(|id| self.session_by_id(id));
+
+        let revived_preview_id = self
+            .transient_preview
+            .borrow()
+            .as_ref()
+            .filter(|preview| {
+                surviving_ids.contains(&preview.session_id)
+                    || restarting.contains(&preview.session_id)
+            })
+            .map(|preview| preview.session_id.clone());
+        let active_is_transient = if revived_preview_id.is_some() {
+            self.evict_transient_preview_except(None);
+            false
+        } else {
+            active_id.as_deref().is_some_and(|id| {
+                self.transient_preview
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|preview| preview.session_id == id)
+            })
+        };
+        let transient_preview_id = self
+            .transient_preview
+            .borrow()
+            .as_ref()
+            .map(|preview| preview.session_id.clone());
 
         for session in &overview.sessions {
             if !restarting.contains(&session.session_id) {
@@ -2526,16 +2734,14 @@ impl Window {
             }
         }
 
-        let active_id = self.active.borrow().clone();
         for mounted_id in self.stage.session_ids() {
-            if surviving_ids.contains(&mounted_id) || restarting.contains(&mounted_id) {
+            if surviving_ids.contains(&mounted_id)
+                || restarting.contains(&mounted_id)
+                || transient_preview_id.as_deref() == Some(mounted_id.as_str())
+            {
                 continue;
             }
-            if active_id.as_deref() == Some(mounted_id.as_str()) {
-                self.stage.mark_session_missing_from_overview(&mounted_id);
-            } else {
-                self.stage.evict_missing_session(&self.worker, &mounted_id);
-            }
+            self.stage.evict_missing_session(&self.worker, &mounted_id);
         }
 
         self.launch_meta
@@ -2548,6 +2754,18 @@ impl Window {
         let running_count = active_running_session_count(&overview);
         *self.overview.borrow_mut() = Some(overview);
         self.update_running_activity(running_count);
+
+        let active_exited_and_removed = active_id.as_deref().is_some_and(|id| {
+            !active_is_transient && !surviving_ids.contains(id) && !restarting.contains(id)
+        });
+        let fallback_target = if active_exited_and_removed {
+            self.overview.borrow().as_ref().and_then(|latest| {
+                select_exit_fallback_target(previous_active.as_ref(), latest, &surviving_ids)
+            })
+        } else {
+            None
+        };
+
         let request = self.selecting.borrow().clone();
         if let Some(id) = request
             && self.overview.borrow().as_ref().is_some_and(|overview| {
@@ -2559,6 +2777,19 @@ impl Window {
         {
             self.selecting.borrow_mut().take();
             self.select(&id);
+        } else if let Some(revived_id) = revived_preview_id
+            && active_id.as_deref() == Some(revived_id.as_str())
+            && surviving_ids.contains(&revived_id)
+            && !restarting.contains(&revived_id)
+        {
+            self.select(&revived_id);
+        } else if active_exited_and_removed {
+            if let Some(target_id) = fallback_target {
+                self.select(&target_id);
+            } else {
+                *self.active.borrow_mut() = None;
+                self.stage.show_welcome();
+            }
         }
         if self.editor.widget.is_visible() && self.active.borrow().is_none() {
             let root = self
@@ -2638,6 +2869,7 @@ impl Window {
                 move || {
                     let id = session.session_id.clone();
                     let previous_active = this.active.borrow().clone();
+                    this.evict_transient_preview_except(Some(&id));
                     this.ensure_session(&session);
                     this.stage.select_session(&id);
                     *this.active.borrow_mut() = Some(id.clone());
@@ -2704,6 +2936,7 @@ impl Window {
                 job_id: session.job_id.clone(),
                 requested_model: session.requested_model.clone(),
                 is_resumed,
+                history_preview: false,
                 ui_prefs: self.ui_prefs.clone(),
             },
             ChatSessionCallbacks {
@@ -3227,7 +3460,13 @@ impl Window {
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move || this.right.set_show_sidebar(true)
+                move || {
+                    this.right.set_show_sidebar(true);
+                    if this.evict_transient_preview_except(None) {
+                        this.render_tree();
+                        this.render_context();
+                    }
+                }
             ),
         );
     }
@@ -3240,6 +3479,22 @@ impl Window {
                     .kill_session(&id)
                     .map_err(|error| state.error(error))
             },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| match result {
+                    Ok(()) => this.refresh(),
+                    Err(error) => {
+                        alert(&this.widget, Key::GenericError, Some(&error));
+                    }
+                }
+            ),
+        );
+    }
+
+    pub fn dismiss_exited_session(self: &Rc<Self>, id: String) {
+        self.worker.call::<Outcome<()>>(
+            move |state| state.dismiss_exited_session(&id),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -3275,6 +3530,10 @@ impl Window {
     }
 
     pub fn new_session(self: &Rc<Self>, workspace: WorkspaceOverview) {
+        if self.evict_transient_preview_except(None) {
+            self.render_tree();
+            self.render_context();
+        }
         if let Some(dialog) = self.build_new_session_dialog(workspace) {
             dialog.present(Some(&self.widget));
         }
@@ -3762,4 +4021,38 @@ pub fn clear(container: &gtk4::Box) {
 
 pub fn message(key: Key) -> gtk4::Label {
     ui::wrapping_label_styled(Some(text(key)), &["empty-message"])
+}
+
+pub(crate) fn is_dispatched_history_entry(entry: &SessionHistoryEntry) -> bool {
+    entry.job_id.is_some() || matches!(entry.role, Role::L3 | Role::Verify | Role::L2Handoff)
+}
+
+fn select_exit_fallback_target(
+    previous_active: Option<&SessionOverview>,
+    overview: &HostOverview,
+    surviving_ids: &BTreeSet<String>,
+) -> Option<String> {
+    let prev = previous_active?;
+    if let Some(parent_id) = prev
+        .parent_session_id
+        .as_deref()
+        .filter(|pid| surviving_ids.contains(*pid))
+    {
+        return Some(parent_id.to_owned());
+    }
+    overview
+        .sessions
+        .iter()
+        .find(|session| {
+            session.workspace == prev.workspace
+                && session.protocol.exit.is_none()
+                && session.protocol.state != SessionState::Exited
+        })
+        .or_else(|| {
+            overview
+                .sessions
+                .iter()
+                .find(|session| session.workspace == prev.workspace)
+        })
+        .map(|session| session.session_id.clone())
 }

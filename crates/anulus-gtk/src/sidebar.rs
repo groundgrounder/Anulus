@@ -624,23 +624,21 @@ fn session_row(
             move || window.select(&id)
         ),
     );
-    if session.protocol.exit.is_none() && session.protocol.state != SessionState::Exited {
-        let click = gtk4::GestureClick::builder().button(3).build();
-        click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
-        let anchor = row.upcast_ref::<gtk4::Widget>().downgrade();
-        let kill_id = session.session_id.clone();
-        click.connect_pressed(glib::clone!(
-            #[weak]
-            window,
-            move |gesture, _, x, y| {
-                gesture.set_state(gtk4::EventSequenceState::Claimed);
-                if let Some(anchor) = anchor.upgrade() {
-                    window.show_session_context_menu(&anchor, kill_id.clone(), x, y);
-                }
+    let click = gtk4::GestureClick::builder().button(3).build();
+    click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+    let anchor = row.upcast_ref::<gtk4::Widget>().downgrade();
+    let target_id = session.session_id.clone();
+    click.connect_pressed(glib::clone!(
+        #[weak]
+        window,
+        move |gesture, _, x, y| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            if let Some(anchor) = anchor.upgrade() {
+                window.show_session_context_menu(&anchor, target_id.clone(), x, y);
             }
-        ));
-        row.add_controller(click);
-    }
+        }
+    ));
+    row.add_controller(click);
     row
 }
 

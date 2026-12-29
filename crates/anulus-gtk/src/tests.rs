@@ -8074,6 +8074,7 @@ general = [{ engine = "primary" }]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: window.ui_prefs.clone(),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -8260,6 +8261,7 @@ general = [{ engine = "primary" }]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: window.ui_prefs.clone(),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -9605,6 +9607,7 @@ code = [{{ engine = "beta" }}]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: isolated_prefs.clone(),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -9646,6 +9649,7 @@ code = [{{ engine = "beta" }}]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: isolated_prefs.clone(),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -9667,6 +9671,7 @@ code = [{{ engine = "beta" }}]
                 job_id: Some("job-dispatched-1".into()),
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: isolated_prefs.clone(),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -10184,6 +10189,7 @@ fn xvfb_sticky_bottom_error_detail_dispatched_retry_guard_and_clipboard_paste() 
                 job_id: Some("job-99".into()),
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: Rc::new(prefs::UiPrefsStore::in_memory()),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -10899,6 +10905,7 @@ general = [{{ engine = "acp-history-mock" }}]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: reloaded_prefs.clone(),
             },
             chat::ChatSessionCallbacks::noop(),
@@ -10928,6 +10935,7 @@ general = [{{ engine = "acp-history-mock" }}]
                 job_id: None,
                 requested_model: None,
                 is_resumed: true,
+                history_preview: false,
                 ui_prefs: reloaded_prefs,
             },
             chat::ChatSessionCallbacks::noop(),
@@ -13876,21 +13884,27 @@ general = [{{ engine = "acp-inplace" }}]
         );
         assert_eq!(all_sessions_after_retry[0].session_id, sid);
 
-        // B. Kill session, then click Resume -> reuses exact same session_id and keeps sample-pro / high.
+        // B. Kill session (normal exit archives it out of overview), then restore via history entry
+        //    -> reuses exact same session_id and keeps sample-pro / high.
         host.kill_session(&sid).unwrap();
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(25));
             host.session_protocol(&sid)
                 .is_none_or(|p| p.state == SessionState::Exited || p.exit.is_some())
+                && !host
+                    .overview_status()
+                    .unwrap()
+                    .sessions
+                    .iter()
+                    .any(|s| s.session_id == sid)
         });
-        let exited_ov = host
-            .overview_status()
+        let history_entry = host
+            .list_session_history(Some("studio"))
             .unwrap()
-            .sessions
             .into_iter()
-            .find(|s| s.session_id == sid)
-            .unwrap();
-        window.test_resume_session(&exited_ov, EngineSessionId("sh-inplace-1".into()));
+            .find(|entry| entry.session_id == sid)
+            .expect("killed session must be retained in history");
+        window.test_activate_history_entry(history_entry);
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(25));
             !window.test_is_restarting(&sid)
@@ -14742,6 +14756,7 @@ general = [{{ engine = "acp-serial" }}]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: prefs_store,
             },
             chat::ChatSessionCallbacks::noop(),
@@ -16114,6 +16129,7 @@ general = [{{ engine = "acp-qcancel" }}]
                 job_id: None,
                 requested_model: None,
                 is_resumed: false,
+                history_preview: false,
                 ui_prefs: Rc::new(prefs::UiPrefsStore::in_memory()),
             },
             cbs,
@@ -29221,5 +29237,667 @@ fn wave3_native_checkbuttons_copy_button_markdown_icons_and_diagram_a11y() {
         assert_eq!(opened.borrow().as_slice(), &[arch_path]);
         diagram_card.test_clear_focus();
         assert!(diagram_card.test_focused_node_id().is_none());
+    });
+}
+
+#[test]
+fn anl_lnx_21_focus_exit_evicts_and_falls_back_three_tiers() {
+    use anulus_core::{
+        AccessMode, HostOverview, ProtocolKind, ProtocolSessionOverview, Role, SessionOverview,
+        WorkspaceOverview,
+        agent::{PermissionMode, SessionControls, SessionState},
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws_a = root.join("ws-a");
+        let ws_b = root.join("ws-b");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            r#"
+[level1]
+id = "ws-a"
+path = "ws-a"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "true"]
+
+[profiles]
+general = [{ engine = "primary" }]
+"#,
+        )
+        .unwrap();
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx21Fallback")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some() && !window.test_is_refreshing()
+        });
+
+        let make_session =
+            |id: &str, ws: &str, cwd: &Path, role: Role, parent: Option<&str>| SessionOverview {
+                session_id: id.into(),
+                label: Some(id.into()),
+                title: None,
+                brief_version: None,
+                role,
+                workspace: ws.into(),
+                cwd: cwd.to_path_buf(),
+                engine: "primary".into(),
+                model: None,
+                requested_model: None,
+                job_id: (role == Role::L3).then(|| format!("job-{id}")),
+                task_id: None,
+                governance_workspace: None,
+                parent_session_id: parent.map(str::to_owned),
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol: ProtocolSessionOverview {
+                    protocol: ProtocolKind::Acp,
+                    state: SessionState::Ready,
+                    pending_approvals: Vec::new(),
+                    pending_inbox_count: 0,
+                    queued_user_turns: Vec::new(),
+                    permission_mode: PermissionMode::Interactive,
+                    access_mode: AccessMode::Write,
+                    permission_locked: false,
+                    can_switch_permission_live: true,
+                    controls: SessionControls::default(),
+                    active_turn: None,
+                    capabilities: None,
+                    engine_session_id: None,
+                    exit: None,
+                },
+            };
+        let make_overview = |sessions: Vec<SessionOverview>| HostOverview {
+            workspaces: vec![
+                WorkspaceOverview {
+                    id: "ws-a".into(),
+                    path: ws_a.clone(),
+                    role: Role::L2Interactive,
+                    parent: None,
+                },
+                WorkspaceOverview {
+                    id: "ws-b".into(),
+                    path: ws_b.clone(),
+                    role: Role::L2Interactive,
+                    parent: None,
+                },
+            ],
+            tasks: Vec::new(),
+            sessions,
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: std::collections::BTreeMap::new(),
+        };
+
+        let parent = make_session("sess-parent", "ws-a", &ws_a, Role::L2Interactive, None);
+        let sibling = make_session("sess-sibling", "ws-a", &ws_a, Role::L2Interactive, None);
+        let child = make_session("sess-child", "ws-a", &ws_a, Role::L3, Some("sess-parent"));
+        let other = make_session("sess-other", "ws-b", &ws_b, Role::L2Interactive, None);
+
+        window.test_render_overview(make_overview(vec![
+            parent.clone(),
+            sibling.clone(),
+            child,
+            other.clone(),
+        ]));
+        window.select("sess-child");
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view("sess-child")
+                .is_some()
+        );
+        assert_eq!(window.active.borrow().as_deref(), Some("sess-child"));
+
+        // Tier 1: child exits cleanly -> view evicted and focus returns to surviving parent.
+        window.test_render_overview(make_overview(vec![parent, sibling.clone(), other.clone()]));
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view("sess-child")
+                .is_none()
+        );
+        assert_eq!(window.active.borrow().as_deref(), Some("sess-parent"));
+
+        // Tier 2: parent exits cleanly -> view evicted and focus jumps to same-workspace session.
+        window.test_render_overview(make_overview(vec![sibling, other.clone()]));
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view("sess-parent")
+                .is_none()
+        );
+        assert_eq!(window.active.borrow().as_deref(), Some("sess-sibling"));
+
+        // Tier 3: last session in ws-a exits -> view evicted and stage returns to welcome (never ws-b).
+        window.test_render_overview(make_overview(vec![other]));
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view("sess-sibling")
+                .is_none()
+        );
+        assert!(window.active.borrow().is_none());
+        assert_eq!(
+            window.test_stage().test_visible_child_name().as_deref(),
+            Some("welcome")
+        );
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_21_exited_row_right_click_remove_from_list() {
+    use anulus_core::{
+        Config, Role,
+        agent::SessionState,
+        orchestrator::{HostOptions, SessionRequest},
+        routing::StackCandidate,
+    };
+    use i18n::{Key, text};
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let live_sh = root.join("live.sh");
+        std::fs::write(&live_sh, "while IFS= read -r _; do :; done\n").unwrap();
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "studio"
+path = "ws"
+
+[engines.live]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = [{live_sh:?}]
+
+[engines.crash]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", "exit 7"]
+
+[profiles]
+general = [{{ engine = "live" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "lnx21-dismiss-host",
+                    std::path::PathBuf::from("/bin/true"),
+                    root.to_path_buf(),
+                )
+                .with_data_dir(data_dir),
+            )
+            .unwrap(),
+        );
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx21ContextMenu")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path,
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some() && !window.test_is_refreshing()
+        });
+        let attached = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        let mut crash_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        crash_req.stack_override.push(StackCandidate {
+            engine: "crash".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let crashed_sid = host.open_session(crash_req).unwrap();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            host.session_protocol(&crashed_sid)
+                .is_some_and(|proto| proto.state == SessionState::Exited)
+        });
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions
+                    .iter()
+                    .any(|session| session.session_id == crashed_sid)
+            })
+        });
+        window.select(&crashed_sid);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view(&crashed_sid)
+                .is_some()
+        );
+
+        let rows = find_widgets_with_class(window.tree.upcast_ref(), "session-row");
+        assert_eq!(rows.len(), 1);
+        let controllers = rows[0].observe_controllers();
+        let has_right_click = (0..controllers.n_items()).any(|idx| {
+            controllers
+                .item(idx)
+                .unwrap()
+                .downcast::<gtk4::GestureClick>()
+                .is_ok_and(|click| click.button() == 3)
+        });
+        assert!(
+            has_right_click,
+            "exited session row must bind button 3 menu"
+        );
+
+        // Exited session row exposes RemoveFromListBtn and removes row + view on activation.
+        window.test_show_session_context_menu(&rows[0], crashed_sid.clone());
+        let exited_pop = window
+            .test_session_context_popover()
+            .expect("exited context menu open");
+        let mut exited_labels = Vec::new();
+        collect_labels_in_widget(exited_pop.upcast_ref(), &mut exited_labels);
+        assert!(
+            exited_labels
+                .iter()
+                .any(|label| label.text() == text(Key::RemoveFromListBtn)),
+            "expected RemoveFromListBtn in exited menu"
+        );
+        exited_pop
+            .activate_action("session-ctx.remove", None)
+            .expect("session-ctx.remove action must be enabled");
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(25));
+            window.test_overview().is_some_and(|ov| {
+                !ov.sessions
+                    .iter()
+                    .any(|session| session.session_id == crashed_sid)
+            }) && window
+                .test_stage()
+                .test_session_view(&crashed_sid)
+                .is_none()
+        });
+        assert!(window.active.borrow().is_none());
+        assert_eq!(
+            window.test_stage().test_visible_child_name().as_deref(),
+            Some("welcome")
+        );
+
+        // Running session row still exposes StopBtn.
+        let mut live_req = SessionRequest::new(Role::L2Interactive, "studio", "general");
+        live_req.stack_override.push(StackCandidate {
+            engine: "live".into(),
+            model: None,
+            model_family: None,
+            thought_level: None,
+        });
+        let live_sid = host.open_session(live_req).unwrap();
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some_and(|ov| {
+                ov.sessions
+                    .iter()
+                    .any(|session| session.session_id == live_sid)
+            })
+        });
+        let live_rows = find_widgets_with_class(window.tree.upcast_ref(), "session-row");
+        assert_eq!(live_rows.len(), 1);
+        window.test_show_session_context_menu(&live_rows[0], live_sid.clone());
+        let live_pop = window
+            .test_session_context_popover()
+            .expect("live context menu open");
+        let mut live_labels = Vec::new();
+        collect_labels_in_widget(live_pop.upcast_ref(), &mut live_labels);
+        assert!(
+            live_labels
+                .iter()
+                .any(|label| label.text() == text(Key::StopBtn)),
+            "expected StopBtn in live menu"
+        );
+        window.dismiss_session_context_popover();
+        let _ = host.kill_session(&live_sid);
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
+    });
+}
+
+#[test]
+fn anl_lnx_21_dispatched_history_opens_readonly_preview_and_evicts_on_switch() {
+    use anulus_core::{
+        AccessMode, Config, HistorySessionStatus, HostOverview, ProtocolKind,
+        ProtocolSessionOverview, Role, SessionHistoryEntry, SessionOverview, WorkspaceOverview,
+        agent::{PermissionMode, SessionControls, SessionState, TurnStatus},
+        orchestrator::HostOptions,
+    };
+
+    run_on_test_gtk(|| {
+        install_test_css_once();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = root.join("home");
+        let ws = root.join("ws");
+        let data_dir = root.join("data");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let spawn_log = root.join("spawns.log");
+        let mock_sh = format!("echo spawn >> {spawn_log:?}\nexit 0\n");
+        let config_path = root.join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "studio"
+path = "ws"
+
+[engines.primary]
+program = "/bin/sh"
+protocol = "acp"
+protocol_args = ["-c", {mock_sh:?}]
+
+[profiles]
+general = [{{ engine = "primary" }}]
+"#
+            ),
+        )
+        .unwrap();
+
+        let seed_dispatched = |sid: &str, role: Role, job_id: Option<&str>| {
+            let sdir = data_dir.join("sessions").join(sid);
+            std::fs::create_dir_all(&sdir).unwrap();
+            let entry = SessionHistoryEntry {
+                format: 1,
+                session_id: sid.into(),
+                workspace: "studio".into(),
+                role,
+                engine: "primary".into(),
+                adapter: ProtocolKind::Acp,
+                external_session_id: None,
+                label: None,
+                title: format!("Task {sid}"),
+                model: Some("m1".into()),
+                job_id: job_id.map(str::to_owned),
+                task_id: Some("ANL-LNX-21".into()),
+                brief_version: Some("v1".into()),
+                created_at_ms: 1_700_000_000_000,
+                updated_at_ms: 1_700_000_001_000,
+                status: HistorySessionStatus::Exited,
+                has_transcript: true,
+            };
+            std::fs::write(
+                sdir.join("meta.json"),
+                serde_json::to_string_pretty(&entry).unwrap(),
+            )
+            .unwrap();
+            let json = chat::transcript::serialize_transcript(&[
+                chat::transcript::TranscriptEntry::User {
+                    text: "预览问题".into(),
+                },
+                chat::transcript::TranscriptEntry::Assistant(Box::new(
+                    chat::transcript::TranscriptAssistant {
+                        text: "预览回复".into(),
+                        thoughts: vec![],
+                        tools: vec![],
+                        approvals: vec![],
+                        blocks: vec![],
+                        status: TurnStatus::Completed,
+                        model: Some("m1".into()),
+                        usage: None,
+                    },
+                )),
+            ]);
+            std::fs::write(sdir.join("transcript.json"), json).unwrap();
+            entry
+        };
+
+        let l3_entry = seed_dispatched("sess-l3-done", Role::L3, Some("job-l3-done"));
+        let verify_entry = seed_dispatched("sess-verify-done", Role::Verify, None);
+        assert!(window::is_dispatched_history_entry(&l3_entry));
+        assert!(window::is_dispatched_history_entry(&verify_entry));
+
+        let cfg = Config::load(&config_path, &home).unwrap();
+        let host = std::sync::Arc::new(
+            anulus_core::AnulusHost::new(
+                cfg,
+                HostOptions::new(
+                    "lnx21-preview-host",
+                    std::path::PathBuf::from("/bin/true"),
+                    root.to_path_buf(),
+                )
+                .with_data_dir(data_dir),
+            )
+            .unwrap(),
+        );
+
+        let app = libadwaita::Application::builder()
+            .application_id("io.github.groundgrounder.Anulus.TestLnx21Preview")
+            .flags(gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(gio::Cancellable::NONE).unwrap();
+        let window = window::Window::new(
+            &app,
+            Options {
+                config: config_path.clone(),
+                home,
+                color: libadwaita::ColorScheme::Default,
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window.test_overview().is_some()
+                && window.test_last_overview_revision().is_some()
+                && !window.test_is_refreshing()
+        });
+        let initial_rev = window.test_last_overview_revision().unwrap();
+        window.test_trigger_refresh();
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            !window.test_is_refreshing()
+        });
+        assert_eq!(window.test_last_overview_revision(), Some(initial_rev));
+        let attached = Rc::new(Cell::new(false));
+        window.worker.call(
+            {
+                let host = host.clone();
+                move |state| {
+                    state.host = Some(host);
+                }
+            },
+            {
+                let attached = attached.clone();
+                move |()| attached.set(true)
+            },
+        );
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(16));
+            attached.get()
+        });
+
+        window.test_render_overview(HostOverview {
+            workspaces: vec![WorkspaceOverview {
+                id: "studio".into(),
+                path: ws.clone(),
+                role: Role::L2Interactive,
+                parent: None,
+            }],
+            tasks: Vec::new(),
+            sessions: vec![SessionOverview {
+                session_id: "sess-live".into(),
+                label: Some("Live".into()),
+                title: None,
+                brief_version: None,
+                role: Role::L2Interactive,
+                workspace: "studio".into(),
+                cwd: ws.clone(),
+                engine: "primary".into(),
+                model: None,
+                requested_model: None,
+                job_id: None,
+                task_id: None,
+                governance_workspace: None,
+                parent_session_id: None,
+                parent_job_id: None,
+                handoff_origin: None,
+                batch_id: None,
+                waiting_reply: false,
+                protocol: ProtocolSessionOverview {
+                    protocol: ProtocolKind::Acp,
+                    state: SessionState::Ready,
+                    pending_approvals: Vec::new(),
+                    pending_inbox_count: 0,
+                    queued_user_turns: Vec::new(),
+                    permission_mode: PermissionMode::Interactive,
+                    access_mode: AccessMode::Write,
+                    permission_locked: false,
+                    can_switch_permission_live: true,
+                    controls: SessionControls::default(),
+                    active_turn: None,
+                    capabilities: None,
+                    engine_session_id: None,
+                    exit: None,
+                },
+            }],
+            pending_dispatches: Vec::new(),
+            batches: Vec::new(),
+            locks: Vec::new(),
+            undelivered_receipts: Vec::new(),
+            diagnostics: std::collections::BTreeMap::new(),
+        });
+
+        // Open L3 history entry as transient read-only preview (0 CLI spawns).
+        window.test_activate_history_entry(l3_entry);
+        wait_until(|| {
+            pump_gtk_for(std::time::Duration::from_millis(20));
+            window
+                .test_stage()
+                .test_session_view("sess-l3-done")
+                .is_some_and(|view| view.user_bubble_count() == 1)
+        });
+        let l3_view = window
+            .test_stage()
+            .test_session_view("sess-l3-done")
+            .expect("L3 preview view mounted");
+        assert_eq!(
+            window.test_transient_preview_id().as_deref(),
+            Some("sess-l3-done")
+        );
+        assert_eq!(window.active.borrow().as_deref(), Some("sess-l3-done"));
+        assert!(l3_view.test_is_history_preview());
+        assert!(!l3_view.test_has_poll_source());
+        assert!(l3_view.test_is_exited());
+        assert!(!l3_view.composer().is_enabled());
+        assert!(!l3_view.resume_button_visible());
+        assert!(!l3_view.retry_exited_button().is_visible());
+        assert_eq!(l3_view.restored_card_count(), 1);
+        assert!(l3_view.take_teardown_transcript_payload().is_none());
+        assert!(
+            !spawn_log.exists(),
+            "dispatched history preview must never spawn CLI processes"
+        );
+
+        // Switching to another dispatched history entry evicts the previous preview view.
+        window.test_activate_history_entry(verify_entry);
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view("sess-l3-done")
+                .is_none()
+        );
+        assert_eq!(
+            window.test_transient_preview_id().as_deref(),
+            Some("sess-verify-done")
+        );
+        assert!(!spawn_log.exists());
+
+        // Selecting a live sidebar session immediately destroys the transient preview view.
+        window.select("sess-live");
+        pump_gtk_for(std::time::Duration::from_millis(30));
+        assert!(
+            window
+                .test_stage()
+                .test_session_view("sess-verify-done")
+                .is_none()
+        );
+        assert!(window.test_transient_preview_id().is_none());
+        assert_eq!(window.active.borrow().as_deref(), Some("sess-live"));
+        assert!(!spawn_log.exists());
+
+        window.widget.destroy();
+        pump_gtk_for(std::time::Duration::from_millis(30));
     });
 }
