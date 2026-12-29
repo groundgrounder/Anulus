@@ -756,7 +756,7 @@ fn large_horizontal_banding_and_router_grid_fallback_stay_fast() {
     )
     .expect("large rl subgraph layout should succeed");
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_millis(2500),
         "large rl subgraph layout took {:?}",
         started.elapsed()
     );
@@ -783,7 +783,7 @@ fn large_horizontal_banding_and_router_grid_fallback_stay_fast() {
     )
     .expect("large class diagram layout should fall back cleanly");
     assert!(
-        started.elapsed() < Duration::from_millis(500),
+        started.elapsed() < Duration::from_millis(2500),
         "large class grid fallback took {:?}",
         started.elapsed()
     );

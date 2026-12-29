@@ -27098,6 +27098,12 @@ fn xvfb_user_input_card_default_bool_and_toggle_do_not_borrow_panic() {
 
         // Submit records updated value for required field and omits unset optional field.
         card.submit_button().emit_clicked();
+        assert!(submitted.borrow().is_none());
+        assert_eq!(
+            card.form_error_text(),
+            i18n::text(i18n::Key::ChatUserInputConfirmBlankOptional)
+        );
+        card.submit_button().emit_clicked();
         let answers = submitted.borrow().clone().expect("submitted answers");
         assert_eq!(answers.len(), 1);
         assert_eq!(answers[0].field_id, "confirm_yes");
