@@ -1,0 +1,335 @@
+//! Responsive three-breakpoint layout geometry, cell drawing helpers, and hit-testing.
+
+use crate::app::state::{CompactPane, LeftTab};
+use anulus_core::{
+    SessionHistoryEntry,
+    agent::{ApprovalDecision, ApprovalId, UserInputId},
+};
+use ratatui_core::{
+    buffer::{Buffer, CellDiffOption},
+    layout::Rect,
+    style::{Color, Style},
+};
+use std::path::PathBuf;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+pub const THREE_PANE_MIN_COLS: u16 = 132;
+pub const TWO_PANE_MIN_COLS: u16 = 92;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Breakpoint {
+    Wide,
+    Dual,
+    Compact,
+}
+
+impl Breakpoint {
+    pub const fn for_width(cols: u16) -> Self {
+        if cols >= THREE_PANE_MIN_COLS {
+            Self::Wide
+        } else if cols >= TWO_PANE_MIN_COLS {
+            Self::Dual
+        } else {
+            Self::Compact
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct WorkbenchAreas {
+    pub breakpoint: Breakpoint,
+    pub compact_nav: Option<Rect>,
+    pub left: Option<Rect>,
+    pub center: Option<Rect>,
+    pub right: Option<Rect>,
+    pub status: Rect,
+}
+
+impl WorkbenchAreas {
+    pub fn compute(
+        total: Rect,
+        left_visible: bool,
+        right_visible: bool,
+        compact_pane: CompactPane,
+    ) -> Self {
+        let breakpoint = Breakpoint::for_width(total.width);
+        let status_h = u16::from(total.height >= 2);
+        let status = Rect::new(
+            total.x,
+            total.y + total.height.saturating_sub(status_h),
+            total.width,
+            status_h,
+        );
+        let mut body_y = total.y;
+        let mut body_h = total.height.saturating_sub(status_h);
+
+        let compact_nav = if breakpoint == Breakpoint::Compact && body_h >= 2 {
+            let nav = Rect::new(total.x, body_y, total.width, 1);
+            body_y += 1;
+            body_h -= 1;
+            Some(nav)
+        } else {
+            None
+        };
+
+        let body = Rect::new(total.x, body_y, total.width, body_h);
+        match breakpoint {
+            Breakpoint::Compact => {
+                let (left, center, right) = match compact_pane {
+                    CompactPane::Workspaces => (Some(body), None, None),
+                    CompactPane::Session => (None, Some(body), None),
+                    CompactPane::Files => (None, None, Some(body)),
+                };
+                Self {
+                    breakpoint,
+                    compact_nav,
+                    left,
+                    center,
+                    right,
+                    status,
+                }
+            }
+            Breakpoint::Dual => {
+                if left_visible && body.width >= 52 {
+                    let left_w = (body.width / 4).clamp(24, 30);
+                    let left = Rect::new(body.x, body.y, left_w, body.height);
+                    let center = Rect::new(
+                        body.x + left_w,
+                        body.y,
+                        body.width.saturating_sub(left_w),
+                        body.height,
+                    );
+                    Self {
+                        breakpoint,
+                        compact_nav,
+                        left: Some(left),
+                        center: Some(center),
+                        right: None,
+                        status,
+                    }
+                } else {
+                    Self {
+                        breakpoint,
+                        compact_nav,
+                        left: None,
+                        center: Some(body),
+                        right: None,
+                        status,
+                    }
+                }
+            }
+            Breakpoint::Wide => {
+                let left_w = if left_visible {
+                    (body.width / 5).clamp(26, 32)
+                } else {
+                    0
+                };
+                let right_w = if right_visible {
+                    (body.width / 4).clamp(32, 42)
+                } else {
+                    0
+                };
+                let center_w = body.width.saturating_sub(left_w + right_w);
+                let left = (left_w > 0).then(|| Rect::new(body.x, body.y, left_w, body.height));
+                let center = Rect::new(body.x + left_w, body.y, center_w, body.height);
+                let right = (right_w > 0)
+                    .then(|| Rect::new(body.x + left_w + center_w, body.y, right_w, body.height));
+                Self {
+                    breakpoint,
+                    compact_nav,
+                    left,
+                    center: Some(center),
+                    right,
+                    status,
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum HitAction {
+    SelectLeftTab(LeftTab),
+    SelectCompactPane(CompactPane),
+    OpenNewSession,
+    SelectWorkspace(String),
+    SelectSession(String),
+    RetryExited(String),
+    DismissExited(String),
+    ConfirmDispatch {
+        job_id: String,
+        allow: bool,
+    },
+    DismissReceipt(String),
+    ActivateHistory(Box<SessionHistoryEntry>),
+    CloseHistoryPreview,
+    ToggleThought {
+        turn: usize,
+        thought: usize,
+    },
+    DecideApproval {
+        id: ApprovalId,
+        decision: ApprovalDecision,
+    },
+    SelectInputOption {
+        input_id: UserInputId,
+        field: usize,
+        option: usize,
+        multi: bool,
+    },
+    SelectInputOther {
+        input_id: UserInputId,
+        field: usize,
+    },
+    SubmitUserInput(UserInputId),
+    SkipUserInput(UserInputId),
+    WithdrawQueued(u64),
+    RemovePaste(u64),
+    OpenModelPicker,
+    OpenThoughtPicker,
+    OpenPermissionPicker,
+    PickItem(usize),
+    OpenInspectorFile(PathBuf),
+    InspectorBack,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HitMap {
+    regions: Vec<(Rect, HitAction)>,
+}
+
+impl HitMap {
+    pub fn push(&mut self, rect: Rect, action: HitAction) {
+        if rect.width > 0 && rect.height > 0 {
+            self.regions.push((rect, action));
+        }
+    }
+
+    pub fn hit_test(&self, col: u16, row: u16) -> Option<&HitAction> {
+        self.regions.iter().rev().find_map(|(rect, action)| {
+            let inside_x = col >= rect.x && col < rect.x.saturating_add(rect.width);
+            let inside_y = row >= rect.y && row < rect.y.saturating_add(rect.height);
+            (inside_x && inside_y).then_some(action)
+        })
+    }
+}
+
+/// Fill `rect` with spaces using `bg` and `fg`.
+pub fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color, fg: Color) {
+    let style = Style::default().bg(bg).fg(fg);
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            let cell = &mut buf[(x, y)];
+            cell.set_symbol(" ");
+            cell.set_style(style);
+            cell.set_diff_option(CellDiffOption::None);
+        }
+    }
+}
+
+/// Draw a single-line styled span starting at `(x, y)` without exceeding `max_x`.
+/// Returns the next column index after the written text.
+pub fn put_text(buf: &mut Buffer, x: u16, y: u16, max_x: u16, text: &str, style: Style) -> u16 {
+    if y >= buf.area.bottom() || x >= max_x || x >= buf.area.right() {
+        return x;
+    }
+    let limit = max_x.min(buf.area.right());
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch == '\n' || ch == '\r' {
+            break;
+        }
+        let w = ch.width().unwrap_or(0) as u16;
+        if w == 0 {
+            continue;
+        }
+        if cx.saturating_add(w) > limit {
+            break;
+        }
+        let mut encoded = [0u8; 4];
+        let sym = ch.encode_utf8(&mut encoded);
+        let cell = &mut buf[(cx, y)];
+        cell.set_symbol(sym);
+        cell.set_style(style);
+        cell.set_diff_option(CellDiffOption::None);
+        if w == 2 && cx + 1 < limit {
+            let tail = &mut buf[(cx + 1, y)];
+            tail.set_symbol("");
+            tail.set_style(style);
+            tail.set_diff_option(CellDiffOption::Skip);
+        }
+        cx = cx.saturating_add(w);
+    }
+    cx
+}
+
+/// Draw a horizontal divider using `─` across `rect.left()..rect.right()` at row `y`.
+pub fn put_rule(buf: &mut Buffer, x: u16, y: u16, width: u16, fg: Color, bg: Color) {
+    if y >= buf.area.bottom() || width == 0 {
+        return;
+    }
+    let style = Style::default().fg(fg).bg(bg);
+    let end = x.saturating_add(width).min(buf.area.right());
+    for cx in x..end {
+        let cell = &mut buf[(cx, y)];
+        cell.set_symbol("─");
+        cell.set_style(style);
+        cell.set_diff_option(CellDiffOption::None);
+    }
+}
+
+/// Compute display column width of a string.
+pub fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
+
+/// Truncate `text` to fit within `max_cols`, appending `…` when trimmed.
+pub fn truncate_width(text: &str, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_cols {
+        return text.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    let budget = max_cols.saturating_sub(1);
+    for ch in text.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w > budget {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Wrap text cleanly by terminal display columns, respecting explicit newlines.
+pub fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
+    let width = max_cols.max(1);
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut used = 0usize;
+        for ch in raw.chars() {
+            let cw = ch.width().unwrap_or(0);
+            if used + cw > width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
+            }
+            current.push(ch);
+            used += cw;
+        }
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}

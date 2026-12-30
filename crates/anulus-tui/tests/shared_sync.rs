@@ -1,0 +1,546 @@
+use anulus_core::{
+    AnulusHost, Config, HostSessionEvent, Role, TuiGraphicsProtocol, TuiLanguage,
+    agent::{AgentEvent, SessionState},
+    daemon::{DaemonServeOptions, query_status, serve_daemon, stop_daemon},
+    orchestrator::{HostOptions, SessionRequest},
+};
+use anulus_tui::{
+    app::{actions, input, state::AppState, sync::HostSync},
+    theme::catppuccin_mocha,
+    tty::render_buffer_plain,
+    ui,
+};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui_core::{buffer::Buffer, layout::Rect};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+const MOCK_PEER: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+
+session_id = "mock-acp-1"
+model = "mock-a"
+thought = "medium"
+
+def emit(obj):
+    obj["jsonrpc"] = "2.0"
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def update(kind, **fields):
+    emit({
+        "method": "session/update",
+        "params": {
+            "sessionId": session_id,
+            "update": {"sessionUpdate": kind, **fields},
+        },
+    })
+
+def say(text):
+    update("agent_message_chunk", content={"type": "text", "text": text})
+
+def await_reply(req_id):
+    for line in sys.stdin:
+        msg = json.loads(line)
+        if msg.get("id") == req_id:
+            return msg
+    return None
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True},
+                "agentInfo": {"name": "mock-tui-peer", "version": "1.0"},
+            },
+        })
+    elif method == "session/new":
+        emit({
+            "id": req_id,
+            "result": {
+                "sessionId": session_id,
+                "configOptions": [
+                    {
+                        "id": "model",
+                        "category": "model",
+                        "currentValue": model,
+                        "options": [
+                            {"value": "mock-a", "name": "Mock A"},
+                            {"value": "mock-b", "name": "Mock B"},
+                        ],
+                    },
+                    {
+                        "id": "thought_level",
+                        "category": "thought_level",
+                        "currentValue": thought,
+                        "options": [
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                        ],
+                    },
+                ],
+            },
+        })
+    elif method == "session/prompt":
+        prompt_text = " ".join(
+            part.get("text", "") for part in msg.get("params", {}).get("prompt", [])
+        )
+        if "TRIGGER_APPROVAL" in prompt_text:
+            say("Waiting for permission")
+            emit({
+                "id": 901,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session_id,
+                    "toolCall": {"title": "Run demo check"},
+                    "options": [
+                        {"optionId": "allow_once", "kind": "allow_once", "name": "Allow once"},
+                        {"optionId": "allow_always", "kind": "allow_always", "name": "Always allow"},
+                        {"optionId": "reject_once", "kind": "reject_once", "name": "Deny"},
+                    ],
+                },
+            })
+            ans = await_reply(901)
+            say(f"approval={ans.get('result', {}).get('outcome', {}).get('optionId')}")
+        elif "TRIGGER_FORM" in prompt_text:
+            say("Asking form")
+            emit({
+                "id": 902,
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": session_id,
+                    "mode": "form",
+                    "message": "Select options",
+                    "requestedSchema": {
+                        "type": "object",
+                        "required": ["env"],
+                        "properties": {
+                            "env": {
+                                "type": "string",
+                                "title": "Target",
+                                "enum": ["dev", "staging"],
+                            },
+                            "note": {
+                                "type": "string",
+                                "title": "Optional note",
+                            },
+                        },
+                    },
+                },
+            })
+            ans = await_reply(902)
+            say("form=" + json.dumps(ans.get("result", {}).get("content", {}), sort_keys=True))
+        else:
+            say("ECHO:" + prompt_text)
+        emit({"id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/set_config_option":
+        if msg["params"].get("configId") == "model":
+            model = msg["params"].get("value")
+        emit({"id": req_id, "result": {"configOptions": []}})
+    elif method == "session/cancel":
+        pass
+"#;
+
+struct SharedFixture {
+    _tmp: tempfile::TempDir,
+    config_path: PathBuf,
+    data_dir: PathBuf,
+    home_dir: PathBuf,
+    skills_dir: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    daemon_thread: Option<JoinHandle<()>>,
+}
+
+impl SharedFixture {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        for dir in ["root", "area", "worker", "skills/level2-core", "data"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("skills/level2-core/SKILL.md"), "# skill\n").unwrap();
+        let peer = root.join("mock_tui_peer.py");
+        fs::write(&peer, MOCK_PEER).unwrap();
+        fs::set_permissions(&peer, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let config_path = root.join("config.toml");
+        fs::write(
+            &config_path,
+            format!(
+                r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[[level3]]
+id = "worker"
+path = "worker"
+level2 = "area"
+
+[engines.mock]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {peer:?}]
+home_mode = "native"
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "mock" }}]
+
+[host]
+shared_daemon = true
+idle_timeout_sec = 30
+on_ui_close = "detach"
+"#
+            ),
+        )
+        .unwrap();
+
+        Self {
+            _tmp: tmp,
+            config_path,
+            data_dir: root.join("data"),
+            home_dir: root.clone(),
+            skills_dir: root.join("skills"),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            daemon_thread: None,
+        }
+    }
+
+    fn start_daemon(&mut self) {
+        let config_path = self.config_path.clone();
+        let home_dir = self.home_dir.clone();
+        let data_dir = self.data_dir.clone();
+        let skills_dir = self.skills_dir.clone();
+        let stop = self.stop_flag.clone();
+        let config = Config::load(&config_path, &home_dir).unwrap();
+        let options = HostOptions::new("sync-daemon", PathBuf::from("/usr/bin/true"), skills_dir)
+            .with_data_dir(data_dir.clone());
+        let handle = thread::spawn(move || {
+            serve_daemon(
+                DaemonServeOptions {
+                    config_path,
+                    home_dir,
+                    config,
+                    options,
+                    idle_timeout: Duration::from_secs(30),
+                },
+                || stop.load(Ordering::Acquire),
+            )
+            .unwrap();
+        });
+        self.daemon_thread = Some(handle);
+        wait_until("shared daemon ready", || {
+            query_status(&self.config_path, &self.data_dir).is_ok_and(|s| s.running)
+        });
+    }
+
+    fn attach(&self) -> Arc<AnulusHost> {
+        let config = Config::load(&self.config_path, &self.home_dir).unwrap();
+        let opts = HostOptions::new(
+            "sync-test",
+            PathBuf::from("/usr/bin/true"),
+            self.skills_dir.clone(),
+        )
+        .with_data_dir(self.data_dir.clone());
+        Arc::new(
+            AnulusHost::attach_or_spawn(&self.config_path, &self.home_dir, config, opts).unwrap(),
+        )
+    }
+}
+
+impl Drop for SharedFixture {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Release);
+        let _ = stop_daemon(&self.config_path, &self.data_dir, Duration::from_secs(5));
+        if let Some(handle) = self.daemon_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn wait_until(label: &str, mut cond: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    panic!("timed out waiting for {label}");
+}
+
+fn has_assistant_text(state: &AppState, session_id: &str, needle: &str) -> bool {
+    state.transcripts.get(session_id).is_some_and(|t| {
+        t.turns.iter().any(|turn| match turn {
+            anulus_tui::app::state::TurnBlock::Assistant { text, .. } => text.contains(needle),
+            _ => false,
+        })
+    })
+}
+
+#[test]
+fn shared_daemon_bidirectional_sync_approval_form_paste_and_detach() {
+    let mut fixture = SharedFixture::new();
+
+    // Seed a persisted child job history entry before starting the shared daemon.
+    let hist_dir = fixture.data_dir.join("sessions/child_hist_01");
+    fs::create_dir_all(&hist_dir).unwrap();
+    fs::write(
+        hist_dir.join("meta.json"),
+        serde_json::json!({
+            "format": 1,
+            "session_id": "child_hist_01",
+            "workspace": "worker",
+            "role": "L3",
+            "engine": "mock",
+            "adapter": "acp",
+            "external_session_id": null,
+            "label": "Saved child job",
+            "title": "Saved child job",
+            "model": "mock-a",
+            "created_at_ms": 1000,
+            "updated_at_ms": 2000,
+            "status": "exited",
+            "has_transcript": true
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        hist_dir.join("transcript.json"),
+        serde_json::json!({
+            "version": 1,
+            "entries": [
+                {"kind": "user", "text": "Historical prompt"},
+                {"kind": "assistant", "text": "Historical answer", "thoughts": [], "tools": [], "approvals": [], "status": "completed"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    fixture.start_daemon();
+    let client_a = fixture.attach();
+    assert!(client_a.is_remote());
+
+    let session_id = client_a
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait_until("session ready on client A", || {
+        client_a
+            .session_protocol(&session_id)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    // Subscribe on Client A to observe TUI-initiated resolutions syncing back.
+    let (_init_a, rx_a) = client_a.subscribe_session_events(&session_id).unwrap();
+    client_a
+        .submit_turn(&session_id, "HELLO_FROM_DESKTOP".into())
+        .unwrap();
+
+    // Attach Client B (TUI state machine) to the same shared daemon data_dir.
+    let client_b = fixture.attach();
+    assert!(client_b.is_remote());
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Auto,
+        true,
+        Some("area".into()),
+        None,
+    );
+    let mut sync = HostSync::new(client_b, None);
+    sync.bootstrap(&mut state);
+
+    wait_until("TUI sees desktop session and streamed reply", || {
+        sync.poll(&mut state);
+        state.active_session_id.as_deref() == Some(session_id.as_str())
+            && has_assistant_text(&state, &session_id, "ECHO:HELLO_FROM_DESKTOP")
+    });
+
+    // 1. Desktop triggers approval -> TUI presses 'y' -> syncs back to Desktop.
+    client_a
+        .submit_turn(&session_id, "TRIGGER_APPROVAL".into())
+        .unwrap();
+    wait_until("TUI receives approval request", || {
+        sync.poll(&mut state);
+        state
+            .transcripts
+            .get(&session_id)
+            .is_some_and(|t| !t.pending_approvals.is_empty())
+    });
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
+    ));
+    wait_until("approval resolution syncs to desktop", || {
+        let mut saw = false;
+        while let Ok(ev) = rx_a.try_recv() {
+            if matches!(
+                ev,
+                HostSessionEvent::Agent(AgentEvent::TextDelta { ref text, .. })
+                    if text.contains("approval=allow_once")
+            ) {
+                saw = true;
+            }
+        }
+        saw
+    });
+
+    // 2. Desktop triggers multi-question form -> TUI enforces blank optional second confirm.
+    client_a
+        .submit_turn(&session_id, "TRIGGER_FORM".into())
+        .unwrap();
+    wait_until("TUI receives user input request", || {
+        sync.poll(&mut state);
+        state
+            .transcripts
+            .get(&session_id)
+            .is_some_and(|t| !t.pending_user_inputs.is_empty())
+    });
+    // Pick option 1 ("dev") for required field `env`, leave optional `note` blank.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE),
+    );
+    // First Enter triggers ANL-ASK-02B confirmation warning without sending.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    let form_confirm = state
+        .transcripts
+        .get(&session_id)
+        .unwrap()
+        .pending_user_inputs
+        .values()
+        .next()
+        .unwrap()
+        .confirm_blank_optional;
+    assert!(form_confirm);
+    assert!(
+        !client_a
+            .pending_user_inputs(&session_id)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Second Enter submits verbatim with blank optional omitted.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    wait_until("form response syncs to desktop", || {
+        let mut saw = false;
+        while let Ok(ev) = rx_a.try_recv() {
+            if matches!(
+                ev,
+                HostSessionEvent::Agent(AgentEvent::TextDelta { ref text, .. })
+                    if text.contains(r#"form={"env": "dev"}"#)
+            ) {
+                saw = true;
+            }
+        }
+        saw
+    });
+
+    // 3. Multi-line burst paste (>= 4 lines) folds and submits verbatim.
+    assert!(input::handle_paste(&mut state, "p1\np2\np3\np4"));
+    let mut buf = Buffer::empty(Rect::new(0, 0, 140, 38));
+    ui::render(&state, &mut buf);
+    assert!(render_buffer_plain(&buf).contains("[Pasted 4 lines"));
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    wait_until("pasted multi-line payload echoed back", || {
+        sync.poll(&mut state);
+        has_assistant_text(&state, &session_id, "p1\np2\np3\np4")
+    });
+
+    // 4. Persisted child job history entry opens zero-subprocess read-only preview with composer disabled.
+    let preview_entry = sync
+        .host()
+        .list_session_history(Some("worker"))
+        .unwrap()
+        .into_iter()
+        .find(|e| e.session_id == "child_hist_01")
+        .expect("seeded child history entry must be listed");
+    actions::activate_history_entry(&mut sync, &mut state, &preview_entry);
+    assert!(state.history_preview.is_some());
+    assert!(state.is_composer_disabled());
+    let mut prev_buf = Buffer::empty(Rect::new(0, 0, 140, 38));
+    ui::render(&state, &mut prev_buf);
+    let prev_plain = render_buffer_plain(&prev_buf);
+    assert!(prev_plain.contains("Historical answer"), "{prev_plain}");
+    assert!(
+        prev_plain.contains("Read-only transcript preview"),
+        "{prev_plain}"
+    );
+
+    // Selecting back the live session drops the transient preview.
+    state.select_session(session_id.clone());
+    assert!(state.history_preview.is_none());
+    assert!(!state.is_composer_disabled());
+
+    // 5. Detach (q) sets should_quit and does NOT stop client A's live session.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+    );
+    assert!(state.should_quit);
+    drop(sync);
+    drop(state);
+
+    assert!(
+        client_a
+            .session_protocol(&session_id)
+            .is_some_and(|p| p.state != SessionState::Exited)
+    );
+    client_a
+        .submit_turn(&session_id, "STILL_ALIVE".into())
+        .unwrap();
+    wait_until("client A keeps running after TUI detach", || {
+        let mut alive = false;
+        while let Ok(ev) = rx_a.try_recv() {
+            if matches!(
+                ev,
+                HostSessionEvent::Agent(AgentEvent::TextDelta { ref text, .. })
+                    if text.contains("ECHO:STILL_ALIVE")
+            ) {
+                alive = true;
+            }
+        }
+        alive
+    });
+}
+
+#[allow(dead_code)]
+fn _path_check(_: &Path) {}

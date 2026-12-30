@@ -1,0 +1,660 @@
+//! Frameless `❯` composer, live plan/queue strips, upward inline pickers, and flat statusline.
+
+use super::{
+    layout::{HitAction, HitMap, display_width, fill_rect, put_rule, put_text, truncate_width},
+    sidebar::{session_state_color, session_state_key},
+};
+use crate::{
+    app::state::{AppState, NewSessionStep, PickerState, SlashCommand},
+    i18n::{Key, fmt1, role_badge, text},
+};
+use anulus_core::{ProtocolPermissionMode, agent::PlanEntryStatus};
+use ratatui_core::{
+    buffer::Buffer,
+    layout::Rect,
+    style::{Modifier, Style},
+};
+
+/// Compute required height for the bottom composer zone (divider + strips + picker + input + meta).
+pub fn composer_height(state: &AppState, max_height: u16) -> u16 {
+    let mut rows: u16 = 3; // divider + input line + meta line
+    if let Some(transcript) = state.active_transcript()
+        && state.history_preview.is_none()
+    {
+        if !transcript.plan.is_empty() {
+            rows = rows.saturating_add(1 + transcript.plan.len().min(6) as u16);
+        }
+        if !transcript.queued_turns.is_empty() {
+            rows = rows.saturating_add(transcript.queued_turns.len().min(3) as u16);
+        }
+    }
+    if !state.composer.pasted_blocks.is_empty() {
+        rows = rows.saturating_add(1);
+    }
+    if let Some(picker) = &state.picker {
+        let count = picker_item_count(picker).clamp(1, 8);
+        rows = rows.saturating_add(1 + count as u16);
+    }
+    let text_lines = state.composer.text.split('\n').count().clamp(1, 5) as u16;
+    rows = rows.saturating_add(text_lines.saturating_sub(1));
+    rows.min(max_height.saturating_sub(3).max(3))
+}
+
+fn picker_item_count(picker: &PickerState) -> usize {
+    match picker {
+        PickerState::Model { items, .. } | PickerState::Thought { items, .. } => items.len(),
+        PickerState::Permission { .. } => 2,
+        PickerState::Slash { filter, .. } => SlashCommand::filtered(filter).len(),
+        PickerState::NewSession {
+            step,
+            workspaces,
+            engines,
+            ..
+        } => match step {
+            NewSessionStep::Workspace => workspaces.len(),
+            NewSessionStep::Tool => engines.len(),
+        },
+    }
+}
+
+/// Render the bottom composer zone and return the terminal cursor coordinates when editable.
+pub fn render_composer(
+    state: &AppState,
+    area: Rect,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) -> Option<(u16, u16)> {
+    let theme = &state.theme;
+    fill_rect(buf, area, theme.base, theme.fg);
+    if area.height == 0 || area.width < 12 {
+        return None;
+    }
+
+    let mut y = area.top();
+    let bottom = area.bottom();
+    let max_x = area.right().saturating_sub(1);
+    let inner_w = area.width.saturating_sub(4) as usize;
+
+    // Single thin horizontal rule separating stream and composer
+    put_rule(buf, area.left(), y, area.width, theme.rule, theme.base);
+    y += 1;
+
+    // Live execution plan checklist strip
+    if state.history_preview.is_none()
+        && let Some(transcript) = state.active_transcript()
+        && !transcript.plan.is_empty()
+        && y < bottom
+    {
+        put_text(
+            buf,
+            area.left() + 2,
+            y,
+            max_x,
+            text(state.lang, Key::PlanTitle),
+            Style::default().fg(theme.muted).bg(theme.base),
+        );
+        y += 1;
+        for entry in transcript.plan.iter().take(6) {
+            if y >= bottom.saturating_sub(2) {
+                break;
+            }
+            let (glyph, color) = match entry.status {
+                PlanEntryStatus::Pending => ("○", theme.muted),
+                PlanEntryStatus::InProgress => ("◐", theme.accent),
+                PlanEntryStatus::Completed => ("●", theme.ok),
+                PlanEntryStatus::Skipped => ("⊘", theme.muted),
+                PlanEntryStatus::Failed => ("×", theme.err),
+            };
+            put_text(
+                buf,
+                area.left() + 2,
+                y,
+                max_x,
+                glyph,
+                Style::default().fg(color).bg(theme.base),
+            );
+            put_text(
+                buf,
+                area.left() + 4,
+                y,
+                max_x,
+                &truncate_width(&entry.content, inner_w.saturating_sub(2)),
+                Style::default().fg(theme.fg_secondary).bg(theme.base),
+            );
+            y += 1;
+        }
+    }
+
+    // Queued user turns strip with withdraw action
+    if state.history_preview.is_none()
+        && let Some(transcript) = state.active_transcript()
+    {
+        for queued in transcript.queued_turns.iter().take(3) {
+            if y >= bottom.saturating_sub(2) {
+                break;
+            }
+            let withdraw = text(state.lang, Key::WithdrawBtn);
+            let ww = display_width(withdraw) as u16;
+            let prefix = format!("{}: ", text(state.lang, Key::QueuedLabel));
+            let line = format!("{prefix}{}", queued.text.replace('\n', " "));
+            let text_budget = inner_w.saturating_sub(ww as usize + 2);
+            put_text(
+                buf,
+                area.left() + 2,
+                y,
+                max_x,
+                &truncate_width(&line, text_budget),
+                Style::default().fg(theme.muted).bg(theme.base),
+            );
+            let wx = max_x.saturating_sub(ww);
+            let end = put_text(
+                buf,
+                wx,
+                y,
+                max_x,
+                withdraw,
+                Style::default().fg(theme.warn).bg(theme.base),
+            );
+            hits.push(
+                Rect::new(wx, y, end.saturating_sub(wx), 1),
+                HitAction::WithdrawQueued(queued.id),
+            );
+            y += 1;
+        }
+    }
+
+    // Upward inline frameless picker
+    if let Some(picker) = &state.picker
+        && y < bottom.saturating_sub(2)
+    {
+        y = render_picker(state, picker, area, y, bottom.saturating_sub(2), buf, hits);
+    }
+
+    // Folded pasted chips row
+    if !state.composer.pasted_blocks.is_empty() && y < bottom.saturating_sub(1) {
+        let mut cx = area.left() + 4;
+        for block in &state.composer.pasted_blocks {
+            let chip = fmt1(
+                state.lang,
+                Key::PastedChipLabel,
+                &block.line_count.to_string(),
+            );
+            let start = cx;
+            cx = put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                &chip,
+                Style::default().fg(theme.link).bg(theme.chip_bg),
+            );
+            hits.push(
+                Rect::new(start, y, cx.saturating_sub(start), 1),
+                HitAction::RemovePaste(block.id),
+            );
+            cx = cx.saturating_add(1);
+        }
+        y += 1;
+    }
+
+    // Prompt input row(s)
+    let meta_y = bottom.saturating_sub(1);
+    let disabled = state.is_composer_disabled();
+    let glyph_color = if disabled { theme.muted } else { theme.accent };
+    let mut cursor_pos = None;
+
+    if y < meta_y {
+        put_text(
+            buf,
+            area.left() + 2,
+            y,
+            max_x,
+            "❯",
+            Style::default()
+                .fg(glyph_color)
+                .bg(theme.base)
+                .add_modifier(Modifier::BOLD),
+        );
+        if disabled {
+            let msg = if state.history_preview.is_some() {
+                text(state.lang, Key::ComposerDisabledPreview)
+            } else {
+                text(state.lang, Key::ComposerDisabledExited)
+            };
+            put_text(
+                buf,
+                area.left() + 4,
+                y,
+                max_x,
+                &truncate_width(msg, inner_w),
+                Style::default().fg(theme.muted).bg(theme.base),
+            );
+        } else if state.composer.text.is_empty() {
+            put_text(
+                buf,
+                area.left() + 4,
+                y,
+                max_x,
+                &truncate_width(text(state.lang, Key::ComposerPlaceholder), inner_w),
+                Style::default().fg(theme.muted).bg(theme.base),
+            );
+            if state.picker.is_none()
+                && state
+                    .active_transcript()
+                    .is_none_or(|t| t.pending_user_inputs.is_empty())
+            {
+                cursor_pos = Some((area.left() + 4, y));
+            }
+        } else {
+            let lines: Vec<&str> = state.composer.text.split('\n').collect();
+            let input_rows = meta_y.saturating_sub(y) as usize;
+            let start_idx = lines.len().saturating_sub(input_rows);
+            for (offset, line) in lines[start_idx..].iter().enumerate() {
+                let ry = y + offset as u16;
+                put_text(
+                    buf,
+                    area.left() + 4,
+                    ry,
+                    max_x,
+                    &truncate_width(line, inner_w),
+                    Style::default().fg(theme.fg).bg(theme.base),
+                );
+            }
+            if state.picker.is_none()
+                && state
+                    .active_transcript()
+                    .is_none_or(|t| t.pending_user_inputs.is_empty())
+            {
+                let before =
+                    &state.composer.text[..state.composer.cursor.min(state.composer.text.len())];
+                let line_idx = before.matches('\n').count();
+                let col_str = before.rsplit('\n').next().unwrap_or("");
+                if line_idx >= start_idx && (line_idx - start_idx) < input_rows {
+                    let cy = y + (line_idx - start_idx) as u16;
+                    let cx = (area.left() + 4)
+                        .saturating_add(display_width(col_str) as u16)
+                        .min(max_x);
+                    cursor_pos = Some((cx, cy));
+                }
+            }
+        }
+    }
+
+    // Meta row (model · thought · mode · hints)
+    if meta_y < bottom {
+        let mut cx = area.left() + 2;
+        let model_name = state
+            .active_transcript()
+            .and_then(|t| t.controls.current_model_id.as_deref())
+            .or_else(|| state.active_session().and_then(|s| s.model.as_deref()))
+            .unwrap_or_else(|| text(state.lang, Key::ModelDefaultLabel));
+        let model_txt = format!("{}: {model_name}", text(state.lang, Key::ModelLabel));
+        let ms = cx;
+        cx = put_text(
+            buf,
+            cx,
+            meta_y,
+            max_x,
+            &truncate_width(&model_txt, 28),
+            Style::default().fg(theme.fg_secondary).bg(theme.base),
+        );
+        hits.push(
+            Rect::new(ms, meta_y, cx.saturating_sub(ms), 1),
+            HitAction::OpenModelPicker,
+        );
+
+        if let Some(thought) = state
+            .active_transcript()
+            .and_then(|t| t.controls.current_thought_level_id.as_deref())
+        {
+            cx = put_text(
+                buf,
+                cx,
+                meta_y,
+                max_x,
+                " · ",
+                Style::default().fg(theme.muted).bg(theme.base),
+            );
+            let ts = cx;
+            cx = put_text(
+                buf,
+                cx,
+                meta_y,
+                max_x,
+                thought,
+                Style::default().fg(theme.fg_secondary).bg(theme.base),
+            );
+            hits.push(
+                Rect::new(ts, meta_y, cx.saturating_sub(ts), 1),
+                HitAction::OpenThoughtPicker,
+            );
+        }
+
+        cx = put_text(
+            buf,
+            cx,
+            meta_y,
+            max_x,
+            " · ",
+            Style::default().fg(theme.muted).bg(theme.base),
+        );
+        let perm_label = match state.current_permission_mode() {
+            ProtocolPermissionMode::Interactive => text(state.lang, Key::PermissionAskLabel),
+            ProtocolPermissionMode::AutoApprove => text(state.lang, Key::PermissionAutoLabel),
+        };
+        let ps = cx;
+        cx = put_text(
+            buf,
+            cx,
+            meta_y,
+            max_x,
+            perm_label,
+            Style::default().fg(theme.accent).bg(theme.base),
+        );
+        hits.push(
+            Rect::new(ps, meta_y, cx.saturating_sub(ps), 1),
+            HitAction::OpenPermissionPicker,
+        );
+
+        let hint = text(state.lang, Key::ComposerHint);
+        let hw = display_width(hint) as u16;
+        if max_x > cx.saturating_add(hw + 2) {
+            put_text(
+                buf,
+                max_x.saturating_sub(hw),
+                meta_y,
+                max_x,
+                hint,
+                Style::default().fg(theme.muted).bg(theme.base),
+            );
+        }
+    }
+
+    cursor_pos
+}
+
+fn render_picker(
+    state: &AppState,
+    picker: &PickerState,
+    area: Rect,
+    mut y: u16,
+    limit_y: u16,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) -> u16 {
+    let theme = &state.theme;
+    let max_x = area.right().saturating_sub(1);
+    let inner_w = area.width.saturating_sub(4) as usize;
+
+    let heading = match picker {
+        PickerState::Model { .. } => text(state.lang, Key::ModelPickerTitle),
+        PickerState::Thought { .. } => text(state.lang, Key::ThoughtLevelTitle),
+        PickerState::Permission { .. } => text(state.lang, Key::PermissionTitle),
+        PickerState::Slash { .. } => text(state.lang, Key::SlashPickerTitle),
+        PickerState::NewSession { step, .. } => match step {
+            NewSessionStep::Workspace => text(state.lang, Key::NewSessionSelectWorkspace),
+            NewSessionStep::Tool => text(state.lang, Key::NewSessionSelectTool),
+        },
+    };
+
+    fill_rect(
+        buf,
+        Rect::new(area.left(), y, area.width, 1),
+        theme.mantle,
+        theme.muted,
+    );
+    put_text(
+        buf,
+        area.left() + 2,
+        y,
+        max_x,
+        heading,
+        Style::default()
+            .fg(theme.accent)
+            .bg(theme.mantle)
+            .add_modifier(Modifier::BOLD),
+    );
+    y += 1;
+
+    let rows: Vec<(String, String)> = match picker {
+        PickerState::Model { items, .. } => {
+            if items.is_empty() {
+                vec![(text(state.lang, Key::ModelEmptyLabel).into(), String::new())]
+            } else {
+                items
+                    .iter()
+                    .map(|(id, name)| (name.clone(), id.clone()))
+                    .collect()
+            }
+        }
+        PickerState::Thought { items, .. } => {
+            if items.is_empty() {
+                vec![(
+                    text(state.lang, Key::ThoughtEmptyLabel).into(),
+                    String::new(),
+                )]
+            } else {
+                items
+                    .iter()
+                    .map(|(id, name)| (name.clone(), id.clone()))
+                    .collect()
+            }
+        }
+        PickerState::Permission { .. } => vec![
+            (
+                text(state.lang, Key::PermissionAskLabel).into(),
+                String::new(),
+            ),
+            (
+                text(state.lang, Key::PermissionAutoLabel).into(),
+                String::new(),
+            ),
+        ],
+        PickerState::Slash { filter, .. } => SlashCommand::filtered(filter)
+            .into_iter()
+            .map(|cmd| (cmd.name().into(), text(state.lang, cmd.desc_key()).into()))
+            .collect(),
+        PickerState::NewSession {
+            step,
+            workspaces,
+            engines,
+            ..
+        } => match step {
+            NewSessionStep::Workspace => workspaces
+                .iter()
+                .map(|(id, role)| (id.clone(), role_badge(*role).into()))
+                .collect(),
+            NewSessionStep::Tool => {
+                if engines.is_empty() {
+                    vec![(
+                        text(state.lang, Key::NewSessionNoTools).into(),
+                        String::new(),
+                    )]
+                } else {
+                    engines.iter().map(|e| (e.clone(), String::new())).collect()
+                }
+            }
+        },
+    };
+
+    let selected = match picker {
+        PickerState::Model { selected, .. }
+        | PickerState::Thought { selected, .. }
+        | PickerState::Permission { selected }
+        | PickerState::Slash { selected, .. }
+        | PickerState::NewSession { selected, .. } => *selected,
+    };
+
+    for (idx, (label, meta)) in rows.into_iter().take(8).enumerate() {
+        if y >= limit_y {
+            break;
+        }
+        let is_sel = idx == selected;
+        let bg = if is_sel {
+            theme.row_active
+        } else {
+            theme.mantle
+        };
+        let fg = if is_sel {
+            theme.accent
+        } else {
+            theme.fg_secondary
+        };
+        fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, fg);
+        let mark = if is_sel { "› " } else { "  " };
+        let line = if meta.is_empty() || meta == label {
+            format!("{mark}{label}")
+        } else {
+            format!("{mark}{label}  {meta}")
+        };
+        put_text(
+            buf,
+            area.left() + 2,
+            y,
+            max_x,
+            &truncate_width(&line, inner_w),
+            Style::default().fg(fg).bg(bg),
+        );
+        hits.push(
+            Rect::new(area.left(), y, area.width, 1),
+            HitAction::PickItem(idx),
+        );
+        y += 1;
+    }
+
+    y
+}
+
+/// Render the flat single-row `crust` statusline.
+pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
+    let theme = &state.theme;
+    if area.height == 0 {
+        return;
+    }
+    fill_rect(buf, area, theme.crust, theme.muted);
+    let y = area.top();
+    let max_x = area.right().saturating_sub(1);
+    let mut cx = area.left().saturating_add(1);
+
+    // App badge
+    cx = put_text(
+        buf,
+        cx,
+        y,
+        max_x,
+        text(state.lang, Key::AppTitle),
+        Style::default()
+            .fg(theme.accent)
+            .bg(theme.crust)
+            .add_modifier(Modifier::BOLD),
+    );
+    cx = put_text(
+        buf,
+        cx,
+        y,
+        max_x,
+        " · ",
+        Style::default().fg(theme.rule_strong).bg(theme.crust),
+    );
+
+    if let Some(session) = state.active_session() {
+        let dot_color = session_state_color(session, theme);
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            "● ",
+            Style::default().fg(dot_color).bg(theme.crust),
+        );
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            text(state.lang, session_state_key(session)),
+            Style::default().fg(theme.fg_secondary).bg(theme.crust),
+        );
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            " · ",
+            Style::default().fg(theme.rule_strong).bg(theme.crust),
+        );
+        let ws = format!("{} [{}]", session.workspace, role_badge(session.role));
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            &truncate_width(&ws, 28),
+            Style::default().fg(theme.muted).bg(theme.crust),
+        );
+    } else if let Some(preview) = &state.history_preview {
+        let label = format!(
+            "{} · {}",
+            text(state.lang, Key::HistoryReadOnlyBanner),
+            preview.workspace
+        );
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            &truncate_width(&label, 36),
+            Style::default().fg(theme.link).bg(theme.crust),
+        );
+    } else {
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            text(state.lang, Key::StateReady),
+            Style::default().fg(theme.muted).bg(theme.crust),
+        );
+    }
+
+    // Active toast overrides middle space
+    if let Some((msg, _)) = &state.toast {
+        let remaining = max_x.saturating_sub(cx).saturating_sub(24) as usize;
+        if remaining >= 8 {
+            cx = put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                " · ",
+                Style::default().fg(theme.rule_strong).bg(theme.crust),
+            );
+            put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                &truncate_width(msg, remaining),
+                Style::default().fg(theme.warn).bg(theme.crust),
+            );
+        }
+    }
+
+    let host_mode = if state.is_remote_host {
+        text(state.lang, Key::HostModeShared)
+    } else {
+        text(state.lang, Key::HostModeLocal)
+    };
+    let right_txt = format!("{host_mode} · {}", theme.name);
+    let rw = display_width(&right_txt) as u16;
+    if max_x > area.left() + rw + 20 {
+        put_text(
+            buf,
+            max_x.saturating_sub(rw),
+            y,
+            max_x,
+            &right_txt,
+            Style::default().fg(theme.muted).bg(theme.crust),
+        );
+    }
+}
