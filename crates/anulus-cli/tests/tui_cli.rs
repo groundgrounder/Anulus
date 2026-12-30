@@ -226,7 +226,11 @@ fn dump_frame_discovers_skills_in_target_triple_build_layout() {
 
     let out = Command::new(&copied)
         .current_dir(&cwd)
+        .env("HOME", &fixture.home_dir)
+        .env("ANULUS_DATA_DIR", &fixture.data_dir)
         .env_remove("ANULUS_SKILLS")
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("ANULUS_CONFIG")
         .arg("tui")
         .arg(&fixture.config_path)
         .args(["--standalone", "--dump-frame", "112x38"])
@@ -255,6 +259,7 @@ fn pty_smoke_enters_alt_screen_without_1003_and_detaches_cleanly() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(BIN);
+    cmd.cwd(env!("CARGO_MANIFEST_DIR"));
     cmd.args(["tui"]);
     cmd.arg(&fixture.config_path);
     cmd.arg("--standalone");
@@ -413,6 +418,7 @@ fn pty_external_editor_suspends_updates_file_resumes_and_reloads() {
         .unwrap();
 
     let mut cmd = CommandBuilder::new(BIN);
+    cmd.cwd(env!("CARGO_MANIFEST_DIR"));
     cmd.args(["tui"]);
     cmd.arg(&fixture.config_path);
     cmd.args(["--standalone", "--proto", "ascii"]);
