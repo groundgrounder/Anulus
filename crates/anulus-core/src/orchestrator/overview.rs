@@ -7,27 +7,29 @@ use crate::{
     routing::{ProfileDescriptions, Profiles},
     stats::{StatsFilter, StatsReport, aggregate},
 };
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct HostOverview {
     pub workspaces: Vec<WorkspaceOverview>,
     pub tasks: Vec<TaskOverview>,
     pub sessions: Vec<SessionOverview>,
     pub pending_dispatches: Vec<PendingDispatch>,
     pub batches: Vec<BatchOverview>,
+    #[serde(with = "crate::daemon::wire_types::workspace_locks")]
     pub locks: Vec<WorkspaceLock>,
     pub undelivered_receipts: Vec<UndeliveredReceipt>,
     pub diagnostics: BTreeMap<String, String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct HostOverviewUpdate {
     pub revision: u64,
     pub overview: Option<HostOverview>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct WorkspaceOverview {
     pub id: String,
     pub path: PathBuf,
@@ -35,18 +37,19 @@ pub struct WorkspaceOverview {
     pub parent: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct TaskOverview {
     pub workspace: String,
     pub task_id: String,
     pub title: String,
+    #[serde(with = "crate::daemon::wire_types::derived_task_state")]
     pub derived: DerivedTaskState,
     pub project: Option<String>,
     pub plan_path: Option<String>,
     pub plan_line: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct SessionOverview {
     pub session_id: String,
     pub label: Option<String>,
@@ -69,7 +72,7 @@ pub struct SessionOverview {
     pub protocol: ProtocolSessionOverview,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PendingDispatch {
     pub job_id: String,
     pub task_id: String,
@@ -78,7 +81,7 @@ pub struct PendingDispatch {
     pub parent_session_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct BatchOverview {
     pub batch_id: String,
     pub parent_session_id: String,
@@ -99,6 +102,9 @@ pub(super) fn history_title(
 impl AnulusHost {
     /// Read the planning files and runtime state for the local human interface.
     pub fn overview_status(&self) -> Result<HostOverview> {
+        if let Some(remote) = &self.remote {
+            return remote.overview_status();
+        }
         let mut state = self.state.lock().unwrap();
         let current = state.overview(state.receipts.list()?);
         let filter_version = state.output_filter.version();
@@ -121,6 +127,9 @@ impl AnulusHost {
 
     /// Return the current overview only when its contents or redaction filter version changed since `since_revision`.
     pub fn overview_if_changed(&self, since_revision: Option<u64>) -> Result<HostOverviewUpdate> {
+        if let Some(remote) = &self.remote {
+            return remote.overview_if_changed(since_revision);
+        }
         let mut state = self.state.lock().unwrap();
         let current = state.overview(state.receipts.list()?);
         let filter_version = state.output_filter.version();
@@ -149,6 +158,9 @@ impl AnulusHost {
     }
 
     pub fn interactive_activity(&self) -> (Vec<String>, Vec<PendingDispatch>) {
+        if let Some(remote) = &self.remote {
+            return remote.interactive_activity();
+        }
         let state = self.state.lock().unwrap();
         let sessions = state
             .protocols
@@ -160,10 +172,16 @@ impl AnulusHost {
     }
 
     pub fn has_active_sessions(&self) -> bool {
+        if let Some(remote) = &self.remote {
+            return remote.has_active_sessions();
+        }
         !self.state.lock().unwrap().protocols.is_empty()
     }
 
     pub fn has_running_work(&self) -> bool {
+        if let Some(remote) = &self.remote {
+            return remote.has_running_work();
+        }
         let state = self.state.lock().unwrap();
         !state.pending_auto_verify.is_empty()
             || !state.pending_completions.is_empty()
@@ -181,10 +199,16 @@ impl AnulusHost {
     }
 
     pub fn configured_profiles(&self) -> Profiles {
+        if let Some(remote) = &self.remote {
+            return remote.configured_profiles();
+        }
         self.state.lock().unwrap().config.profiles.clone()
     }
 
     pub fn configured_profile_descriptions(&self) -> ProfileDescriptions {
+        if let Some(remote) = &self.remote {
+            return remote.configured_profile_descriptions();
+        }
         self.state
             .lock()
             .unwrap()
@@ -194,11 +218,17 @@ impl AnulusHost {
     }
 
     pub fn configured_engines(&self) -> BTreeMap<String, crate::config::EngineConfig> {
+        if let Some(remote) = &self.remote {
+            return remote.configured_engines();
+        }
         self.state.lock().unwrap().config.engines.clone()
     }
 
     /// Return cached model/thought catalogs for currently configured engines, sorted by engine ID.
     pub fn cached_engine_catalog(&self) -> Vec<EngineCatalogEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.cached_engine_catalog();
+        }
         let (engines, filter) = {
             let state = self.state.lock().unwrap();
             let engines: BTreeSet<String> = state.config.engines.keys().cloned().collect();
@@ -213,6 +243,9 @@ impl AnulusHost {
 
     /// Allocate a strictly increasing epoch for an explicit engine catalog probe.
     pub fn begin_engine_catalog_probe(&self, engine_id: &str) -> u64 {
+        if let Some(remote) = &self.remote {
+            return remote.begin_engine_catalog_probe(engine_id);
+        }
         self.catalog.begin_probe(engine_id)
     }
 
@@ -221,6 +254,9 @@ impl AnulusHost {
     /// Runs in an isolated auto-cleaned temporary directory with zero MCP servers, zero prompts,
     /// zero history records, and without holding the host state mutex.
     pub fn probe_engine_catalog(&self, engine_id: &str) -> Result<EngineCatalogEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.probe_engine_catalog(engine_id);
+        }
         self.probe_engine_catalog_with_timeout(engine_id, structured::PROBE_TIMEOUT)
     }
 
@@ -230,6 +266,9 @@ impl AnulusHost {
         engine_id: &str,
         probe_epoch: u64,
     ) -> Result<EngineCatalogEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.probe_engine_catalog_with_epoch(engine_id, probe_epoch);
+        }
         self.probe_engine_catalog_with_epoch_and_timeout(
             engine_id,
             probe_epoch,
@@ -239,11 +278,18 @@ impl AnulusHost {
 
     /// Permanently invalidate all in-flight explicit engine catalog probes.
     pub fn invalidate_engine_catalog_probes(&self) {
+        if let Some(remote) = &self.remote {
+            remote.invalidate_engine_catalog_probes();
+            return;
+        }
         self.catalog.invalidate_probes();
     }
 
     #[doc(hidden)]
     pub fn active_engine_catalog_probe_epoch(&self, engine_id: &str) -> Option<u64> {
+        if let Some(remote) = &self.remote {
+            return remote.active_engine_catalog_probe_epoch(engine_id);
+        }
         self.catalog.active_probe_epoch(engine_id)
     }
 
@@ -253,6 +299,9 @@ impl AnulusHost {
         engine_id: &str,
         timeout: Duration,
     ) -> Result<EngineCatalogEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.probe_engine_catalog_with_timeout(engine_id, timeout);
+        }
         if self.stopping.load(Ordering::Acquire) || self.shutdown_requested.load(Ordering::Acquire)
         {
             return Err(HostError::operation("host is shutting down"));
@@ -268,6 +317,13 @@ impl AnulusHost {
         probe_epoch: u64,
         timeout: Duration,
     ) -> Result<EngineCatalogEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.probe_engine_catalog_with_epoch_and_timeout(
+                engine_id,
+                probe_epoch,
+                timeout,
+            );
+        }
         let cancelled = |filter: Option<&RuntimeOutputFilter>| {
             let message = "engine catalog probe cancelled".to_owned();
             HostError::operation(match filter {
@@ -385,6 +441,9 @@ impl AnulusHost {
         engines: BTreeMap<String, crate::config::EngineConfig>,
         path: Option<&Path>,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.update_engines(engines, path);
+        }
         let mut state = self.state.lock().unwrap();
         state
             .validate_active_engines(&engines)
@@ -403,6 +462,9 @@ impl AnulusHost {
     }
 
     pub fn runtime_settings(&self) -> RuntimeSettings {
+        if let Some(remote) = &self.remote {
+            return remote.runtime_settings();
+        }
         self.state.lock().unwrap().config.runtime_settings()
     }
 
@@ -412,6 +474,9 @@ impl AnulusHost {
         settings: RuntimeSettings,
         path: Option<&Path>,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.update_runtime_settings(settings, path);
+        }
         let mut state = self.state.lock().unwrap();
         state
             .config
@@ -435,6 +500,9 @@ impl AnulusHost {
         engines: BTreeMap<String, crate::config::EngineConfig>,
         path: Option<&Path>,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.update_settings_and_engines(settings, engines, path);
+        }
         let mut state = self.state.lock().unwrap();
         state
             .validate_active_engines(&engines)
@@ -462,6 +530,9 @@ impl AnulusHost {
     }
 
     pub fn configured_workspaces(&self) -> WorkspacesConfig {
+        if let Some(remote) = &self.remote {
+            return remote.configured_workspaces();
+        }
         self.state
             .lock()
             .unwrap()
@@ -477,6 +548,9 @@ impl AnulusHost {
         engines: BTreeMap<String, EngineConfig>,
         path: &Path,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.update_all_settings(settings, workspaces, engines, path);
+        }
         self.update_settings_tables(
             path,
             SettingsMerge {
@@ -497,6 +571,9 @@ impl AnulusHost {
         profiles: Profiles,
         path: &Path,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.update_full_settings(settings, workspaces, engines, profiles, path);
+        }
         self.update_settings_tables(
             path,
             SettingsMerge {
@@ -518,6 +595,16 @@ impl AnulusHost {
         profile_descriptions: ProfileDescriptions,
         path: &Path,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.update_full_settings_with_descriptions(
+                settings,
+                workspaces,
+                engines,
+                profiles,
+                profile_descriptions,
+                path,
+            );
+        }
         self.update_settings_tables(
             path,
             SettingsMerge {
@@ -547,6 +634,9 @@ impl AnulusHost {
 
     /// Replace the active configuration in place without interrupting live sessions.
     pub fn apply_config(&self, loaded: Config) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.apply_config(loaded);
+        }
         let mut state = self.state.lock().unwrap();
         state
             .validate_workspace_changes(&loaded)
@@ -557,6 +647,9 @@ impl AnulusHost {
 
     /// Load `path` from disk outside the state lock and apply it in place.
     pub fn reload_config(&self, path: &Path) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.reload_config(path);
+        }
         let home_dir = self.state.lock().unwrap().config.home_dir().to_path_buf();
         let loaded = Config::load(path, &home_dir).map_err(|error| match error {
             ConfigError::Workspace(message) => HostError::invalid(message),
@@ -574,6 +667,16 @@ impl AnulusHost {
         artifact_version: Option<&str>,
         summary: &str,
     ) -> Result<Value> {
+        if let Some(remote) = &self.remote {
+            return remote.record_human_event(
+                workspace,
+                task_id,
+                event,
+                report_path,
+                artifact_version,
+                summary,
+            );
+        }
         if !matches!(event, EventKind::HumanSignedOff | EventKind::ManualOverride) {
             return Err(HostError::invalid("expected a human sign-off or override"));
         }
@@ -598,6 +701,9 @@ impl AnulusHost {
     }
 
     pub fn stats_report(&self, filter: &StatsFilter<'_>) -> Result<StatsReport> {
+        if let Some(remote) = &self.remote {
+            return remote.stats_report(filter);
+        }
         let state = self.state.lock().unwrap();
         let filter = StatsFilter {
             engines: filter.engines.or(Some(&state.config.engines)),

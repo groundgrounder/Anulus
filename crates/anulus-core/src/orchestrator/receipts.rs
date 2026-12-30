@@ -168,6 +168,9 @@ pub(super) struct AckReceipt {
 
 impl AnulusHost {
     pub fn dismiss_undelivered_receipt(&self, receipt_id: &str) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.dismiss_undelivered_receipt(receipt_id);
+        }
         self.state
             .lock()
             .unwrap()

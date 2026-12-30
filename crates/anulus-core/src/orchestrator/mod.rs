@@ -14,6 +14,7 @@ pub use overview::{
     BatchOverview, HostOverview, HostOverviewUpdate, PendingDispatch, SessionOverview,
     TaskOverview, WorkspaceOverview,
 };
+pub(crate) use probe::run_protocol_probe;
 pub use receipts::UndeliveredReceipt;
 use receipts::{AckReceipt, ReceiptCaller, ReceiptStore};
 pub use status::read_configured_ledgers;
@@ -872,9 +873,139 @@ pub struct AnulusHost {
     supervisor: Option<JoinHandle<()>>,
     history: Option<Arc<HistoryStore>>,
     catalog: Arc<EngineCatalogStore>,
+    remote: Option<Arc<crate::daemon::DaemonClient>>,
 }
 
 impl AnulusHost {
+    /// Attach to the local shared host daemon for `(config_path, options.data_dir)`, spawning it
+    /// on demand if absent, or fall back to an in-process local host when `data_dir` is `None`
+    /// or `config.host.shared_daemon` is disabled.
+    pub fn attach_or_spawn(
+        config_path: &Path,
+        home_dir: &Path,
+        config: Config,
+        options: HostOptions,
+    ) -> Result<Self> {
+        if options.data_dir.is_none() || !config.host.shared_daemon {
+            return Self::new(config, options);
+        }
+        crate::config::validate_inherited_proxy_env(&options.inherited_proxy_env)
+            .map_err(|error| HostError::invalid(error.to_string()))?;
+        if !identifier(&options.host)
+            || !options.mcp_program.is_absolute()
+            || !options.skills_root.is_absolute()
+        {
+            return Err(HostError::invalid(
+                "host requires a valid host ID and absolute executable and skills paths",
+            ));
+        }
+        let data_dir = options
+            .data_dir
+            .as_deref()
+            .map(|path| {
+                let path = resolve_absolute(path)
+                    .map_err(|error| HostError::invalid(format!("data directory: {error}")))?;
+                validate_data_dir_isolation(Some(&path), &config)
+                    .map_err(|error| HostError::invalid(error.to_string()))?;
+                Ok::<_, HostError>(path)
+            })
+            .transpose()?;
+        let output_filter = Arc::new(RuntimeOutputFilter::default());
+        output_filter.remember_config(&config);
+        output_filter.remember_environment(std::env::vars_os());
+        output_filter.remember_environment(options.inherited_proxy_env.clone());
+        let stopping = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let remote = crate::daemon::DaemonClient::attach_or_spawn(
+            config_path,
+            home_dir,
+            &config,
+            &options,
+            stopping.clone(),
+            shutdown_requested.clone(),
+        )?;
+        let timeouts = build_timeouts(&config);
+        let catalog = Arc::new(EngineCatalogStore::open(None));
+        let supervisor_thread = Arc::new(Mutex::new(None));
+        let registry = Arc::new(Registry::default());
+        let state = Arc::new(Mutex::new(State {
+            config,
+            data_dir,
+            output_filter,
+            options,
+            registry,
+            stopping: stopping.clone(),
+            shutdown_requested: shutdown_requested.clone(),
+            supervisor_thread,
+            bus_address: String::new(),
+            locks: WorkspaceLockTable::default(),
+            protocols: BTreeMap::new(),
+            agent_runtime: Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts)),
+            history: None,
+            catalog: catalog.clone(),
+            discarded_protocols: Vec::new(),
+            pending_outcomes: BTreeMap::new(),
+            pending_auto_verify: BTreeMap::new(),
+            pending_completions: BTreeMap::new(),
+            waiting_handoff_turns: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            closing_rollbacks: BTreeMap::new(),
+            exited: BTreeMap::new(),
+            exited_order: VecDeque::new(),
+            killed_sessions: BTreeSet::new(),
+            final_observed: BTreeMap::new(),
+            exit_retries: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            completed_job_order: VecDeque::new(),
+            batches: BTreeMap::new(),
+            completed_batch_order: VecDeque::new(),
+            receipt_callers: BTreeMap::new(),
+            receipts: ReceiptStore::open(None)?,
+            diagnostics: BTreeMap::new(),
+            ledger_cache: Arc::default(),
+            plan_cache: Arc::default(),
+            checkout_rollbacks: Vec::new(),
+            overview_snapshot: None,
+        }));
+        Ok(Self {
+            bus: None,
+            state,
+            stopping,
+            shutdown_requested,
+            supervisor: None,
+            history: None,
+            catalog,
+            remote: Some(remote),
+        })
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Gracefully stop the connected shared daemon process (or request shutdown for a local host).
+    pub fn shutdown_shared_daemon(&self) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            remote.shutdown_daemon()
+        } else {
+            self.request_session_shutdown();
+            Ok(())
+        }
+    }
+
+    pub(crate) fn active_session_count(&self) -> usize {
+        self.state.lock().unwrap().protocols.len()
+    }
+
+    pub(crate) fn has_retained_abnormal_exits(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .exited
+            .values()
+            .any(|entry| !entry.clean_exit)
+    }
+
     pub fn new(config: Config, options: HostOptions) -> Result<Self> {
         structured::sweep_orphan_job_temp_dirs(&std::env::temp_dir());
         crate::config::validate_inherited_proxy_env(&options.inherited_proxy_env)
@@ -1002,6 +1133,7 @@ impl AnulusHost {
             supervisor: Some(supervisor),
             history,
             catalog,
+            remote: None,
         })
     }
 
@@ -1012,10 +1144,16 @@ impl AnulusHost {
     }
 
     pub fn bus_address(&self) -> String {
+        if let Some(remote) = &self.remote {
+            return remote.bus_address();
+        }
         self.bus.as_ref().expect("host owns its bus").address()
     }
 
     pub fn open_session(&self, request: SessionRequest) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            return remote.open_session(request);
+        }
         self.open_or_resume(request, None, None)
     }
 
@@ -1024,6 +1162,9 @@ impl AnulusHost {
         request: SessionRequest,
         external_id: anulus_agent::EngineSessionId,
     ) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            return remote.resume_session(request, external_id);
+        }
         if external_id.0.trim().is_empty() {
             return Err(HostError::invalid("external session ID must not be blank"));
         }
@@ -1034,6 +1175,9 @@ impl AnulusHost {
         &self,
         workspace: Option<&str>,
     ) -> Result<Vec<SessionHistoryEntry>> {
+        if let Some(remote) = &self.remote {
+            return remote.list_session_history(workspace);
+        }
         let filter = self.runtime_output_filter();
         let mut entries = self
             .history
@@ -1046,18 +1190,27 @@ impl AnulusHost {
     }
 
     pub fn save_session_transcript(&self, session_id: &str, json: &str) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.save_session_transcript(session_id, json);
+        }
         self.history.as_ref().map_or(Ok(()), |history| {
             history.save_transcript(session_id, json, &self.runtime_output_filter())
         })
     }
 
     pub fn save_session_transcript_bounded(&self, session_id: &str, json: &str) -> Result<bool> {
+        if let Some(remote) = &self.remote {
+            return remote.save_session_transcript_bounded(session_id, json);
+        }
         self.history.as_ref().map_or(Ok(false), |history| {
             history.save_transcript_bounded(session_id, json, &self.runtime_output_filter())
         })
     }
 
     pub fn load_session_transcript(&self, session_id: &str) -> Result<Option<String>> {
+        if let Some(remote) = &self.remote {
+            return remote.load_session_transcript(session_id);
+        }
         let Some(history) = &self.history else {
             return Ok(None);
         };
@@ -1072,6 +1225,9 @@ impl AnulusHost {
         session_id: &str,
         title: &str,
     ) -> Result<SessionHistoryEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.update_session_title(session_id, title);
+        }
         let filter = self.runtime_output_filter();
         let mut entry = self
             .history
@@ -1091,6 +1247,9 @@ impl AnulusHost {
         history_session_id: &str,
         request: SessionRequest,
     ) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            return remote.resume_history_session(history_session_id, request);
+        }
         self.open_or_resume(request, None, Some(history_session_id))
     }
 
@@ -1187,6 +1346,9 @@ impl AnulusHost {
     }
 
     pub fn submit_turn(&self, session_id: &str, text: String) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.submit_turn(session_id, text);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1194,6 +1356,18 @@ impl AnulusHost {
     }
 
     pub fn set_inherited_proxy_env(&self, env: BTreeMap<String, String>) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            let os_env: BTreeMap<OsString, OsString> = env
+                .iter()
+                .map(|(key, value)| (OsString::from(key), OsString::from(value)))
+                .collect();
+            crate::config::validate_inherited_proxy_env(&os_env)
+                .map_err(|error| HostError::invalid(error.to_string()))?;
+            self.runtime_output_filter()
+                .remember_environment(os_env.clone());
+            self.state.lock().unwrap().options.inherited_proxy_env = os_env;
+            return remote.set_inherited_proxy_env(env);
+        }
         let env = env
             .into_iter()
             .map(|(key, value)| (OsString::from(key), OsString::from(value)))
@@ -1207,6 +1381,9 @@ impl AnulusHost {
     }
 
     pub fn cancel_queued_turn(&self, session_id: &str, queued_id: u64) -> Result<Option<String>> {
+        if let Some(remote) = &self.remote {
+            return remote.cancel_queued_turn(session_id, queued_id);
+        }
         let state = self.state.lock().unwrap();
         if let Some(session) = state.protocols.get(session_id) {
             return Ok(session.cancel_queued_turn(queued_id));
@@ -1218,10 +1395,16 @@ impl AnulusHost {
     }
 
     pub fn set_session_model(&self, session_id: &str, model_id: String) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.set_session_model(session_id, model_id);
+        }
         self.change_session(session_id, SessionChange::Model(model_id))
     }
 
     pub fn set_session_thought_level(&self, session_id: &str, level_id: String) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.set_session_thought_level(session_id, level_id);
+        }
         self.change_session(session_id, SessionChange::ThoughtLevel(level_id))
     }
 
@@ -1230,6 +1413,9 @@ impl AnulusHost {
         session_id: &str,
         mode: ProtocolPermissionMode,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.set_session_permission_mode(session_id, mode);
+        }
         self.change_session(session_id, SessionChange::PermissionMode(mode.into()))
     }
 
@@ -1250,11 +1436,17 @@ impl AnulusHost {
     }
 
     pub fn session_controls(&self, session_id: &str) -> Option<anulus_agent::SessionControls> {
+        if let Some(remote) = &self.remote {
+            return remote.session_controls(session_id);
+        }
         self.session_protocol(session_id)
             .map(|overview| overview.controls)
     }
 
     pub fn session_replayed_entries(&self, session_id: &str) -> Vec<anulus_agent::ReplayedEntry> {
+        if let Some(remote) = &self.remote {
+            return remote.session_replayed_entries(session_id);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1264,6 +1456,9 @@ impl AnulusHost {
     }
 
     pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.cancel_turn(session_id);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1277,6 +1472,9 @@ impl AnulusHost {
         approval_id: anulus_agent::ApprovalId,
         decision: anulus_agent::ApprovalDecision,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.decide_approval(session_id, approval_id, decision);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1290,6 +1488,9 @@ impl AnulusHost {
         id: anulus_agent::UserInputId,
         response: anulus_agent::UserInputResponse,
     ) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.respond_user_input(session_id, id, response);
+        }
         let reply = self
             .state
             .lock()
@@ -1313,6 +1514,9 @@ impl AnulusHost {
         &self,
         session_id: &str,
     ) -> Result<Vec<anulus_agent::UserInputRequest>> {
+        if let Some(remote) = &self.remote {
+            return remote.pending_user_inputs(session_id);
+        }
         let state = self.state.lock().unwrap();
         if state.exited.contains_key(session_id) {
             return Ok(Vec::new());
@@ -1338,6 +1542,9 @@ impl AnulusHost {
         Vec<HostSessionEvent>,
         std::sync::mpsc::Receiver<HostSessionEvent>,
     )> {
+        if let Some(remote) = &self.remote {
+            return remote.subscribe_session_events_with_wake(session_id, wake);
+        }
         let fallback_exit = {
             let state = self.state.lock().unwrap();
             if let Some(session) = state.protocols.get(session_id) {
@@ -1365,6 +1572,9 @@ impl AnulusHost {
 
     /// Dismiss a retained exited session (and any associated session diagnostic) from host overview memory.
     pub fn dismiss_exited_session(&self, session_id: &str) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.dismiss_exited_session(session_id);
+        }
         let mut state = self.state.lock().unwrap();
         if state.protocols.contains_key(session_id)
             || state.closing_rollbacks.contains_key(session_id)
@@ -1387,19 +1597,33 @@ impl AnulusHost {
     }
 
     pub fn confirm_dispatch(&self, job_id: &str, allow: bool) -> Result<Value> {
+        if let Some(remote) = &self.remote {
+            return remote.confirm_dispatch(job_id, allow);
+        }
         dispatch::confirm_dispatch(&self.state, job_id, allow)
     }
 
     pub fn session_protocol(&self, id: &str) -> Option<ProtocolSessionOverview> {
+        if let Some(remote) = &self.remote {
+            return remote.session_protocol(id);
+        }
         self.state.lock().unwrap().protocol_overview(id)
     }
 
     pub fn session_observability(&self, id: &str) -> Option<Observability> {
+        if let Some(remote) = &self.remote {
+            return remote.session_observability(id);
+        }
         self.state.lock().unwrap().live_observability(id)
     }
 
     /// Interrupt session work before a caller joins the host's workers.
+    /// In remote shared-daemon mode, only detaches this client without stopping daemon sessions.
     pub fn request_session_shutdown(&self) {
+        if let Some(remote) = &self.remote {
+            remote.detach();
+            return;
+        }
         self.shutdown_requested.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap();
         let mut orphaned = Vec::new();
@@ -1413,12 +1637,19 @@ impl AnulusHost {
     }
 
     pub fn kill_session(&self, id: &str) -> Result<()> {
+        if let Some(remote) = &self.remote {
+            return remote.kill_session(id);
+        }
         self.state.lock().unwrap().kill_live_session(id)
     }
 }
 
 impl Drop for AnulusHost {
     fn drop(&mut self) {
+        if let Some(remote) = self.remote.take() {
+            remote.detach();
+            return;
+        }
         drop(self.bus.take());
         self.stopping.store(true, Ordering::Release);
         self.shutdown_requested.store(true, Ordering::Release);

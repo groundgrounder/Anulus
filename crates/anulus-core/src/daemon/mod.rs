@@ -1,0 +1,327 @@
+//! Single-instance local shared host daemon discovery, locking, and lifecycle.
+
+mod client;
+mod client_settings;
+mod protocol;
+mod server;
+mod server_dispatch;
+pub(crate) mod wire_types;
+
+pub use client::DaemonClient;
+pub use server::{DaemonServeOptions, serve_daemon};
+pub use wire_types::{DaemonStatus, EndpointInfo};
+
+use crate::{
+    orchestrator::HostError,
+    paths::{OPEN_NOFOLLOW_NONBLOCK, current_uid, resolve_absolute},
+};
+use protocol::{
+    AuthEnvelope, MAX_RPC_FRAME_BYTES, PROTOCOL_VERSION, RPC_TIMEOUT, RpcRequest, RpcResponse,
+    read_frame_buffered, sha256_hex, write_frame,
+};
+use std::{
+    fs::{self, DirBuilder, File, OpenOptions},
+    io::{self, BufReader, Read, Write},
+    os::unix::{
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub(crate) const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(5);
+const STOP_POLL_DELAY: Duration = Duration::from_millis(15);
+
+/// Compute the deterministic instance key for a `(config_path, data_dir)` pair.
+pub fn instance_key(config_path: &Path, data_dir: &Path) -> io::Result<String> {
+    let config = canonicalize_key_path(config_path)?;
+    let data = canonicalize_key_path(data_dir)?;
+    let mut input = Vec::with_capacity(
+        config.as_os_str().as_encoded_bytes().len() + 1 + data.as_os_str().as_encoded_bytes().len(),
+    );
+    input.extend_from_slice(config.as_os_str().as_encoded_bytes());
+    input.push(0);
+    input.extend_from_slice(data.as_os_str().as_encoded_bytes());
+    Ok(sha256_hex(&input)[..32].to_owned())
+}
+
+pub(crate) fn canonicalize_key_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    resolve_absolute(&absolute)
+}
+
+pub(crate) fn daemon_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon")
+}
+
+pub(crate) fn ensure_daemon_dir(data_dir: &Path) -> io::Result<PathBuf> {
+    ensure_private_dir(data_dir)?;
+    let dir = daemon_dir(data_dir);
+    ensure_private_dir(&dir)?;
+    Ok(dir)
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "daemon directory must be a real directory",
+                ));
+            }
+            if (meta.mode() & 0o777) != 0o700 {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+            let meta = fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "daemon directory must be a real directory",
+                ));
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn daemon_lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("daemon-{key}.lock"))
+}
+
+pub(crate) fn autostart_lock_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("autostart-{key}.lock"))
+}
+
+pub(crate) fn endpoint_path(dir: &Path, key: &str) -> PathBuf {
+    dir.join(format!("endpoint-{key}.json"))
+}
+
+pub(crate) fn open_lock_file(path: &Path) -> io::Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon lock path must be a regular file",
+        ));
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    Ok(file)
+}
+
+pub(crate) fn write_endpoint(path: &Path, info: &EndpointInfo) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "endpoint needs a parent"))?;
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    staged
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o600))?;
+    serde_json::to_writer(&mut staged, info)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    staged.write_all(b"\n")?;
+    staged.as_file().sync_all()?;
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(crate) fn read_endpoint(path: &Path) -> io::Result<Option<EndpointInfo>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid daemon endpoint file",
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)?;
+    let mut raw = String::new();
+    file.take(64 * 1024 + 1).read_to_string(&mut raw)?;
+    if raw.len() > 64 * 1024 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daemon endpoint file too large",
+        ));
+    }
+    let info: EndpointInfo = serde_json::from_str(&raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid daemon endpoint JSON"))?;
+    if info.version != PROTOCOL_VERSION || info.token.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported daemon endpoint version",
+        ));
+    }
+    Ok(Some(info))
+}
+
+pub(crate) fn short_socket_root() -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
+        let path = PathBuf::from(runtime_dir);
+        if path.is_absolute()
+            && let Ok(meta) = fs::symlink_metadata(&path)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && (meta.mode() & 0o777) == 0o700
+            && current_uid().is_some_and(|uid| meta.uid() == uid)
+            && path.as_os_str().as_encoded_bytes().len() + "/anulus-d-XXXXXX/h.sock".len()
+                <= MAX_UNIX_SOCKET_PATH_BYTES
+        {
+            return path;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = current_uid;
+    PathBuf::from("/tmp")
+}
+
+pub(crate) fn connect_socket(path: &Path) -> io::Result<UnixStream> {
+    let deadline = Instant::now() + CONNECT_TIMEOUT;
+    loop {
+        match UnixStream::connect(path) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionRefused
+                ) && path.exists() =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(remaining.min(CONNECT_RETRY_DELAY));
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) fn rpc_call(
+    endpoint: &EndpointInfo,
+    request: RpcRequest,
+    timeout: Duration,
+) -> Result<RpcResponse, HostError> {
+    let mut stream = connect_socket(&endpoint.socket_path).map_err(HostError::operation)?;
+    let envelope = AuthEnvelope {
+        token: endpoint.token.clone(),
+        request,
+    };
+    write_frame(&mut stream, &envelope, MAX_RPC_FRAME_BYTES, timeout)
+        .map_err(HostError::operation)?;
+    let mut reader = BufReader::new(stream);
+    let response =
+        read_frame_buffered::<RpcResponse>(&mut reader, MAX_RPC_FRAME_BYTES, Some(timeout))
+            .map_err(HostError::operation)?
+            .ok_or_else(|| HostError::operation("daemon closed connection before replying"))?;
+    Ok(response)
+}
+
+fn stopped_status(config_path: &Path, data_dir: &Path) -> DaemonStatus {
+    DaemonStatus {
+        running: false,
+        pid: None,
+        active_sessions: 0,
+        running_work: false,
+        connected_clients: 0,
+        socket_path: None,
+        config_path: canonicalize_key_path(config_path)
+            .unwrap_or_else(|_| config_path.to_path_buf()),
+        data_dir: canonicalize_key_path(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
+    }
+}
+
+/// Query the live status of the shared host daemon for `(config_path, data_dir)`.
+pub fn query_status(config_path: &Path, data_dir: &Path) -> io::Result<DaemonStatus> {
+    let key = instance_key(config_path, data_dir)?;
+    let dir = daemon_dir(data_dir);
+    let ep_path = endpoint_path(&dir, &key);
+    let Ok(Some(endpoint)) = read_endpoint(&ep_path) else {
+        return Ok(stopped_status(config_path, data_dir));
+    };
+    match rpc_call(&endpoint, RpcRequest::Status, RPC_TIMEOUT) {
+        Ok(RpcResponse::Status { value }) => Ok(value),
+        _ => Ok(stopped_status(config_path, data_dir)),
+    }
+}
+
+/// Gracefully stop the shared host daemon for `(config_path, data_dir)` if running.
+/// Returns `Ok(true)` if a running daemon was stopped, or `Ok(false)` if already stopped.
+pub fn stop_daemon(config_path: &Path, data_dir: &Path, timeout: Duration) -> io::Result<bool> {
+    let key = instance_key(config_path, data_dir)?;
+    let dir = daemon_dir(data_dir);
+    let ep_path = endpoint_path(&dir, &key);
+    let lock_path = daemon_lock_path(&dir, &key);
+    let Some(endpoint) = read_endpoint(&ep_path)? else {
+        return Ok(false);
+    };
+    let sent_stop = match rpc_call(&endpoint, RpcRequest::Shutdown, RPC_TIMEOUT) {
+        Ok(RpcResponse::Unit) => true,
+        Ok(RpcResponse::Error { error }) => {
+            return Err(io::Error::other(HostError::from(error).to_string()));
+        }
+        Ok(_) => return Err(io::Error::other("unexpected daemon shutdown response")),
+        Err(_) => false,
+    };
+    if !sent_stop {
+        // Confirm whether the lock is actually unheld (stale endpoint) or still shutting down.
+        if lock_path.exists()
+            && let Ok(lock) = open_lock_file(&lock_path)
+            && matches!(lock.try_lock(), Ok(()))
+        {
+            let _ = fs::remove_file(&ep_path);
+            let _ = fs::remove_file(&endpoint.socket_path);
+            return Ok(false);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let ep_gone = !ep_path.exists();
+        let lock_free = match fs::symlink_metadata(&lock_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Ok(_) => open_lock_file(&lock_path)
+                .and_then(|file| match file.try_lock() {
+                    Ok(()) => Ok(true),
+                    Err(fs::TryLockError::WouldBlock) => Ok(false),
+                    Err(fs::TryLockError::Error(error)) => Err(error),
+                })
+                .unwrap_or(false),
+            Err(_) => false,
+        };
+        if ep_gone && lock_free {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for daemon to exit",
+            ));
+        }
+        std::thread::sleep(STOP_POLL_DELAY);
+    }
+}
