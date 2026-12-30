@@ -1,0 +1,207 @@
+use anulus_core::{
+    AnulusHost, Config, TuiGraphicsProtocol,
+    config::{resolve_default_config_path, resolve_default_data_dir},
+    orchestrator::HostOptions,
+};
+use anulus_tui::{TuiLaunchOptions, i18n::parse_language_arg};
+use std::{
+    env,
+    error::Error,
+    ffi::OsString,
+    io::{self, IsTerminal, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--proto <auto|kitty_unicode|ascii>] [--standalone] [--workspace <id>] [--session <id>] [--dump-frame <COLS>x<ROWS>]";
+
+const VALUED_OPTIONS: &[&str] = &[
+    "--lang",
+    "--theme",
+    "--proto",
+    "--workspace",
+    "--session",
+    "--dump-frame",
+];
+const SWITCH_OPTIONS: &[&str] = &["--standalone"];
+
+pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let first = args.next();
+    let (explicit_config, remaining): (Option<PathBuf>, Vec<OsString>) = match first {
+        Some(arg) if arg == "-h" || arg == "--help" => {
+            println!("{USAGE}");
+            return Ok(());
+        }
+        Some(arg) if !arg.to_string_lossy().starts_with("--") => {
+            (Some(PathBuf::from(arg)), args.collect())
+        }
+        Some(arg) => {
+            let mut rest = Vec::with_capacity(1);
+            rest.push(arg);
+            rest.extend(args);
+            (None, rest)
+        }
+        None => (None, Vec::new()),
+    };
+
+    let mut opts = super::options(remaining.into_iter(), VALUED_OPTIONS, SWITCH_OPTIONS)?;
+    let lang_override = opts
+        .remove("--lang")
+        .map(|raw| {
+            parse_language_arg(&raw)
+                .ok_or_else(|| format!("invalid --lang value '{raw}', expected en or zh"))
+        })
+        .transpose()?;
+    let theme_override = opts.remove("--theme");
+    let proto_override = opts
+        .remove("--proto")
+        .map(|raw| parse_proto_arg(&raw))
+        .transpose()?;
+    let standalone_flag = opts.remove("--standalone").is_some();
+    let workspace_hint = opts.remove("--workspace");
+    let session_hint = opts.remove("--session");
+    let dump_frame = opts
+        .remove("--dump-frame")
+        .map(|raw| parse_dimensions(&raw))
+        .transpose()?;
+
+    if dump_frame.is_none() && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+        return Err(
+            "anulus tui requires an interactive terminal (pass --dump-frame COLSxROWS for offscreen output)"
+                .into(),
+        );
+    }
+
+    let home_dir = resolve_home_dir()?;
+    let config_path = resolve_config_path(explicit_config.as_deref(), &home_dir)?;
+    let data_dir = resolve_data_dir(&home_dir)?;
+    let config = Config::load(&config_path, &home_dir)?;
+
+    let env_standalone = env::var("ANULUS_STANDALONE_HOST")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let standalone = standalone_flag || env_standalone || !config.host.shared_daemon;
+
+    let exe = env::current_exe()?;
+    let skills_root = resolve_skills_root(&exe)?;
+    let mut host_options = HostOptions::new(super::local_host(), exe, skills_root);
+    host_options = host_options.with_data_dir(data_dir);
+    if let Some(path_env) = env::var_os("PATH") {
+        host_options = host_options.with_path_env(path_env);
+    }
+
+    let launch_options = TuiLaunchOptions {
+        lang_override,
+        config_language: config.tui.language,
+        theme_spec: theme_override.unwrap_or_else(|| config.tui.theme.clone()),
+        config_dir: config_path.parent().map(Path::to_path_buf),
+        proto: proto_override.unwrap_or(config.tui.graphics_protocol),
+        workspace_hint,
+        session_hint,
+    };
+
+    let host = if standalone {
+        Arc::new(AnulusHost::new(config, host_options)?)
+    } else {
+        Arc::new(AnulusHost::attach_or_spawn(
+            &config_path,
+            &home_dir,
+            config,
+            host_options,
+        )?)
+    };
+
+    let result = if let Some((cols, rows)) = dump_frame {
+        let frame = anulus_tui::dump_frame(host.clone(), &launch_options, cols, rows)?;
+        let mut out = io::stdout().lock();
+        out.write_all(frame.as_bytes())?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        Ok(())
+    } else {
+        anulus_tui::run(host.clone(), &launch_options)
+    };
+
+    if !host.is_remote() {
+        host.request_session_shutdown();
+    }
+    drop(host);
+    result?;
+    Ok(())
+}
+
+fn parse_proto_arg(raw: &str) -> Result<TuiGraphicsProtocol, Box<dyn Error>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(TuiGraphicsProtocol::Auto),
+        "kitty_unicode" | "kitty-unicode" | "kitty" => Ok(TuiGraphicsProtocol::KittyUnicode),
+        "ascii" => Ok(TuiGraphicsProtocol::Ascii),
+        _ => Err(
+            format!("invalid --proto value '{raw}', expected auto, kitty_unicode, or ascii").into(),
+        ),
+    }
+}
+
+fn parse_dimensions(raw: &str) -> Result<(u16, u16), Box<dyn Error>> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    let Some((w, h)) = normalized.split_once('x') else {
+        return Err(format!("invalid --dump-frame value '{raw}', expected COLSxROWS").into());
+    };
+    let cols = w
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("invalid column count in '{raw}'"))?;
+    let rows = h
+        .parse::<u16>()
+        .ok()
+        .filter(|v| *v > 0)
+        .ok_or_else(|| format!("invalid row count in '{raw}'"))?;
+    Ok((cols, rows))
+}
+
+fn resolve_home_dir() -> Result<PathBuf, Box<dyn Error>> {
+    let raw = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or("HOME is required to resolve configuration paths")?;
+    Ok(std::path::absolute(raw)?)
+}
+
+fn resolve_config_path(
+    explicit: Option<&Path>,
+    home_dir: &Path,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let path = resolve_default_config_path(
+        explicit,
+        env::var_os("ANULUS_CONFIG").as_deref(),
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        home_dir,
+    );
+    Ok(std::path::absolute(path)?)
+}
+
+fn resolve_data_dir(home_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let env_data = env::var_os("ANULUS_DATA_DIR");
+    let xdg_data = env::var_os("XDG_DATA_HOME");
+    let path = resolve_default_data_dir(env_data.as_deref(), xdg_data.as_deref(), home_dir);
+    Ok(std::path::absolute(path)?)
+}
+
+fn resolve_skills_root(exe: &Path) -> io::Result<PathBuf> {
+    if let Some(path) = env::var_os("ANULUS_SKILLS").map(PathBuf::from) {
+        return std::path::absolute(path);
+    }
+    let bin = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("missing executable directory"))?;
+    let candidates = [
+        bin.join("../Resources/workflow/skills"),
+        bin.join("../share/anulus/skills"),
+        PathBuf::from("workflow/skills"),
+        bin.join("../../workflow/skills"),
+    ];
+    candidates
+        .into_iter()
+        .find(|path| path.join("level2-core/SKILL.md").is_file())
+        .ok_or_else(|| io::Error::other("workflow skills were not found, set ANULUS_SKILLS"))
+        .and_then(|path| path.canonicalize())
+}

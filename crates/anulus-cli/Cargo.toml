@@ -10,10 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 anulus-core = { path = "../anulus-core" }
+anulus-tui = { path = "../anulus-tui" }
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
 
 [dev-dependencies]
+portable-pty.workspace = true
 tempfile.workspace = true

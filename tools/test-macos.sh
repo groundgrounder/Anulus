@@ -24,7 +24,7 @@ if [[ $(uname -m) == arm64 && -x "$rust_bin/cargo" ]]; then
   export PATH="$rust_bin:$PATH"
 fi
 
-cargo test --locked -p anulus-agent -p anulus-core -p anulus-cli -p anulus-diagram -p anulus-ffi
+cargo test --locked -p anulus-agent -p anulus-core -p anulus-cli -p anulus-diagram -p anulus-ffi -p anulus-tui
 ./tools/build-macos-ffi.sh
 
 run_swift_test_pty() {
@@ -63,6 +63,7 @@ ffi_linker_flags=(
 run_swift_test_pty \
   swift test --package-path apps/apple -Xswiftc -warnings-as-errors "${ffi_linker_flags[@]}"
 
+python3 -B tools/check-tui-copy.py
 python3 -B tools/check-macos-copy.py
 
 l10n_tmp="$(mktemp -d "${TMPDIR:-/tmp}/anulus-l10n.XXXXXX")"
