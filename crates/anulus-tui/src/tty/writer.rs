@@ -1,6 +1,7 @@
 //! Single-exit DEC 2026 synchronized diff writer over `ratatui_core::buffer::Buffer`.
 
 use super::TerminalMode;
+use crate::app::vim::CursorShape;
 use ratatui_core::{
     buffer::{Buffer, Cell, CellDiffOption},
     layout::Rect,
@@ -20,6 +21,7 @@ pub struct FrameWriter<W: Write> {
     mode: TerminalMode,
     prev: Option<Buffer>,
     prev_cursor: Option<(u16, u16)>,
+    prev_cursor_shape: Option<CursorShape>,
     scratch: Vec<u8>,
 }
 
@@ -30,6 +32,7 @@ impl<W: Write> FrameWriter<W> {
             mode,
             prev: None,
             prev_cursor: None,
+            prev_cursor_shape: None,
             scratch: Vec::with_capacity(8192),
         }
     }
@@ -41,6 +44,7 @@ impl<W: Write> FrameWriter<W> {
     pub fn invalidate(&mut self) {
         self.prev = None;
         self.prev_cursor = None;
+        self.prev_cursor_shape = None;
     }
 
     pub fn into_inner(self) -> W {
@@ -49,10 +53,28 @@ impl<W: Write> FrameWriter<W> {
 
     /// Submit `next` and optional 0-indexed `cursor` position. Returns exact bytes written.
     pub fn present(&mut self, next: &Buffer, cursor: Option<(u16, u16)>) -> io::Result<usize> {
+        self.present_with_graphics(next, cursor, &[], None)
+    }
+
+    /// Submit `next` together with optional Kitty APC commands and cursor shape inside one
+    /// atomic `DEC 2026` synchronized commit. Unchanged frames emit strictly `0` bytes.
+    pub fn present_with_graphics(
+        &mut self,
+        next: &Buffer,
+        cursor: Option<(u16, u16)>,
+        pending_apc: &[u8],
+        cursor_shape: Option<CursorShape>,
+    ) -> io::Result<usize> {
         let resized = self.prev.as_ref().is_none_or(|prev| prev.area != next.area);
         let cursor_changed = self.prev_cursor != cursor;
+        let shape_changed = cursor_shape.is_some() && self.prev_cursor_shape != cursor_shape;
 
-        if !resized && !cursor_changed && self.prev.as_ref() == Some(next) {
+        if pending_apc.is_empty()
+            && !resized
+            && !cursor_changed
+            && !shape_changed
+            && self.prev.as_ref() == Some(next)
+        {
             return Ok(0);
         }
 
@@ -69,8 +91,14 @@ impl<W: Write> FrameWriter<W> {
             if resized {
                 self.scratch.extend_from_slice(b"\x1b[0m\x1b[2J\x1b[H");
             }
+            if !pending_apc.is_empty() {
+                self.scratch.extend_from_slice(pending_apc);
+            }
             self.encode_diff(next, resized, monochrome);
             self.scratch.extend_from_slice(b"\x1b[0m");
+            if let Some(shape) = cursor_shape {
+                self.scratch.extend_from_slice(shape.escape_seq());
+            }
             if let Some((cx, cy)) = cursor {
                 let row = cy.saturating_add(1);
                 let col = cx.saturating_add(1);
@@ -85,6 +113,9 @@ impl<W: Write> FrameWriter<W> {
 
         self.prev = Some(next.clone());
         self.prev_cursor = cursor;
+        if cursor_shape.is_some() {
+            self.prev_cursor_shape = cursor_shape;
+        }
         Ok(written)
     }
 

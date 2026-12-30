@@ -5,10 +5,10 @@ use super::{
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
-    app::state::{AppState, NewSessionStep, PickerState, SlashCommand},
+    app::state::{AppState, NewSessionStep, PickerState, SlashCommand, VimMode},
     i18n::{Key, fmt1, role_badge, text},
 };
-use anulus_core::{ProtocolPermissionMode, agent::PlanEntryStatus};
+use anulus_core::{ProtocolPermissionMode, TuiKeymapMode, agent::PlanEntryStatus};
 use ratatui_core::{
     buffer::Buffer,
     layout::Rect,
@@ -202,79 +202,100 @@ pub fn render_composer(
     let disabled = state.is_composer_disabled();
     let glyph_color = if disabled { theme.muted } else { theme.accent };
     let mut cursor_pos = None;
+    hits.push(
+        Rect::new(area.left(), y, area.width, meta_y.saturating_sub(y)),
+        HitAction::FocusComposer,
+    );
 
     if y < meta_y {
-        put_text(
-            buf,
-            area.left() + 2,
-            y,
-            max_x,
-            "❯",
-            Style::default()
-                .fg(glyph_color)
-                .bg(theme.base)
-                .add_modifier(Modifier::BOLD),
-        );
-        if disabled {
-            let msg = if state.history_preview.is_some() {
-                text(state.lang, Key::ComposerDisabledPreview)
-            } else {
-                text(state.lang, Key::ComposerDisabledExited)
-            };
-            put_text(
+        if let Some(vim_prompt) = state.vim.prompt_text() {
+            let end = put_text(
                 buf,
-                area.left() + 4,
+                area.left() + 2,
                 y,
                 max_x,
-                &truncate_width(msg, inner_w),
-                Style::default().fg(theme.muted).bg(theme.base),
+                &truncate_width(&vim_prompt, inner_w),
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(theme.base)
+                    .add_modifier(Modifier::BOLD),
             );
-        } else if state.composer.text.is_empty() {
-            put_text(
-                buf,
-                area.left() + 4,
-                y,
-                max_x,
-                &truncate_width(text(state.lang, Key::ComposerPlaceholder), inner_w),
-                Style::default().fg(theme.muted).bg(theme.base),
-            );
-            if state.picker.is_none()
-                && state
-                    .active_transcript()
-                    .is_none_or(|t| t.pending_user_inputs.is_empty())
-            {
-                cursor_pos = Some((area.left() + 4, y));
-            }
+            cursor_pos = Some((end.min(max_x), y));
         } else {
-            let lines: Vec<&str> = state.composer.text.split('\n').collect();
-            let input_rows = meta_y.saturating_sub(y) as usize;
-            let start_idx = lines.len().saturating_sub(input_rows);
-            for (offset, line) in lines[start_idx..].iter().enumerate() {
-                let ry = y + offset as u16;
+            put_text(
+                buf,
+                area.left() + 2,
+                y,
+                max_x,
+                "❯",
+                Style::default()
+                    .fg(glyph_color)
+                    .bg(theme.base)
+                    .add_modifier(Modifier::BOLD),
+            );
+            if disabled {
+                let msg = if state.history_preview.is_some() {
+                    text(state.lang, Key::ComposerDisabledPreview)
+                } else {
+                    text(state.lang, Key::ComposerDisabledExited)
+                };
                 put_text(
                     buf,
                     area.left() + 4,
-                    ry,
+                    y,
                     max_x,
-                    &truncate_width(line, inner_w),
-                    Style::default().fg(theme.fg).bg(theme.base),
+                    &truncate_width(msg, inner_w),
+                    Style::default().fg(theme.muted).bg(theme.base),
                 );
-            }
-            if state.picker.is_none()
-                && state
-                    .active_transcript()
-                    .is_none_or(|t| t.pending_user_inputs.is_empty())
-            {
-                let before =
-                    &state.composer.text[..state.composer.cursor.min(state.composer.text.len())];
-                let line_idx = before.matches('\n').count();
-                let col_str = before.rsplit('\n').next().unwrap_or("");
-                if line_idx >= start_idx && (line_idx - start_idx) < input_rows {
-                    let cy = y + (line_idx - start_idx) as u16;
-                    let cx = (area.left() + 4)
-                        .saturating_add(display_width(col_str) as u16)
-                        .min(max_x);
-                    cursor_pos = Some((cx, cy));
+            } else if state.composer.text.is_empty() {
+                put_text(
+                    buf,
+                    area.left() + 4,
+                    y,
+                    max_x,
+                    &truncate_width(text(state.lang, Key::ComposerPlaceholder), inner_w),
+                    Style::default().fg(theme.muted).bg(theme.base),
+                );
+                if state.picker.is_none()
+                    && state.overlay.is_none()
+                    && state
+                        .active_transcript()
+                        .is_none_or(|t| t.pending_user_inputs.is_empty())
+                {
+                    cursor_pos = Some((area.left() + 4, y));
+                }
+            } else {
+                let lines: Vec<&str> = state.composer.text.split('\n').collect();
+                let input_rows = meta_y.saturating_sub(y) as usize;
+                let start_idx = lines.len().saturating_sub(input_rows);
+                for (offset, line) in lines[start_idx..].iter().enumerate() {
+                    let ry = y + offset as u16;
+                    put_text(
+                        buf,
+                        area.left() + 4,
+                        ry,
+                        max_x,
+                        &truncate_width(line, inner_w),
+                        Style::default().fg(theme.fg).bg(theme.base),
+                    );
+                }
+                if state.picker.is_none()
+                    && state.overlay.is_none()
+                    && state
+                        .active_transcript()
+                        .is_none_or(|t| t.pending_user_inputs.is_empty())
+                {
+                    let before = &state.composer.text
+                        [..state.composer.cursor.min(state.composer.text.len())];
+                    let line_idx = before.matches('\n').count();
+                    let col_str = before.rsplit('\n').next().unwrap_or("");
+                    if line_idx >= start_idx && (line_idx - start_idx) < input_rows {
+                        let cy = y + (line_idx - start_idx) as u16;
+                        let cx = (area.left() + 4)
+                            .saturating_add(display_width(col_str) as u16)
+                            .min(max_x);
+                        cursor_pos = Some((cx, cy));
+                    }
                 }
             }
         }
@@ -525,8 +546,8 @@ fn render_picker(
     y
 }
 
-/// Render the flat single-row `crust` statusline.
-pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
+/// Render the flat single-row `crust` statusline with interactive overlay shortcuts.
+pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitMap) {
     let theme = &state.theme;
     if area.height == 0 {
         return;
@@ -535,6 +556,27 @@ pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
     let y = area.top();
     let max_x = area.right().saturating_sub(1);
     let mut cx = area.left().saturating_add(1);
+
+    // Vim modal indicator when Vim keymap is enabled
+    if state.keymap_mode == TuiKeymapMode::Vim {
+        let (mode_key, mode_fg, mode_bg) = match state.vim.mode {
+            VimMode::Normal => (Key::VimNormalLabel, theme.accent_on_fill, theme.accent),
+            VimMode::Insert => (Key::VimInsertLabel, theme.accent_on_fill, theme.ok),
+        };
+        let badge = format!(" {} ", text(state.lang, mode_key));
+        cx = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            &badge,
+            Style::default()
+                .fg(mode_fg)
+                .bg(mode_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+        cx = cx.saturating_add(1);
+    }
 
     // App badge
     cx = put_text(
@@ -589,7 +631,7 @@ pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
             cx,
             y,
             max_x,
-            &truncate_width(&ws, 28),
+            &truncate_width(&ws, 24),
             Style::default().fg(theme.muted).bg(theme.crust),
         );
     } else if let Some(preview) = &state.history_preview {
@@ -603,7 +645,7 @@ pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
             cx,
             y,
             max_x,
-            &truncate_width(&label, 36),
+            &truncate_width(&label, 30),
             Style::default().fg(theme.link).bg(theme.crust),
         );
     } else {
@@ -617,15 +659,65 @@ pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
         );
     }
 
-    // Active toast overrides middle space
+    // Right side buttons: Quick Jump · Statistics · Settings · shared · theme
+    let host_mode = if state.is_remote_host {
+        text(state.lang, Key::HostModeShared)
+    } else {
+        text(state.lang, Key::HostModeLocal)
+    };
+    let tail_meta = format!("{host_mode} · {}", theme.name);
+    let mut rx = max_x;
+    let tw = display_width(&tail_meta) as u16;
+    if rx > cx.saturating_add(tw + 2) {
+        rx = rx.saturating_sub(tw);
+        put_text(
+            buf,
+            rx,
+            y,
+            max_x,
+            &tail_meta,
+            Style::default().fg(theme.muted).bg(theme.crust),
+        );
+    }
+    for (label_key, action) in [
+        (Key::SettingsBtn, HitAction::OpenSettings),
+        (Key::StatsBtn, HitAction::OpenStats),
+        (Key::QuickJumpBtn, HitAction::OpenQuickJump),
+    ] {
+        let lbl = text(state.lang, label_key);
+        let lw = display_width(lbl) as u16;
+        if rx > cx.saturating_add(lw + 4) {
+            rx = rx.saturating_sub(3);
+            put_text(
+                buf,
+                rx,
+                y,
+                max_x,
+                " · ",
+                Style::default().fg(theme.rule_strong).bg(theme.crust),
+            );
+            rx = rx.saturating_sub(lw);
+            let end = put_text(
+                buf,
+                rx,
+                y,
+                max_x,
+                lbl,
+                Style::default().fg(theme.fg_secondary).bg(theme.crust),
+            );
+            hits.push(Rect::new(rx, y, end.saturating_sub(rx), 1), action);
+        }
+    }
+
+    // Active toast fills remaining middle space
     if let Some((msg, _)) = &state.toast {
-        let remaining = max_x.saturating_sub(cx).saturating_sub(24) as usize;
+        let remaining = rx.saturating_sub(cx).saturating_sub(4) as usize;
         if remaining >= 8 {
             cx = put_text(
                 buf,
                 cx,
                 y,
-                max_x,
+                rx,
                 " · ",
                 Style::default().fg(theme.rule_strong).bg(theme.crust),
             );
@@ -633,28 +725,10 @@ pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer) {
                 buf,
                 cx,
                 y,
-                max_x,
+                rx,
                 &truncate_width(msg, remaining),
                 Style::default().fg(theme.warn).bg(theme.crust),
             );
         }
-    }
-
-    let host_mode = if state.is_remote_host {
-        text(state.lang, Key::HostModeShared)
-    } else {
-        text(state.lang, Key::HostModeLocal)
-    };
-    let right_txt = format!("{host_mode} · {}", theme.name);
-    let rw = display_width(&right_txt) as u16;
-    if max_x > area.left() + rw + 20 {
-        put_text(
-            buf,
-            max_x.saturating_sub(rw),
-            y,
-            max_x,
-            &right_txt,
-            Style::default().fg(theme.muted).bg(theme.crust),
-        );
     }
 }

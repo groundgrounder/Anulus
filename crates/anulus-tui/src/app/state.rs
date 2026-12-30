@@ -2,22 +2,38 @@
 
 pub use super::{
     composer_state::{ComposerState, PastedBlock, next_char_boundary, prev_char_boundary},
-    inspector_state::{InspectorEntry, InspectorState},
+    editor_state::{SaveOutcome, SourceEditorState},
+    external_editor::PendingEditorLaunch,
+    inspector_state::{InspectorState, InspectorTab, PreviewMode, TreeRow},
+    overlays::{
+        CustomThemeEditor, OverlayState, ProbeStatus, QuickJumpItem, QuickJumpKind, QuickJumpState,
+        QuickJumpTarget, SettingsState, SettingsTab, StatsExportFormat, StatsState, StatsTab,
+        StatsWindow, ToolRow,
+    },
+    settings_actions::ProbeOutcomeMessage,
     transcript::{
         ApprovalRecord, FieldDraft, HistoryPreview, SessionTranscript, SubmitAttempt, ThoughtBlock,
         ToolBlock, TurnBlock, UserInputFormState,
     },
+    vim::{ExCommand, VimMode, VimState},
 };
 
 use crate::{
+    diagram::{DEFAULT_CELL_PX, DiagramCache, EffectiveProtocol, kitty::ImageRegistry},
     i18n::{Key, TuiLanguage},
     theme::Theme,
 };
 use anulus_core::{
     HostOverview, ProtocolPermissionMode, Role, SessionHistoryEntry, TuiGraphicsProtocol,
+    TuiKeymapMode,
     agent::{PermissionMode, SessionState},
 };
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::BTreeMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, mpsc},
+    time::Instant,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LeftTab {
@@ -78,6 +94,10 @@ pub enum SlashCommand {
     Think,
     Mode,
     New,
+    Jump,
+    Stats,
+    Settings,
+    Editor,
     History,
     Cancel,
     Detach,
@@ -90,6 +110,10 @@ impl SlashCommand {
         Self::Think,
         Self::Mode,
         Self::New,
+        Self::Jump,
+        Self::Stats,
+        Self::Settings,
+        Self::Editor,
         Self::History,
         Self::Cancel,
         Self::Detach,
@@ -102,6 +126,10 @@ impl SlashCommand {
             Self::Think => "/think",
             Self::Mode => "/mode",
             Self::New => "/new",
+            Self::Jump => "/jump",
+            Self::Stats => "/stats",
+            Self::Settings => "/settings",
+            Self::Editor => "/editor",
             Self::History => "/history",
             Self::Cancel => "/cancel",
             Self::Detach => "/detach",
@@ -115,6 +143,10 @@ impl SlashCommand {
             Self::Think => Key::SlashCmdThinkDesc,
             Self::Mode => Key::SlashCmdModeDesc,
             Self::New => Key::SlashCmdNewDesc,
+            Self::Jump => Key::SlashCmdJumpDesc,
+            Self::Stats => Key::SlashCmdStatsDesc,
+            Self::Settings => Key::SlashCmdSettingsDesc,
+            Self::Editor => Key::SlashCmdEditorDesc,
             Self::History => Key::SlashCmdHistoryDesc,
             Self::Cancel => Key::SlashCmdCancelDesc,
             Self::Detach => Key::SlashCmdDetachDesc,
@@ -138,11 +170,22 @@ impl SlashCommand {
 
 pub struct AppState {
     pub lang: TuiLanguage,
+    pub lang_override: Option<TuiLanguage>,
     pub theme: Theme,
+    pub theme_spec: String,
+    pub theme_override: bool,
     pub proto: TuiGraphicsProtocol,
+    pub proto_override: bool,
+    pub keymap_mode: TuiKeymapMode,
+    pub keymap_override: Option<TuiKeymapMode>,
+    pub vim: VimState,
+    pub config_dir: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub is_remote_host: bool,
     pub left_visible: bool,
     pub right_visible: bool,
+    pub dual_show_right: bool,
     pub compact_pane: CompactPane,
     pub left_tab: LeftTab,
     pub focus: Focus,
@@ -157,12 +200,20 @@ pub struct AppState {
     pub sidebar_scroll: usize,
     pub composer: ComposerState,
     pub picker: Option<PickerState>,
+    pub overlay: Option<OverlayState>,
     pub inspector: InspectorState,
     pub toast: Option<(String, Option<Instant>)>,
     pub should_quit: bool,
     pub last_session_parent: Option<String>,
     pub last_session_workspace: Option<String>,
     pub initial_session_hint: Option<String>,
+    pub pending_editor: Option<PendingEditorLaunch>,
+    pub probe_tx: Option<mpsc::Sender<ProbeOutcomeMessage>>,
+    pub effective_protocol: EffectiveProtocol,
+    pub dump_frame_mode: bool,
+    pub cell_px: (u16, u16),
+    pub diagram_cache: Arc<DiagramCache>,
+    pub image_registry: Arc<Mutex<ImageRegistry>>,
 }
 
 impl AppState {
@@ -174,13 +225,25 @@ impl AppState {
         workspace_hint: Option<String>,
         session_hint: Option<String>,
     ) -> Self {
+        let theme_spec = theme.name.clone();
         Self {
             lang,
+            lang_override: None,
             theme,
+            theme_spec,
+            theme_override: false,
             proto,
+            proto_override: false,
+            keymap_mode: TuiKeymapMode::Default,
+            keymap_override: None,
+            vim: VimState::for_keymap(TuiKeymapMode::Default),
+            config_dir: None,
+            config_path: None,
+            home_dir: None,
             is_remote_host,
             left_visible: true,
             right_visible: true,
+            dual_show_right: false,
             compact_pane: CompactPane::Session,
             left_tab: LeftTab::Workspaces,
             focus: Focus::Composer,
@@ -204,13 +267,31 @@ impl AppState {
             sidebar_scroll: 0,
             composer: ComposerState::default(),
             picker: None,
+            overlay: None,
             inspector: InspectorState::default(),
             toast: None,
             should_quit: false,
             last_session_parent: None,
             last_session_workspace: None,
             initial_session_hint: session_hint,
+            pending_editor: None,
+            probe_tx: None,
+            effective_protocol: EffectiveProtocol::Ascii,
+            dump_frame_mode: false,
+            cell_px: DEFAULT_CELL_PX,
+            diagram_cache: Arc::new(DiagramCache::new()),
+            image_registry: Arc::new(Mutex::new(ImageRegistry::default())),
         }
+    }
+
+    pub fn active_session_cwd(&self) -> Option<PathBuf> {
+        if let Some(session) = self.active_session() {
+            return Some(session.cwd.clone());
+        }
+        if let Some(root) = &self.inspector.root {
+            return Some(root.clone());
+        }
+        self.overview.workspaces.first().map(|w| w.path.clone())
     }
 
     pub fn set_toast(&mut self, msg: impl Into<String>, sticky: bool) {

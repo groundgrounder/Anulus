@@ -4,19 +4,23 @@ pub mod composer;
 pub mod inspector;
 pub mod layout;
 pub mod markdown;
+pub mod overlays;
 pub mod prompts;
+pub mod settings;
 pub mod sidebar;
+pub mod stats;
 pub mod stream;
 
 use self::{
     composer::render_statusline,
     inspector::render_inspector,
     layout::{HitAction, HitMap, WorkbenchAreas, fill_rect, put_text},
+    overlays::render_overlay,
     sidebar::render_sidebar,
     stream::render_center,
 };
 use crate::{
-    app::state::{AppState, CompactPane},
+    app::state::{AppState, CompactPane, Focus},
     i18n::{Key, text},
 };
 use ratatui_core::{
@@ -28,10 +32,11 @@ use ratatui_core::{
 /// Render the entire workbench into `buf`, returning interactive hit regions and optional cursor.
 pub fn render(state: &AppState, buf: &mut Buffer) -> (HitMap, Option<(u16, u16)>) {
     let mut hits = HitMap::default();
-    let areas = WorkbenchAreas::compute(
+    let areas = WorkbenchAreas::compute_responsive(
         buf.area,
         state.left_visible,
         state.right_visible,
+        state.dual_show_right,
         state.compact_pane,
     );
 
@@ -41,13 +46,25 @@ pub fn render(state: &AppState, buf: &mut Buffer) -> (HitMap, Option<(u16, u16)>
     if let Some(left) = areas.left {
         render_sidebar(state, left, buf, &mut hits);
     }
-    let cursor = areas
+    let center_cursor = areas
         .center
         .and_then(|center| render_center(state, center, buf, &mut hits));
-    if let Some(right) = areas.right {
-        render_inspector(state, right, buf, &mut hits);
+    let right_cursor = areas
+        .right
+        .and_then(|right| render_inspector(state, right, buf, &mut hits));
+    render_statusline(state, areas.status, buf, &mut hits);
+
+    if state.overlay.is_some() {
+        let mut overlay_hits = HitMap::default();
+        let overlay_cursor = render_overlay(state, buf, &mut overlay_hits);
+        return (overlay_hits, overlay_cursor);
     }
-    render_statusline(state, areas.status, buf);
+
+    let cursor = if state.focus == Focus::Files {
+        right_cursor.or(center_cursor)
+    } else {
+        center_cursor
+    };
 
     (hits, cursor)
 }

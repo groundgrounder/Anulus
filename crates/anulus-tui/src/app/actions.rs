@@ -1,9 +1,11 @@
 //! Host mutations and user-initiated workbench actions.
 
 use super::{
+    external_editor::PendingEditorLaunch,
+    settings_actions,
     state::{
         AppState, CompactPane, HistoryPreview, LeftTab, NewSessionStep, PickerState,
-        SessionTranscript, SlashCommand, SubmitAttempt, workspace_role_for,
+        SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt, workspace_role_for,
     },
     sync::HostSync,
 };
@@ -93,6 +95,22 @@ pub fn execute_slash_line(sync: &mut HostSync, state: &mut AppState, line: &str)
             open_new_session_picker(sync, state);
             true
         }
+        "/jump" => {
+            settings_actions::open_quick_jump(sync, state);
+            true
+        }
+        "/stats" => {
+            settings_actions::open_stats(sync, state);
+            true
+        }
+        "/settings" | "/set" => {
+            settings_actions::open_settings(sync, state, SettingsTab::Appearance);
+            true
+        }
+        "/editor" => {
+            request_open_editor(state);
+            true
+        }
         "/history" => {
             state.left_tab = LeftTab::History;
             state.left_visible = true;
@@ -124,6 +142,12 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
         SlashCommand::Think => open_thought_picker(state),
         SlashCommand::Mode => open_permission_picker(state),
         SlashCommand::New => open_new_session_picker(sync, state),
+        SlashCommand::Jump => settings_actions::open_quick_jump(sync, state),
+        SlashCommand::Stats => settings_actions::open_stats(sync, state),
+        SlashCommand::Settings => {
+            settings_actions::open_settings(sync, state, SettingsTab::Appearance);
+        }
+        SlashCommand::Editor => request_open_editor(state),
         SlashCommand::History => {
             state.left_tab = LeftTab::History;
             state.left_visible = true;
@@ -134,6 +158,42 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
         SlashCommand::Detach => state.should_quit = true,
         SlashCommand::Help => state.set_toast(text(state.lang, Key::HelpToast), false),
     }
+}
+
+pub fn request_open_editor(state: &mut AppState) {
+    let target = state
+        .inspector
+        .selected_file
+        .clone()
+        .or_else(|| state.config_path.clone());
+    let Some(path) = target else {
+        state.set_toast(text(state.lang, Key::StatusEditorMissing), false);
+        return;
+    };
+    let reload_config = state.config_path.as_deref() == Some(path.as_path());
+    let line = state
+        .inspector
+        .editor
+        .as_ref()
+        .map(|e| e.cursor_line + 1)
+        .or(state.inspector.highlight_line);
+    state.pending_editor = Some(PendingEditorLaunch {
+        path,
+        line,
+        reload_config,
+    });
+}
+
+pub fn request_edit_config(state: &mut AppState) {
+    let Some(path) = state.config_path.clone() else {
+        state.set_toast(text(state.lang, Key::StatusEditorMissing), false);
+        return;
+    };
+    state.pending_editor = Some(PendingEditorLaunch {
+        path,
+        line: None,
+        reload_config: true,
+    });
 }
 
 pub fn cancel_turn(sync: &HostSync, state: &mut AppState) {

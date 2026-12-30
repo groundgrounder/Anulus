@@ -7,12 +7,15 @@ pub struct PastedBlock {
     pub content: String,
 }
 
+const MAX_COMPOSER_UNDO: usize = 64;
+
 #[derive(Clone, Debug, Default)]
 pub struct ComposerState {
     pub text: String,
     pub cursor: usize,
     pub pasted_blocks: Vec<PastedBlock>,
     next_paste_id: u64,
+    undo_stack: Vec<(String, usize)>,
 }
 
 impl ComposerState {
@@ -21,18 +24,37 @@ impl ComposerState {
     }
 
     pub fn clear(&mut self) {
+        self.push_undo();
         self.text.clear();
         self.cursor = 0;
         self.pasted_blocks.clear();
     }
 
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= MAX_COMPOSER_UNDO {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push((self.text.clone(), self.cursor));
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+            return false;
+        };
+        self.text = prev_text;
+        self.cursor = prev_cursor.min(self.text.len());
+        true
+    }
+
     pub fn insert_char(&mut self, ch: char) {
+        self.push_undo();
         let idx = self.cursor.min(self.text.len());
         self.text.insert(idx, ch);
         self.cursor = idx + ch.len_utf8();
     }
 
     pub fn insert_str(&mut self, value: &str) {
+        self.push_undo();
         let idx = self.cursor.min(self.text.len());
         self.text.insert_str(idx, value);
         self.cursor = idx + value.len();
@@ -49,6 +71,7 @@ impl ComposerState {
             }
             return;
         }
+        self.push_undo();
         let prev = prev_char_boundary(&self.text, self.cursor);
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
@@ -58,8 +81,24 @@ impl ComposerState {
         if self.cursor >= self.text.len() {
             return;
         }
+        self.push_undo();
         let next = next_char_boundary(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
+    }
+
+    pub fn delete_line(&mut self) {
+        self.push_undo();
+        let before = &self.text[..self.cursor.min(self.text.len())];
+        let start = before.rfind('\n').map_or(0, |p| p + 1);
+        let after = &self.text[self.cursor.min(self.text.len())..];
+        let mut end = after
+            .find('\n')
+            .map_or(self.text.len(), |off| self.cursor + off);
+        if end < self.text.len() && self.text.as_bytes()[end] == b'\n' {
+            end += 1;
+        }
+        self.text.drain(start..end);
+        self.cursor = start.min(self.text.len());
     }
 
     pub fn move_left(&mut self) {
@@ -68,6 +107,79 @@ impl ComposerState {
 
     pub fn move_right(&mut self) {
         self.cursor = next_char_boundary(&self.text, self.cursor);
+    }
+
+    pub fn move_up(&mut self) {
+        let cur = self.cursor.min(self.text.len());
+        let line_start = self.text[..cur].rfind('\n').map_or(0, |p| p + 1);
+        if line_start == 0 {
+            return;
+        }
+        let col_chars = self.text[line_start..cur].chars().count();
+        let prev_end = line_start - 1;
+        let prev_start = self.text[..prev_end].rfind('\n').map_or(0, |p| p + 1);
+        self.cursor = prev_start
+            + self.text[prev_start..prev_end]
+                .char_indices()
+                .nth(col_chars)
+                .map_or(prev_end - prev_start, |(off, _)| off);
+    }
+
+    pub fn move_down(&mut self) {
+        let cur = self.cursor.min(self.text.len());
+        let line_start = self.text[..cur].rfind('\n').map_or(0, |p| p + 1);
+        let Some(rel_nl) = self.text[cur..].find('\n') else {
+            return;
+        };
+        let col_chars = self.text[line_start..cur].chars().count();
+        let next_start = cur + rel_nl + 1;
+        let next_end = self.text[next_start..]
+            .find('\n')
+            .map_or(self.text.len(), |off| next_start + off);
+        self.cursor = next_start
+            + self.text[next_start..next_end]
+                .char_indices()
+                .nth(col_chars)
+                .map_or(next_end - next_start, |(off, _)| off);
+    }
+
+    pub fn move_word_forward(&mut self) {
+        let bytes = self.text.len();
+        let mut idx = self.cursor.min(bytes);
+        let tail = &self.text[idx..];
+        let mut passed_non_ws = false;
+        for (off, ch) in tail.char_indices() {
+            if !passed_non_ws {
+                if ch.is_whitespace() {
+                    passed_non_ws = true;
+                }
+            } else if !ch.is_whitespace() {
+                idx += off;
+                self.cursor = idx;
+                return;
+            }
+        }
+        self.cursor = bytes;
+    }
+
+    pub fn move_word_backward(&mut self) {
+        let cur = self.cursor.min(self.text.len());
+        let head = &self.text[..cur];
+        let mut seen_non_ws = false;
+        let mut target = 0usize;
+        for (off, ch) in head.char_indices().rev() {
+            if !seen_non_ws {
+                if !ch.is_whitespace() {
+                    seen_non_ws = true;
+                    target = off;
+                }
+            } else if ch.is_whitespace() {
+                break;
+            } else {
+                target = off;
+            }
+        }
+        self.cursor = target;
     }
 
     pub fn move_home(&mut self) {

@@ -1,6 +1,8 @@
 //! Responsive three-breakpoint layout geometry, cell drawing helpers, and hit-testing.
 
-use crate::app::state::{CompactPane, LeftTab};
+use crate::app::state::{
+    CompactPane, InspectorTab, LeftTab, SettingsTab, StatsExportFormat, StatsTab, StatsWindow,
+};
 use anulus_core::{
     SessionHistoryEntry,
     agent::{ApprovalDecision, ApprovalId, UserInputId},
@@ -52,6 +54,16 @@ impl WorkbenchAreas {
         right_visible: bool,
         compact_pane: CompactPane,
     ) -> Self {
+        Self::compute_responsive(total, left_visible, right_visible, false, compact_pane)
+    }
+
+    pub fn compute_responsive(
+        total: Rect,
+        left_visible: bool,
+        right_visible: bool,
+        dual_show_right: bool,
+        compact_pane: CompactPane,
+    ) -> Self {
         let breakpoint = Breakpoint::for_width(total.width);
         let status_h = u16::from(total.height >= 2);
         let status = Rect::new(
@@ -90,7 +102,24 @@ impl WorkbenchAreas {
                 }
             }
             Breakpoint::Dual => {
-                if left_visible && body.width >= 52 {
+                if dual_show_right && right_visible && body.width >= 60 {
+                    let right_w = (body.width / 3).clamp(32, 46);
+                    let center = Rect::new(
+                        body.x,
+                        body.y,
+                        body.width.saturating_sub(right_w),
+                        body.height,
+                    );
+                    let right = Rect::new(body.x + center.width, body.y, right_w, body.height);
+                    Self {
+                        breakpoint,
+                        compact_nav,
+                        left: None,
+                        center: Some(center),
+                        right: Some(right),
+                        status,
+                    }
+                } else if left_visible && body.width >= 52 {
                     let left_w = (body.width / 4).clamp(24, 30);
                     let left = Rect::new(body.x, body.y, left_w, body.height);
                     let center = Rect::new(
@@ -125,7 +154,7 @@ impl WorkbenchAreas {
                     0
                 };
                 let right_w = if right_visible {
-                    (body.width / 4).clamp(32, 42)
+                    (body.width / 4).clamp(34, 44)
                 } else {
                     0
                 };
@@ -189,8 +218,61 @@ pub enum HitAction {
     OpenThoughtPicker,
     OpenPermissionPicker,
     PickItem(usize),
+    SelectInspectorTab(InspectorTab),
+    ToggleInspectorDir(PathBuf),
     OpenInspectorFile(PathBuf),
+    OpenPath {
+        path: PathBuf,
+        line: Option<usize>,
+    },
+    ToggleInspectorSource,
+    OpenExternalEditor,
     InspectorBack,
+    OpenQuickJump,
+    OpenStats,
+    OpenSettings,
+    CloseOverlay,
+    QuickJumpPick(usize),
+    SelectStatsTab(StatsTab),
+    SelectStatsWindow(StatsWindow),
+    ExportStats(StatsExportFormat),
+    SelectSettingsTab(SettingsTab),
+    SettingsToggleLanguage,
+    SettingsCycleTheme,
+    SettingsToggleKeymap,
+    SettingsCycleProtocol,
+    SettingsOpenCustomTheme,
+    SettingsSaveCustomTheme,
+    SettingsCancelCustomTheme,
+    SettingsToggleSharedDaemon,
+    SettingsToggleClosePolicy,
+    SettingsProbeTool(String),
+    SettingsPromoteProfile {
+        profile_idx: usize,
+        candidate_idx: usize,
+    },
+    SettingsEditConfig,
+    FocusComposer,
+    Noop,
+}
+
+/// Compute a centered frameless overlay rectangle clamped inside `total`.
+pub fn centered_overlay_rect(total: Rect, max_w: u16, max_h: u16) -> Rect {
+    let w = total
+        .width
+        .saturating_sub(4)
+        .min(max_w)
+        .max(20)
+        .min(total.width);
+    let h = total
+        .height
+        .saturating_sub(4)
+        .min(max_h)
+        .max(8)
+        .min(total.height);
+    let x = total.x + total.width.saturating_sub(w) / 2;
+    let y = total.y + total.height.saturating_sub(h) / 2;
+    Rect::new(x, y, w, h)
 }
 
 #[derive(Clone, Debug, Default)]

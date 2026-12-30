@@ -3,24 +3,27 @@
 use super::{
     composer::{composer_height, render_composer},
     layout::{HitAction, HitMap, display_width, fill_rect, put_text, truncate_width, wrap_text},
-    markdown::{RenderedLine, StyledSegment, render_markdown},
+    markdown::{MarkdownContext, RenderedLine, StyledSegment, render_markdown_with_ctx},
     prompts::{prompt_height, render_prompts},
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
     app::state::{AppState, TurnBlock},
+    diagram::kitty::{image_id_color, placeholder_cell},
     i18n::{Key, TuiLanguage, role_badge, text},
     theme::Theme,
 };
 use anulus_core::{
     TurnOrigin,
     agent::{ApprovalDisposition, SessionState, TurnStatus},
+    document::location::{find_paths, location},
 };
 use ratatui_core::{
-    buffer::Buffer,
+    buffer::{Buffer, CellDiffOption},
     layout::Rect,
     style::{Modifier, Style},
 };
+use std::path::Path;
 
 struct StreamRow {
     rendered: RenderedLine,
@@ -281,12 +284,24 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         .clamp(12, 92) as usize;
     let max_x = content_x.saturating_add(content_w as u16).min(area.right());
 
+    let cwd_owned = state.active_session_cwd();
+    let md_ctx = MarkdownContext {
+        cwd: cwd_owned.as_deref(),
+        home_dir: state.home_dir.as_deref(),
+        protocol: state.effective_protocol,
+        cell_px: state.cell_px,
+        diagram_cache: Some(&state.diagram_cache),
+        image_registry: Some(&state.image_registry),
+    };
+
     let mut rows: Vec<StreamRow> = Vec::new();
     for (turn_idx, block) in transcript.turns.iter().enumerate() {
         if turn_idx > 0 {
             rows.push(StreamRow::from_rendered(RenderedLine::empty()));
         }
-        build_turn_rows(turn_idx, block, content_w, theme, state.lang, &mut rows);
+        build_turn_rows(
+            turn_idx, block, content_w, theme, state.lang, &md_ctx, &mut rows,
+        );
     }
 
     let view_h = area.height as usize;
@@ -306,9 +321,32 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
                 theme.fg,
             );
         }
+        if let Some(kitty) = &row.rendered.kitty_row {
+            let fg = image_id_color(kitty.image_id);
+            let style = Style::default().fg(fg).bg(theme.base);
+            let cols = kitty.cols.min(content_w as u16);
+            for col in 0..cols {
+                let x = content_x.saturating_add(col);
+                if x >= max_x {
+                    break;
+                }
+                let cell = &mut buf[(x, ry)];
+                cell.set_symbol(&placeholder_cell(kitty.row_index, col));
+                cell.set_style(style);
+                cell.set_diff_option(CellDiffOption::None);
+            }
+            continue;
+        }
         let mut cx = content_x;
         for seg in &row.rendered.segments {
+            let start_x = cx;
             cx = put_text(buf, cx, ry, max_x, &seg.text, seg.style);
+            if let Some(hit) = &seg.hit {
+                hits.push(
+                    Rect::new(start_x, ry, cx.saturating_sub(start_x), 1),
+                    hit.clone(),
+                );
+            }
         }
         if let Some(hit) = &row.hit {
             hits.push(Rect::new(content_x, ry, content_w as u16, 1), hit.clone());
@@ -322,6 +360,7 @@ fn build_turn_rows(
     width: usize,
     theme: &Theme,
     lang: TuiLanguage,
+    md_ctx: &MarkdownContext<'_>,
     rows: &mut Vec<StreamRow>,
 ) {
     match block {
@@ -355,22 +394,23 @@ fn build_turn_rows(
             model,
             ..
         } => {
-            let mut head_segs = vec![StyledSegment {
-                text: text(lang, Key::RoleAssistantLabel).into(),
-                style: Style::default()
+            let mut head_segs = vec![StyledSegment::plain(
+                text(lang, Key::RoleAssistantLabel),
+                Style::default()
                     .fg(theme.accent)
                     .bg(theme.base)
                     .add_modifier(Modifier::BOLD),
-            }];
+            )];
             if let Some(m) = model {
-                head_segs.push(StyledSegment {
-                    text: format!(" · {m}"),
-                    style: Style::default().fg(theme.muted).bg(theme.base),
-                });
+                head_segs.push(StyledSegment::plain(
+                    format!(" · {m}"),
+                    Style::default().fg(theme.muted).bg(theme.base),
+                ));
             }
             rows.push(StreamRow::from_rendered(RenderedLine {
                 segments: head_segs,
                 fill_bg: None,
+                kitty_row: None,
             }));
 
             // Collapsible frameless thoughts (`▏` guide)
@@ -388,19 +428,20 @@ fn build_turn_rows(
                     for line in wrap_text(&thought.text, width.saturating_sub(2)) {
                         rows.push(StreamRow::from_rendered(RenderedLine {
                             segments: vec![
-                                StyledSegment {
-                                    text: "▏ ".into(),
-                                    style: Style::default().fg(theme.rule_strong).bg(theme.base),
-                                },
-                                StyledSegment {
-                                    text: line,
-                                    style: Style::default()
+                                StyledSegment::plain(
+                                    "▏ ",
+                                    Style::default().fg(theme.rule_strong).bg(theme.base),
+                                ),
+                                StyledSegment::plain(
+                                    line,
+                                    Style::default()
                                         .fg(theme.muted)
                                         .bg(theme.base)
                                         .add_modifier(Modifier::ITALIC),
-                                },
+                                ),
                             ],
                             fill_bg: None,
+                            kitty_row: None,
                         }));
                     }
                 }
@@ -432,38 +473,83 @@ fn build_turn_rows(
                 };
                 rows.push(StreamRow::from_rendered(RenderedLine {
                     segments: vec![
-                        StyledSegment {
-                            text: "▍ ".into(),
-                            style: Style::default().fg(bar_color).bg(theme.base),
-                        },
-                        StyledSegment {
-                            text: truncate_width(&summary, width.saturating_sub(2)),
-                            style: Style::default().fg(theme.fg_secondary).bg(theme.base),
-                        },
+                        StyledSegment::plain("▍ ", Style::default().fg(bar_color).bg(theme.base)),
+                        StyledSegment::plain(
+                            truncate_width(&summary, width.saturating_sub(2)),
+                            Style::default().fg(theme.fg_secondary).bg(theme.base),
+                        ),
                     ],
                     fill_bg: None,
+                    kitty_row: None,
                 }));
                 if let Some(output) = &tool.output {
+                    let home = md_ctx.home_dir.unwrap_or_else(|| Path::new("."));
+                    let cwd = md_ctx.cwd.unwrap_or_else(|| Path::new("."));
                     for line in output.lines().take(3) {
+                        let clipped = truncate_width(line, width.saturating_sub(4));
+                        let mut segs = vec![StyledSegment::plain(
+                            "▍   ",
+                            Style::default().fg(theme.rule).bg(theme.base),
+                        )];
+                        let chars: Vec<char> = clipped.chars().collect();
+                        let detected = find_paths(&clipped, md_ctx.cwd);
+                        if detected.is_empty() {
+                            segs.push(StyledSegment::plain(
+                                clipped,
+                                Style::default().fg(theme.muted).bg(theme.base),
+                            ));
+                        } else {
+                            let mut cursor = 0usize;
+                            for cand in detected {
+                                let s = cand.start_char.min(chars.len());
+                                let e = cand.end_char.min(chars.len());
+                                if s > cursor {
+                                    let before: String = chars[cursor..s].iter().collect();
+                                    segs.push(StyledSegment::plain(
+                                        before,
+                                        Style::default().fg(theme.muted).bg(theme.base),
+                                    ));
+                                }
+                                let token: String = chars[s..e].iter().collect();
+                                let hit =
+                                    location(&cand.raw, cwd, home).map(|loc| HitAction::OpenPath {
+                                        path: loc.path,
+                                        line: loc.line,
+                                    });
+                                let st = if hit.is_some() {
+                                    Style::default()
+                                        .fg(theme.link)
+                                        .bg(theme.base)
+                                        .add_modifier(Modifier::UNDERLINED)
+                                } else {
+                                    Style::default().fg(theme.muted).bg(theme.base)
+                                };
+                                segs.push(StyledSegment {
+                                    text: token,
+                                    style: st,
+                                    hit,
+                                });
+                                cursor = e;
+                            }
+                            if cursor < chars.len() {
+                                let after: String = chars[cursor..].iter().collect();
+                                segs.push(StyledSegment::plain(
+                                    after,
+                                    Style::default().fg(theme.muted).bg(theme.base),
+                                ));
+                            }
+                        }
                         rows.push(StreamRow::from_rendered(RenderedLine {
-                            segments: vec![
-                                StyledSegment {
-                                    text: "▍   ".into(),
-                                    style: Style::default().fg(theme.rule).bg(theme.base),
-                                },
-                                StyledSegment {
-                                    text: truncate_width(line, width.saturating_sub(4)),
-                                    style: Style::default().fg(theme.muted).bg(theme.base),
-                                },
-                            ],
+                            segments: segs,
                             fill_bg: None,
+                            kitty_row: None,
                         }));
                     }
                 }
             }
 
             if !body.is_empty() {
-                for line in render_markdown(body, width, theme, lang) {
+                for line in render_markdown_with_ctx(body, width, theme, lang, md_ctx) {
                     rows.push(StreamRow::from_rendered(line));
                 }
             }
@@ -482,16 +568,14 @@ fn build_turn_rows(
                 };
                 rows.push(StreamRow::from_rendered(RenderedLine {
                     segments: vec![
-                        StyledSegment {
-                            text: "▍ ".into(),
-                            style: Style::default().fg(color).bg(theme.base),
-                        },
-                        StyledSegment {
-                            text: truncate_width(&label, width.saturating_sub(2)),
-                            style: Style::default().fg(color).bg(theme.base),
-                        },
+                        StyledSegment::plain("▍ ", Style::default().fg(color).bg(theme.base)),
+                        StyledSegment::plain(
+                            truncate_width(&label, width.saturating_sub(2)),
+                            Style::default().fg(color).bg(theme.base),
+                        ),
                     ],
                     fill_bg: None,
+                    kitty_row: None,
                 }));
             }
 
@@ -515,16 +599,11 @@ fn build_turn_rows(
             for line in wrap_text(body, width.saturating_sub(2)) {
                 rows.push(StreamRow::from_rendered(RenderedLine {
                     segments: vec![
-                        StyledSegment {
-                            text: "▍ ".into(),
-                            style: Style::default().fg(color).bg(theme.base),
-                        },
-                        StyledSegment {
-                            text: line,
-                            style: Style::default().fg(color).bg(theme.base),
-                        },
+                        StyledSegment::plain("▍ ", Style::default().fg(color).bg(theme.base)),
+                        StyledSegment::plain(line, Style::default().fg(color).bg(theme.base)),
                     ],
                     fill_bg: None,
+                    kitty_row: None,
                 }));
             }
         }

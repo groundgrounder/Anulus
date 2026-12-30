@@ -1,16 +1,16 @@
 //! Keyboard, bracketed-paste, and mouse event dispatch.
 
 use super::{
-    actions,
+    actions, input_modes, input_vim, settings_actions,
     state::{
-        AppState, CompactPane, FieldDraft, Focus, LeftTab, NewSessionStep, PickerState,
-        SlashCommand,
+        AppState, CompactPane, FieldDraft, Focus, InspectorTab, LeftTab, NewSessionStep,
+        OverlayState, PickerState, PreviewMode, SettingsTab, SlashCommand, VimMode,
     },
     sync::HostSync,
 };
 use crate::ui::layout::{HitAction, HitMap};
 use anulus_core::{
-    ProtocolPermissionMode,
+    ProtocolPermissionMode, TuiKeymapMode,
     agent::{ApprovalDecision, UserInputFieldKind},
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
@@ -24,10 +24,58 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    // Global detach shortcut (never terminates shared daemon sessions).
-    if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+    // Top-level overlay intercepts all keys when open.
+    if state.overlay.is_some() {
+        return input_modes::handle_overlay_key(sync, state, key);
+    }
+
+    // Active Vim command (`:`) or search (`/`) prompt line.
+    if state.vim.command_input.is_some() || state.vim.search_input.is_some() {
+        return input_vim::handle_vim_prompt_key(sync, state, key);
+    }
+
+    // Global overlay shortcuts.
+    if ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+        settings_actions::open_quick_jump(sync, state);
+        return true;
+    }
+    if (ctrl && key.code == KeyCode::Char(',')) || key.code == KeyCode::F(3) {
+        settings_actions::open_settings(sync, state, SettingsTab::Appearance);
+        return true;
+    }
+    if key.code == KeyCode::F(2) {
+        settings_actions::open_stats(sync, state);
+        return true;
+    }
+
+    // Global detach shortcut in Default mode (Vim handles Ctrl+d scrolling in Normal mode).
+    if ctrl
+        && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
+        && (state.keymap_mode == TuiKeymapMode::Default || state.vim.mode == VimMode::Insert)
+    {
         state.should_quit = true;
         return true;
+    }
+
+    // Inspector source editor / external editor shortcuts.
+    if ctrl && matches!(key.code, KeyCode::Char('g') | KeyCode::Char('G')) {
+        actions::request_open_editor(state);
+        return true;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
+        if state.inspector.toggle_source_mode() {
+            state.right_visible = true;
+            state.dual_show_right = true;
+            state.compact_pane = CompactPane::Files;
+            state.focus = Focus::Files;
+        }
+        return true;
+    }
+    if ctrl
+        && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
+        && state.inspector.mode == PreviewMode::Source
+    {
+        return input_modes::save_inspector_file(state);
     }
 
     // Pane visibility toggles.
@@ -37,6 +85,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     }
     if ctrl && matches!(key.code, KeyCode::Char('\\')) {
         state.right_visible = !state.right_visible;
+        state.dual_show_right = !state.dual_show_right;
         return true;
     }
     if alt {
@@ -44,6 +93,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
             KeyCode::Char('1') => {
                 state.compact_pane = CompactPane::Workspaces;
                 state.left_visible = true;
+                state.dual_show_right = false;
                 state.focus = Focus::Sidebar;
                 return true;
             }
@@ -55,6 +105,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
             KeyCode::Char('3') => {
                 state.compact_pane = CompactPane::Files;
                 state.right_visible = true;
+                state.dual_show_right = true;
                 state.focus = Focus::Files;
                 return true;
             }
@@ -71,7 +122,26 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         return handle_picker_key(sync, state, key);
     }
 
-    // Esc stops the running turn when no picker is open.
+    // Vim modal handling when enabled.
+    if state.keymap_mode == TuiKeymapMode::Vim {
+        if state.vim.mode == VimMode::Insert && key.code == KeyCode::Esc {
+            state.vim.mode = VimMode::Normal;
+            state.vim.clear_pending();
+            return true;
+        }
+        if state.vim.mode == VimMode::Normal
+            && !(state.focus == Focus::Files && state.inspector.tab == InspectorTab::Files)
+        {
+            return input_vim::handle_vim_normal_key(sync, state, key);
+        }
+    }
+
+    // Focused inspector handles file tree navigation, reading scroll, and source editing.
+    if state.focus == Focus::Files && input_modes::handle_inspector_key(state, key) {
+        return true;
+    }
+
+    // Esc stops the running turn when no picker/overlay is open (Default mode).
     if key.code == KeyCode::Esc {
         if state.history_preview.is_some() {
             state.history_preview = None;
@@ -222,6 +292,10 @@ pub fn handle_mouse(
         }
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let Some(action) = hits.hit_test(mouse.column, mouse.row).cloned() else {
+                if state.overlay.is_some() {
+                    state.overlay = None;
+                    return true;
+                }
                 return false;
             };
             dispatch_hit(sync, state, action);
@@ -322,8 +396,92 @@ fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: HitAction) {
         HitAction::OpenThoughtPicker => actions::open_thought_picker(state),
         HitAction::OpenPermissionPicker => actions::open_permission_picker(state),
         HitAction::PickItem(index) => apply_picker_choice(sync, state, index),
-        HitAction::OpenInspectorFile(path) => state.inspector.open_file(path),
-        HitAction::InspectorBack => state.inspector.clear_preview(),
+        HitAction::SelectInspectorTab(tab) => {
+            state.inspector.tab = tab;
+            state.focus = Focus::Files;
+        }
+        HitAction::ToggleInspectorDir(path) => {
+            state.inspector.toggle_dir(path);
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenInspectorFile(path) => {
+            state.inspector.open_file_from_tree(path);
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenPath { path, line } => {
+            settings_actions::open_inspector_path(state, path, line);
+        }
+        HitAction::ToggleInspectorSource => {
+            state.inspector.toggle_source_mode();
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenExternalEditor => actions::request_open_editor(state),
+        HitAction::InspectorBack => {
+            state.inspector.tab = InspectorTab::Files;
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenQuickJump => settings_actions::open_quick_jump(sync, state),
+        HitAction::OpenStats => settings_actions::open_stats(sync, state),
+        HitAction::OpenSettings => {
+            settings_actions::open_settings(sync, state, SettingsTab::Appearance);
+        }
+        HitAction::CloseOverlay => state.overlay = None,
+        HitAction::QuickJumpPick(idx) => {
+            if let Some(OverlayState::QuickJump(qj)) = &mut state.overlay {
+                qj.selected = idx;
+            }
+            settings_actions::activate_quick_jump(sync, state);
+        }
+        HitAction::SelectStatsTab(tab) => {
+            if let Some(OverlayState::Stats(st)) = &mut state.overlay {
+                st.tab = tab;
+                st.scroll = 0;
+            }
+        }
+        HitAction::SelectStatsWindow(window) => {
+            settings_actions::set_stats_window(sync, state, window);
+        }
+        HitAction::ExportStats(format) => settings_actions::export_current_stats(state, format),
+        HitAction::SelectSettingsTab(tab) => {
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                s.tab = tab;
+                s.selected = 0;
+                s.custom_theme_editor = None;
+            }
+        }
+        HitAction::SettingsToggleLanguage => settings_actions::cycle_language(sync, state),
+        HitAction::SettingsCycleTheme => settings_actions::cycle_theme(sync, state, true),
+        HitAction::SettingsToggleKeymap => settings_actions::cycle_keymap(sync, state),
+        HitAction::SettingsCycleProtocol => {
+            settings_actions::cycle_graphics_protocol(sync, state);
+        }
+        HitAction::SettingsOpenCustomTheme => settings_actions::open_custom_theme_editor(state),
+        HitAction::SettingsSaveCustomTheme => settings_actions::save_custom_theme(sync, state),
+        HitAction::SettingsCancelCustomTheme => {
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                s.custom_theme_editor = None;
+            }
+        }
+        HitAction::SettingsToggleSharedDaemon => settings_actions::toggle_host_shared(sync, state),
+        HitAction::SettingsToggleClosePolicy => {
+            settings_actions::toggle_host_close_policy(sync, state);
+        }
+        HitAction::SettingsProbeTool(engine_id) => {
+            settings_actions::trigger_tool_probe(sync, state, engine_id);
+        }
+        HitAction::SettingsPromoteProfile {
+            profile_idx,
+            candidate_idx,
+        } => {
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                s.routing_profile_idx = profile_idx;
+                s.routing_candidate_idx = candidate_idx;
+            }
+            settings_actions::promote_selected_candidate(sync, state);
+        }
+        HitAction::SettingsEditConfig => actions::request_edit_config(state),
+        HitAction::FocusComposer => state.focus = Focus::Composer,
+        HitAction::Noop => {}
         HitAction::SelectWorkspace(ws_id) => {
             state.selected_workspace = Some(ws_id);
             if state.left_tab == LeftTab::History {

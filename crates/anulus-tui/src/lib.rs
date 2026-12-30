@@ -3,12 +3,13 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod diagram;
 pub mod i18n;
 pub mod theme;
 pub mod tty;
 pub mod ui;
 
-pub use anulus_core::{TuiGraphicsProtocol, TuiLanguage};
+pub use anulus_core::{TuiGraphicsProtocol, TuiKeymapMode, TuiLanguage};
 
 use anulus_core::AnulusHost;
 use std::{io, path::PathBuf, sync::Arc};
@@ -19,8 +20,14 @@ pub struct TuiLaunchOptions {
     pub lang_override: Option<TuiLanguage>,
     pub config_language: TuiLanguage,
     pub theme_spec: String,
+    pub theme_override: bool,
     pub config_dir: Option<PathBuf>,
+    pub config_path: Option<PathBuf>,
+    pub home_dir: Option<PathBuf>,
     pub proto: TuiGraphicsProtocol,
+    pub proto_override: bool,
+    pub keymap_override: Option<TuiKeymapMode>,
+    pub config_keymap: TuiKeymapMode,
     pub workspace_hint: Option<String>,
     pub session_hint: Option<String>,
 }
