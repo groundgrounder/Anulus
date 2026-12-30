@@ -582,6 +582,52 @@ fn validate_editor(editor: Option<&[String]>) -> Result<(), ConfigError> {
     Ok(())
 }
 
+enum EditTable<'a> {
+    Table(&'a mut toml_edit::Table),
+    Inline(&'a mut toml_edit::InlineTable),
+}
+
+impl EditTable<'_> {
+    fn set(&mut self, key: &str, value: toml_edit::Value) {
+        match self {
+            Self::Table(table) => {
+                let mut next = value;
+                if let Some(existing) = table.get(key).and_then(toml_edit::Item::as_value) {
+                    *next.decor_mut() = existing.decor().clone();
+                }
+                table[key] = toml_edit::Item::Value(next);
+            }
+            Self::Inline(inline) => {
+                let mut next = value;
+                if let Some(existing) = inline.get(key) {
+                    *next.decor_mut() = existing.decor().clone();
+                }
+                inline.insert(key, next);
+            }
+        }
+    }
+}
+
+fn ensure_edit_table<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    section: &str,
+) -> Result<EditTable<'a>, ConfigError> {
+    if !doc.contains_key(section) {
+        let mut table = toml_edit::Table::new();
+        table.set_implicit(false);
+        doc.insert(section, toml_edit::Item::Table(table));
+    }
+    match doc.get_mut(section) {
+        Some(toml_edit::Item::Table(table)) => Ok(EditTable::Table(table)),
+        Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(inline))) => {
+            Ok(EditTable::Inline(inline))
+        }
+        _ => Err(ConfigError::Invalid(format!(
+            "section [{section}] must be a table"
+        ))),
+    }
+}
+
 fn validate_engines(
     engines: &BTreeMap<String, EngineConfig>,
     profiles: &Profiles,
@@ -1043,28 +1089,104 @@ impl Config {
         validate_engines(engines, &self.profiles, &self.proxy)
     }
 
-    /// Atomically persist only the `[tui]` table while preserving all other config sections.
+    /// Atomically persist only the `[tui]` table while preserving comments and untouched sections.
     pub fn save_tui_settings(&self, tui: TuiConfig, location: &Path) -> Result<Self, ConfigError> {
         tui.validate()?;
-        Self::save_table(location, self.home_dir(), |document, _| {
-            let table = toml::Value::try_from(&tui)?;
-            document.insert("tui".to_owned(), table);
-            Ok(())
-        })
+        Self::save_toml_document(
+            location,
+            self.home_dir(),
+            |doc, _| {
+                let lang = match tui.language {
+                    TuiLanguage::En => "en",
+                    TuiLanguage::Zh => "zh",
+                };
+                let keymap = match tui.keymap {
+                    TuiKeymapMode::Default => "default",
+                    TuiKeymapMode::Vim => "vim",
+                };
+                let proto = match tui.graphics_protocol {
+                    TuiGraphicsProtocol::Auto => "auto",
+                    TuiGraphicsProtocol::KittyUnicode => "kitty_unicode",
+                    TuiGraphicsProtocol::Ascii => "ascii",
+                };
+                let mut table = ensure_edit_table(doc, "tui")?;
+                table.set("language", toml_edit::Value::from(lang));
+                table.set("theme", toml_edit::Value::from(tui.theme.as_str()));
+                table.set("keymap", toml_edit::Value::from(keymap));
+                table.set("graphics_protocol", toml_edit::Value::from(proto));
+                Ok(())
+            },
+            |_| Ok(()),
+        )
     }
 
-    /// Atomically persist only the `[host]` table while preserving all other config sections.
+    /// Atomically persist only the `[host]` table while preserving comments and untouched sections.
     pub fn save_host_daemon_settings(
         &self,
         host: HostDaemonConfig,
         location: &Path,
     ) -> Result<Self, ConfigError> {
         host.validate()?;
-        Self::save_table(location, self.home_dir(), |document, _| {
-            let table = toml::Value::try_from(&host)?;
-            document.insert("host".to_owned(), table);
-            Ok(())
-        })
+        Self::save_toml_document(
+            location,
+            self.home_dir(),
+            |doc, _| {
+                let on_ui_close = match host.on_ui_close {
+                    HostUiClosePolicy::Detach => "detach",
+                    HostUiClosePolicy::AutoStop => "auto_stop",
+                };
+                let mut table = ensure_edit_table(doc, "host")?;
+                table.set("shared_daemon", toml_edit::Value::from(host.shared_daemon));
+                table.set(
+                    "idle_timeout_sec",
+                    toml_edit::Value::from(i64::try_from(host.idle_timeout_sec).map_err(|_| {
+                        ConfigError::Invalid("host.idle_timeout_sec exceeds i64 range".into())
+                    })?),
+                );
+                table.set("on_ui_close", toml_edit::Value::from(on_ui_close));
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// Atomically persist updated `[profiles]` chains while preserving comments and untouched sections.
+    pub fn save_routing_profiles(
+        &self,
+        profiles: &Profiles,
+        location: &Path,
+    ) -> Result<Self, ConfigError> {
+        Self::save_toml_document(
+            location,
+            self.home_dir(),
+            |doc, disk| {
+                validate_engines(&disk.engines, profiles, &disk.proxy)?;
+                let mut table = ensure_edit_table(doc, "profiles")?;
+                for (name, candidates) in profiles {
+                    if disk.profiles.get(name) == Some(candidates) {
+                        continue;
+                    }
+                    let mut array = toml_edit::Array::new();
+                    for candidate in candidates {
+                        let mut item = toml_edit::InlineTable::new();
+                        item.insert("engine", toml_edit::Value::from(candidate.engine.as_str()));
+                        if let Some(model) = &candidate.model {
+                            item.insert("model", toml_edit::Value::from(model.as_str()));
+                        }
+                        if let Some(family) = &candidate.model_family {
+                            item.insert("model_family", toml_edit::Value::from(family.as_str()));
+                        }
+                        if let Some(thought) = &candidate.thought_level {
+                            item.insert("thought_level", toml_edit::Value::from(thought.as_str()));
+                        }
+                        array.push_formatted(toml_edit::Value::InlineTable(item));
+                    }
+                    table.set(name, toml_edit::Value::Array(array));
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
     }
 
     pub fn save_engines(
@@ -1270,6 +1392,78 @@ impl Config {
         let disk = Self::parse(&original, base, home)?;
         update(&mut document, &disk)?;
         let source = toml::to_string_pretty(&document)?;
+        let saved = Self::parse(&source, base, home)?;
+        validate(&saved)?;
+        let mut staged = tempfile::NamedTempFile::new_in(destination)
+            .map_err(path_error("stage configuration"))?;
+        staged
+            .write_all(source.as_bytes())
+            .map_err(path_error("write configuration"))?;
+        staged
+            .as_file()
+            .set_permissions(metadata.permissions())
+            .map_err(path_error("configuration permissions"))?;
+        staged
+            .as_file()
+            .sync_all()
+            .map_err(path_error("sync configuration"))?;
+        if location
+            .canonicalize()
+            .map_err(path_error("configuration file"))?
+            != path
+            || fs::read_to_string(&path).map_err(path_error("read configuration"))? != original
+        {
+            return Err(ConfigError::Invalid(
+                "configuration file modified externally".into(),
+            ));
+        }
+        staged
+            .persist(&path)
+            .map_err(|error| path_error("replace configuration")(error.error))?;
+        fs::File::open(destination)
+            .and_then(|dir| dir.sync_all())
+            .map_err(path_error("sync configuration directory"))?;
+        drop(locked_file);
+        Ok(saved)
+    }
+
+    fn save_toml_document(
+        path: &Path,
+        home: &Path,
+        update: impl FnOnce(&mut toml_edit::DocumentMut, &Self) -> Result<(), ConfigError>,
+        validate: impl FnOnce(&Self) -> Result<(), ConfigError>,
+    ) -> Result<Self, ConfigError> {
+        let location = std::path::absolute(path).map_err(path_error("configuration file"))?;
+        let base = location
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("configuration file needs a parent".into()))?;
+        let path = location
+            .canonicalize()
+            .map_err(path_error("configuration file"))?;
+        let destination = path
+            .parent()
+            .ok_or_else(|| ConfigError::Invalid("configuration target needs a parent".into()))?;
+        let (mut locked_file, metadata) = loop {
+            let file = fs::File::open(&path).map_err(path_error("open configuration"))?;
+            file.lock().map_err(path_error("lock configuration"))?;
+            let metadata = file
+                .metadata()
+                .map_err(path_error("configuration metadata"))?;
+            let current = fs::metadata(&path).map_err(path_error("configuration metadata"))?;
+            if (current.dev(), current.ino()) == (metadata.dev(), metadata.ino()) {
+                break (file, metadata);
+            }
+        };
+        let mut original = String::new();
+        locked_file
+            .read_to_string(&mut original)
+            .map_err(path_error("read configuration"))?;
+        let mut doc: toml_edit::DocumentMut = original
+            .parse()
+            .map_err(|error: toml_edit::TomlError| ConfigError::Invalid(error.to_string()))?;
+        let disk = Self::parse(&original, base, home)?;
+        update(&mut doc, &disk)?;
+        let source = doc.to_string();
         let saved = Self::parse(&source, base, home)?;
         validate(&saved)?;
         let mut staged = tempfile::NamedTempFile::new_in(destination)
@@ -2058,5 +2252,99 @@ profile = "local"
 
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+    }
+
+    #[test]
+    fn save_tui_host_and_routing_preserve_comments_and_untouched_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let path = dir.path().join("config.toml");
+        let original = r#"# Header configuration comment
+confirm_before_dispatch = true # keep dispatch policy
+
+[level1]
+id = "root"
+path = "root"
+
+[engines.alpha]
+program = "true"
+protocol = "acp"
+
+[engines.beta]
+program = "true"
+protocol = "acp"
+
+# Routing comment
+[profiles]
+general = [{ engine = "alpha" }, { engine = "beta" }] # primary route
+verify = [{ engine = "beta" }]
+
+# Host sync comment
+[host]
+shared_daemon = true # keep shared comment
+idle_timeout_sec = 30
+on_ui_close = "detach"
+
+# TUI preferences comment
+[tui]
+language = "en" # keep lang comment
+theme = "catppuccin_mocha"
+keymap = "default"
+graphics_protocol = "auto"
+"#;
+        fs::write(&path, original).unwrap();
+        let loaded = Config::load(&path, &home).unwrap();
+
+        let next_tui = TuiConfig {
+            language: TuiLanguage::Zh,
+            theme: "tokyonight_night".into(),
+            keymap: TuiKeymapMode::Vim,
+            graphics_protocol: TuiGraphicsProtocol::KittyUnicode,
+        };
+        let after_tui = loaded.save_tui_settings(next_tui.clone(), &path).unwrap();
+
+        let next_host = HostDaemonConfig {
+            shared_daemon: false,
+            idle_timeout_sec: 120,
+            on_ui_close: HostUiClosePolicy::AutoStop,
+        };
+        let after_host = after_tui
+            .save_host_daemon_settings(next_host.clone(), &path)
+            .unwrap();
+
+        let mut next_profiles = after_host.profiles.clone();
+        let chain = next_profiles.get_mut("general").unwrap();
+        chain.swap(0, 1);
+        let after_profiles = after_host
+            .save_routing_profiles(&next_profiles, &path)
+            .unwrap();
+
+        let updated_raw = fs::read_to_string(&path).unwrap();
+        for comment in [
+            "# Header configuration comment",
+            "# keep dispatch policy",
+            "# Routing comment",
+            "# primary route",
+            "# Host sync comment",
+            "# keep shared comment",
+            "# TUI preferences comment",
+            "# keep lang comment",
+        ] {
+            assert!(
+                updated_raw.contains(comment),
+                "missing comment {comment:?} in:\n{updated_raw}"
+            );
+        }
+        assert_eq!(after_profiles.tui, next_tui);
+        assert_eq!(after_profiles.host, next_host);
+        assert_eq!(after_profiles.profiles["general"][0].engine, "beta");
+        assert_eq!(after_profiles.profiles["general"][1].engine, "alpha");
+        assert!(after_profiles.confirm_before_dispatch);
+
+        let reparsed = Config::load(&path, &home).unwrap();
+        assert_eq!(reparsed.tui, next_tui);
+        assert_eq!(reparsed.host, next_host);
+        assert_eq!(reparsed.profiles["general"][0].engine, "beta");
     }
 }
