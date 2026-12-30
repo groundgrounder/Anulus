@@ -286,7 +286,17 @@ impl Backend {
         } else {
             options
         };
-        let host = Arc::new(AnulusHost::new(config, options).map_err(|error| {
+        let use_shared_daemon = !cfg!(test)
+            && !launch_env.is_isolated_test()
+            && std::env::var("ANULUS_STANDALONE_HOST").as_deref() != Ok("1")
+            && config.host.shared_daemon
+            && options.data_dir.is_some();
+        let host = if use_shared_daemon {
+            AnulusHost::attach_or_spawn(&self.config_path, home, config, options)
+        } else {
+            AnulusHost::new(config, options)
+        };
+        let host = Arc::new(host.map_err(|error| {
             sanitize_credentials_in_error(redact_literal_secrets(
                 error.to_string(),
                 &config_secrets,

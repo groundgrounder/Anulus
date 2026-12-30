@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod daemon;
 mod mcp;
 mod record;
 mod restricted;
@@ -20,7 +21,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage:\n  anulus mcp\n  anulus check-config <config.toml>\n  anulus stats <config.toml> [--format json|csv|markdown] [--workspace <id>] [--host <name>]\n  anulus record <config.toml> --workspace <id> --task <task_id> --event <kind> [options]\n  anulus run <config.toml> --workspace <id> [options]";
+const USAGE: &str = "Usage:\n  anulus mcp\n  anulus check-config <config.toml>\n  anulus stats <config.toml> [--format json|csv|markdown] [--workspace <id>] [--host <name>]\n  anulus record <config.toml> --workspace <id> --task <task_id> --event <kind> [options]\n  anulus run <config.toml> --workspace <id> [options]\n  anulus daemon <serve|status|stop> [config.toml] [options]";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
@@ -41,6 +42,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("__exec-read-only") => restricted::exec(args)?,
         Some("record") => record::execute(args)?,
         Some("run") => run::execute(args)?,
+        Some("daemon") => daemon::execute(args)?,
         Some("check-config") => {
             let path = args
                 .next()

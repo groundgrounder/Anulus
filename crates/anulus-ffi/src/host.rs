@@ -222,6 +222,55 @@ impl AnulusHostHandle {
         }))
     }
 
+    #[uniffi::constructor]
+    pub fn open_shared(
+        config_path: String,
+        home_dir: String,
+        host_id: String,
+        mcp_program: String,
+        skills_root: String,
+        data_dir: Option<String>,
+        path_env: Option<String>,
+    ) -> Result<Arc<Self>, AnulusFfiError> {
+        let config_path = std::path::absolute(config_path)
+            .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
+        let home_dir = PathBuf::from(home_dir);
+        let config = load_config(&config_path, &home_dir)?;
+        let mut options = HostOptions::new(host_id, mcp_program.into(), skills_root.into());
+        if let Some(data_dir) = data_dir {
+            options = options.with_data_dir(data_dir.into());
+        }
+        if let Some(path) = path_env {
+            options = options.with_path_env(path.into());
+        }
+        let host = AnulusHost::attach_or_spawn(&config_path, &home_dir, config, options).map_err(
+            |error| match error {
+                HostError::Invalid(_) => {
+                    AnulusFfiError::invalid("invalid host_id, mcp_program, skills_root or data_dir")
+                }
+                _ => AnulusFfiError::operation("could not start or connect to the shared host"),
+            },
+        )?;
+        let filter = host.runtime_output_filter();
+        Ok(Arc::new(Self {
+            inner: RwLock::new(Some(Arc::new(OpenHost {
+                host,
+                config_path,
+                home_dir,
+                filter,
+            }))),
+            streams: Mutex::new(Vec::new()),
+        }))
+    }
+
+    pub fn is_shared_daemon(&self) -> bool {
+        self.with_host(|host| Ok(host.is_remote())).unwrap_or(false)
+    }
+
+    pub fn shutdown_shared_daemon(&self) -> Result<(), AnulusFfiError> {
+        self.with_host(|host| host.shutdown_shared_daemon())
+    }
+
     pub fn close_host(&self) {
         let open = self.inner.write().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(open) = open {

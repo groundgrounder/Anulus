@@ -548,15 +548,31 @@ public final class AppStore {
         }
         let skillsRoot = RuntimeLocator.resolveSkillsRoot(homeDir: options.homeDir)
         try FileManager.default.createDirectory(atPath: options.dataDir, withIntermediateDirectories: true)
-        let handle = try AnulusHostHandle.open(
-            configPath: options.configPath,
-            homeDir: options.homeDir,
-            hostId: defaultHostId(),
-            mcpProgram: mcpProgram,
-            skillsRoot: skillsRoot,
-            dataDir: options.dataDir,
-            pathEnv: pathEnv
-        )
+        let useSharedDaemon = !InspectionWindowPolicy.isCurrentProcessTestHost()
+            && InspectionWindowPolicy.resolve() != .background
+            && ProcessInfo.processInfo.environment["ANULUS_STANDALONE_HOST"] != "1"
+        let handle: AnulusHostHandle
+        if useSharedDaemon {
+            handle = try AnulusHostHandle.openShared(
+                configPath: options.configPath,
+                homeDir: options.homeDir,
+                hostId: defaultHostId(),
+                mcpProgram: mcpProgram,
+                skillsRoot: skillsRoot,
+                dataDir: options.dataDir,
+                pathEnv: pathEnv
+            )
+        } else {
+            handle = try AnulusHostHandle.open(
+                configPath: options.configPath,
+                homeDir: options.homeDir,
+                hostId: defaultHostId(),
+                mcpProgram: mcpProgram,
+                skillsRoot: skillsRoot,
+                dataDir: options.dataDir,
+                pathEnv: pathEnv
+            )
+        }
         do {
             let choices = try handle.choices()
             let overview = try handle.overview()

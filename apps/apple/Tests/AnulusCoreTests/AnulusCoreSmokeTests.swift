@@ -196,10 +196,15 @@ struct AnulusCoreSmokeTests {
         #expect(isRedacted(String(describing: overview)))
         let snapshot = try host.subscribeSessionEvents(sessionId: session).initialEvents()
         #expect(isRedacted(String(describing: snapshot)))
-        let secretTranscript = encodeTranscriptJson(entries: [.user(text: secrets.joined(separator: " "))])
+        let secretTranscript = encodeTranscriptJson(entries: [
+            .user(text: "turn 1"),
+            .user(text: "turn 2"),
+            .user(text: "swift-secret-turn-marker \(secrets.joined(separator: " "))"),
+        ])
         try host.saveSessionTranscript(sessionId: session, json: secretTranscript)
         let loadedTranscript = try host.loadSessionTranscript(sessionId: session)
         let scrubbedTranscript = try #require(loadedTranscript)
+        #expect(scrubbedTranscript.contains("swift-secret-turn-marker"))
         #expect(isRedacted(scrubbedTranscript))
         #expect(scrubbedTranscript.contains("[redacted]"))
         try fixture.waitForState(.ready, host: host, session: session)
@@ -227,10 +232,27 @@ struct AnulusCoreSmokeTests {
         _ = try eventsThroughFinish(stream)
         try fixture.waitForState(.ready, host: host, session: session)
 
-        let entries: [TranscriptEntryInfo] = [.user(text: "saved v1 dialogue")]
+        let staleTranscript = encodeTranscriptJson(entries: [.user(text: "stale v1 dialogue")])
+        #expect(try !host.saveSessionTranscriptBounded(sessionId: session, json: staleTranscript))
+        try host.saveSessionTranscript(sessionId: session, json: staleTranscript)
+        let flushed = try #require(try host.loadSessionTranscript(sessionId: session))
+        #expect(flushed.contains("FFI_CHUNKS"))
+        #expect(flushed.contains("DEMO_HOLD"))
+        #expect(!flushed.contains("stale v1 dialogue"))
+
+        let entries: [TranscriptEntryInfo] = [
+            .user(text: "FFI_CHUNKS"),
+            .user(text: "FFI_SECRETS"),
+            .user(text: "FFI_ERROR"),
+            .user(text: "MCP"),
+            .user(text: "saved v1 dialogue"),
+        ]
         let transcript = encodeTranscriptJson(entries: entries)
         let largeTranscript = encodeTranscriptJson(entries: [
             .user(text: String(repeating: "large", count: 1_700_000)),
+            .user(text: "pad 2"),
+            .user(text: "pad 3"),
+            .user(text: "pad 4"),
             .user(text: "latest \(token)"),
         ])
         #expect(try host.saveSessionTranscriptBounded(sessionId: session, json: largeTranscript))
@@ -238,7 +260,12 @@ struct AnulusCoreSmokeTests {
         let bounded = try #require(boundedTranscript)
         #expect(bounded.utf8.count <= 8 * 1024 * 1024)
         #expect(transcriptIsTruncated(raw: bounded))
-        #expect(parseTranscriptJson(raw: bounded) == [.user(text: "latest [redacted]")])
+        #expect(parseTranscriptJson(raw: bounded) == [
+            .user(text: "pad 2"),
+            .user(text: "pad 3"),
+            .user(text: "pad 4"),
+            .user(text: "latest [redacted]"),
+        ])
         #expect(try !host.saveSessionTranscriptBounded(sessionId: session, json: transcript))
         try host.saveSessionTranscript(sessionId: session, json: transcript)
         _ = try host.updateSessionTitle(sessionId: session, title: "Saved in Swift")

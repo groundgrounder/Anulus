@@ -656,6 +656,8 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String { "" }
     override func hasActiveSessions() -> Bool { false }
     override func hasRunningWork() -> Bool { false }
+    override func isSharedDaemon() -> Bool { false }
+    override func shutdownSharedDaemon() throws {}
     override func killSession(sessionId: String) throws {}
     override func listSessionHistory(workspace: String?) throws -> [SessionHistoryEntryInfo] { [] }
     override func loadSessionTranscript(sessionId: String) throws -> String? { nil }

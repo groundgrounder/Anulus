@@ -525,9 +525,34 @@ fn lifecycle_controls_approvals_queue_and_history_survive_reopen() {
     host.cancel_turn(session.clone()).unwrap();
     finish(&stream);
 
-    let transcript = encode_transcript_json(vec![TranscriptEntryInfo::User {
-        text: "stored transcript".into(),
+    let stale_transcript = encode_transcript_json(vec![TranscriptEntryInfo::User {
+        text: "stale transcript".into(),
     }]);
+    host.save_session_transcript(session.clone(), stale_transcript.clone())
+        .unwrap();
+    let flushed = host
+        .load_session_transcript(session.clone())
+        .unwrap()
+        .unwrap();
+    assert!(flushed.contains("FFI_CHUNKS"));
+    assert!(flushed.contains("DEMO_APPROVAL"));
+    assert!(flushed.contains("DEMO_HOLD"));
+    assert!(!flushed.contains("stale transcript"));
+
+    let transcript = encode_transcript_json(vec![
+        TranscriptEntryInfo::User {
+            text: "FFI_CHUNKS".into(),
+        },
+        TranscriptEntryInfo::User {
+            text: "DEMO_APPROVAL".into(),
+        },
+        TranscriptEntryInfo::User {
+            text: "DEMO_HOLD".into(),
+        },
+        TranscriptEntryInfo::User {
+            text: "stored transcript".into(),
+        },
+    ]);
     host.save_session_transcript(session.clone(), transcript.clone())
         .unwrap();
     host.update_session_title(session.clone(), "Saved title".into())
@@ -2308,4 +2333,96 @@ fn ffi_overview_if_changed_dismiss_exited_and_async_stream_work_end_to_end() {
     assert!(!parse_transcript_json(loaded).is_empty());
 
     host.close_host();
+}
+
+#[test]
+fn open_shared_detaches_without_killing_and_supports_explicit_shutdown() {
+    use anulus_core::{
+        Config,
+        daemon::{DaemonServeOptions, query_status, serve_daemon},
+        orchestrator::HostOptions,
+    };
+    use std::sync::atomic::AtomicBool;
+
+    let fixture = Fixture::new();
+    let config_path = fixture.root.join("config.toml");
+    let data_dir = fixture.root.join("data");
+    let skills_dir = fixture.root.join("skills");
+    let home_dir = fixture.root.clone();
+    let config = Config::load(&config_path, &home_dir).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let cfg_path_thread = config_path.clone();
+    let home_thread = home_dir.clone();
+    let data_thread = data_dir.clone();
+    let server = thread::spawn(move || {
+        serve_daemon(
+            DaemonServeOptions {
+                config_path: cfg_path_thread,
+                home_dir: home_thread,
+                config,
+                options: HostOptions::new(
+                    "ffi-shared",
+                    PathBuf::from("/usr/bin/false"),
+                    skills_dir,
+                )
+                .with_data_dir(data_thread),
+                idle_timeout: Duration::from_secs(30),
+            },
+            || stop_flag.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap();
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if query_status(&config_path, &data_dir).is_ok_and(|s| s.running) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    let path = |name| {
+        fixture
+            .root
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    let first = AnulusHostHandle::open_shared(
+        path("config.toml"),
+        path(""),
+        "ffi-shared".into(),
+        "/usr/bin/false".into(),
+        path("skills"),
+        Some(path("data")),
+        None,
+    )
+    .unwrap();
+    assert!(first.is_shared_daemon());
+    let session = first.open_session(Fixture::request()).unwrap();
+    wait_state(&first, &session, SessionStateInfo::Ready);
+    first.close_host();
+
+    let status = query_status(&config_path, &data_dir).unwrap();
+    assert!(status.running);
+    assert_eq!(status.active_sessions, 1);
+
+    let second = AnulusHostHandle::open_shared(
+        path("config.toml"),
+        path(""),
+        "ffi-shared".into(),
+        "/usr/bin/false".into(),
+        path("skills"),
+        Some(path("data")),
+        None,
+    )
+    .unwrap();
+    assert!(second.is_shared_daemon());
+    assert!(second.session_protocol(session).unwrap().is_some());
+    second.shutdown_shared_daemon().unwrap();
+    second.close_host();
+    server.join().unwrap();
+    assert!(!query_status(&config_path, &data_dir).unwrap().running);
 }
