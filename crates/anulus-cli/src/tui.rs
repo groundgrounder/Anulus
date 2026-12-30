@@ -212,12 +212,17 @@ fn resolve_skills_root(exe: &Path) -> io::Result<PathBuf> {
     let bin = exe
         .parent()
         .ok_or_else(|| io::Error::other("missing executable directory"))?;
-    let candidates = [
+    let mut candidates = vec![
         bin.join("../Resources/workflow/skills"),
         bin.join("../share/anulus/skills"),
         PathBuf::from("workflow/skills"),
-        bin.join("../../workflow/skills"),
+        PathBuf::from("../../workflow/skills"),
     ];
+    candidates.extend(
+        bin.ancestors()
+            .take(4)
+            .map(|anchor| anchor.join("workflow/skills")),
+    );
     candidates
         .into_iter()
         .find(|path| path.join("level2-core/SKILL.md").is_file())

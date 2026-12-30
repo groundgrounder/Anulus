@@ -208,6 +208,40 @@ fn dump_frame_defaults_to_english_even_under_zh_locale_and_supports_overrides() 
 }
 
 #[test]
+fn dump_frame_discovers_skills_in_target_triple_build_layout() {
+    let fixture = CliFixture::new();
+    let layout = fixture.home_dir.join("build-layout");
+    let exe_dir = layout
+        .join("target")
+        .join("x86_64-unknown-linux-gnu")
+        .join("release");
+    fs::create_dir_all(&exe_dir).unwrap();
+    let copied = exe_dir.join("anulus");
+    fs::copy(BIN, &copied).unwrap();
+    let skill = layout.join("workflow/skills/level2-core/SKILL.md");
+    fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    fs::write(&skill, "# skill\n").unwrap();
+    let cwd = layout.join("elsewhere/a/b/c");
+    fs::create_dir_all(&cwd).unwrap();
+
+    let out = Command::new(&copied)
+        .current_dir(&cwd)
+        .env_remove("ANULUS_SKILLS")
+        .arg("tui")
+        .arg(&fixture.config_path)
+        .args(["--standalone", "--dump-frame", "112x38"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let frame = String::from_utf8(out.stdout).unwrap();
+    assert!(frame.contains("Workspaces"), "{frame}");
+}
+
+#[test]
 fn pty_smoke_enters_alt_screen_without_1003_and_detaches_cleanly() {
     let fixture = CliFixture::new();
     let pty_system = native_pty_system();

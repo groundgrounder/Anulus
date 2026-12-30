@@ -20,6 +20,8 @@ use std::{
 };
 
 const ENGINE_SECRET: &str = "shared-daemon-engine-secret-99";
+const PROXY_URL: &str = "http://daemon-user:shared-daemon-proxy-secret-88@127.0.0.1:8080";
+const PROXY_SECRET: &str = "shared-daemon-proxy-secret-88";
 const WORKSPACE: &str = "area";
 
 struct DaemonFixture {
@@ -83,6 +85,7 @@ enforce_landlock = false
 
 [engines.example.protocol_env]
 EXAMPLE_API_KEY = "{ENGINE_SECRET}"
+HTTP_PROXY = "{PROXY_URL}"
 
 [profiles]
 general = [{{ engine = "example" }}]
@@ -384,6 +387,10 @@ fn dual_clients_sync_events_approvals_inputs_redaction_detach_and_idle_exit() {
         !joined_b.contains(ENGINE_SECRET),
         "engine secret leaked: {joined_b}"
     );
+    assert!(
+        !joined_b.contains(PROXY_URL) && !joined_b.contains(PROXY_SECRET),
+        "proxy secret leaked: {joined_b}"
+    );
     assert!(wake_count_b.load(Ordering::Relaxed) > 0);
     let _ = drain_until(&rx_a, "turn 1 finish on A", |event| {
         matches!(
@@ -403,6 +410,7 @@ fn dual_clients_sync_events_approvals_inputs_redaction_detach_and_idle_exit() {
         .unwrap()
         .unwrap();
     assert!(!t1_disk.contains(ENGINE_SECRET));
+    assert!(!t1_disk.contains(PROXY_URL) && !t1_disk.contains(PROXY_SECRET));
     assert!(t1_disk.contains("[redacted]"));
 
     // Turn 2: Client A triggers approval; Client B decides it; Client A observes resolution.
