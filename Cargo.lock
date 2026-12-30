@@ -39,7 +39,7 @@ checksum = "6c7a9e344b352bef7873e51ff425c2f90d5aa2a252db2b84289c93ff30beb3d7"
 
 [[package]]
 name = "anulus-agent"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde",
@@ -48,7 +48,7 @@ dependencies = [
 
 [[package]]
 name = "anulus-cli"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anulus-core",
  "anulus-tui",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "anulus-core"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anulus-agent",
  "chrono",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "anulus-diagram"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "csscolorparser",
  "fontdb",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "anulus-ffi"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anulus-core",
  "anulus-diagram",
@@ -106,7 +106,7 @@ dependencies = [
 
 [[package]]
 name = "anulus-gtk"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anulus-core",
  "anulus-diagram",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "anulus-tui"
-version = "0.4.2"
+version = "0.5.0"
 dependencies = [
  "anulus-core",
  "anulus-diagram",

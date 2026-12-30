@@ -25,13 +25,13 @@ Anulus 是一个面向本机 CLI Agent 的原生桌面与终端宿主（支持 m
 
 1. **准备一个 CLI 工具**。 Anulus 本身不内置模型或 API 密钥。请先在终端安装并登录至少一个支持的官方 CLI 工具（例如 Codex、Claude Code / `claude-agent-acp`、OpenCode 或 Gemini CLI）。
 
-2. **安装 Anulus**。 公开版本 `v0.4.2` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
-   - `Anulus-0.4.2-arm64.dmg`
-   - `anulus-cli-0.4.2-arm64.tar.gz`
-   - `anulus-linux_0.4.2_amd64.deb`
-   - `anulus-linux-0.4.2-1.x86_64.rpm`
-   - `anulus-linux-0.4.2-x86_64-linux.tar.gz`
-   - `anulus-cli-0.4.2-x86_64-linux.tar.gz`
+2. **安装 Anulus**。 公开版本 `v0.5.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
+   - `Anulus-0.5.0-arm64.dmg`
+   - `anulus-cli-0.5.0-arm64.tar.gz`
+   - `anulus-linux_0.5.0_amd64.deb`
+   - `anulus-linux-0.5.0-1.x86_64.rpm`
+   - `anulus-linux-0.5.0-x86_64-linux.tar.gz`
+   - `anulus-cli-0.5.0-x86_64-linux.tar.gz`
 
    **macOS**（要求 macOS 26.0+ 及 Apple 芯片）发布包采用 ad-hoc 签名；将 `Anulus.app` 拖入 `/Applications` 后，首次启动前执行以下命令放行：
 
@@ -66,10 +66,11 @@ path = "~/anulus-workspace"
 
 ```sh
 anulus check-config ~/.config/anulus/config.toml
+anulus tui ~/.config/anulus/config.toml
 anulus run ~/.config/anulus/config.toml --workspace root
 ```
 
-完整配置项（含 `[[level2]]`、`[[level3]]`、`[engines.*]`、`[profiles]`、`adapter`、`protocol_read_only_args`、`[profile_descriptions]`、`[[family_rules]]` 和 `[proxy]`）见 [example.toml](crates/anulus-core/src/config/example.toml)。
+完整配置项（含 `[[level2]]`、`[[level3]]`、`[engines.*]`、`[profiles]`、`adapter`、`protocol_read_only_args`、`[profile_descriptions]`、`[[family_rules]]`、`[proxy]`、`[host]` 和 `[tui]`）见 [example.toml](crates/anulus-core/src/config/example.toml)。
 
 </details>
 
@@ -95,12 +96,13 @@ python3 -B tools/check-public-tree.py
 
 ## 工作台
 
-macOS 26.0+（AppKit / SwiftUI）和 Linux（GTK4 / libadwaita）均提供原生客户端，无 WebView：
+macOS 26.0+（AppKit / SwiftUI）和 Linux（GTK4 / libadwaita）均提供原生桌面客户端，同时内置纯 Rust 全屏终端工作台 `anulus tui`，无 WebView：
 
 - **工作区导航**：呈现三层工作区树、活跃会话、历史会话、活跃子会话计数、并行批进度和待确认状态灯。
 - **结构化对话**：流式渲染 Markdown、语法高亮代码块、22 类原生 Rust Mermaid 图表（`anulus-diagram`）、可折叠思考和工具轨迹、内置子代理卡片、实时步骤清单、行内审批、原生交互提问表单（单选、多选、自由输入与密码掩码，不受自动放行模式跳过）、模型和思考档位切换，以及冷恢复。
 - **文件预览**：提供延迟展开的目录树、Markdown 和图片预览、语法高亮源码阅读/编辑，并支持外部编辑器打开和文件管理器定位。
-- **后台留存**：关闭主窗口后隐藏到 macOS 菜单栏或 Linux 系统托盘，活跃会话继续在后台运行。
+- **终端工作台**：内置纯 Rust 全屏客户端（`anulus tui`），采用无四面闭合框线的三断点自适应布局，内置 10 套明暗预设、`ansi` 16 色和 Helix 风格 `themes/*.toml` 自定义主题，固定默认英文界面并支持 `English / 简体中文` 切换；支持 Kitty `U+10EEEE` 2× Mermaid 内联图形与纯字符 SSH 回退、目录树、语法高亮预览、轻量源码编辑以及 `$VISUAL` / `$EDITOR` 挂起恢复，并提供快速跳转、运行统计、设置弹层和可选 Vim 键位。
+- **共享宿主同步**：桌面端和 `anulus tui` 默认通过按需自动拉起的本机单实例共享宿主守护进程（`anulus daemon`）实时共享活跃会话、流式增量、行内审批和交互提问表单。关闭主窗口会将桌面端隐藏到 macOS 菜单栏或 Linux 系统托盘，关闭或分离任一端默认保持活跃会话继续运行。
 
 ## 编排机制
 
@@ -138,10 +140,12 @@ Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流
 
 ## 命令行
 
-`anulus` 二进制提供 5 个公开子命令；`anulus run` 与桌面端复用同一套宿主运行时、派发、审批、交互提问、验收和回执协议：
+`anulus` 二进制提供 7 个公开子命令；`anulus tui` 和 `anulus run` 均与桌面端复用同一套宿主运行时、派发、审批、交互提问、验收和回执协议：
 
 | 命令 | 用途 |
 | --- | --- |
+| `anulus tui [config.toml]` | 启动全屏终端工作台，支持 `--lang <en\|zh>`、`--theme <name\|ansi\|path.toml>`、`--keymap <default\|vim>`、`--proto <auto\|kitty_unicode\|ascii>`、`--standalone`、`--workspace <id>`、`--session <id>` 和 `--dump-frame <COLS>x<ROWS>`。 |
+| `anulus daemon <serve\|status\|stop> [config.toml]` | 管理本机单实例共享宿主守护进程：`serve` 负责启动服务（支持 `--data-dir`、`--home-dir`、`--host-id`、`--skills-root`、`--path-env`、`--idle-timeout-ms`），`status` 和 `stop` 负责状态查询和停止（支持 `--data-dir`、`--home-dir`、`--json`）。 |
 | `anulus run <config.toml> --workspace <id>` | 针对已配置的 `level1` 或 `level2` 工作区启动交互式终端会话，支持 `--engine`、`--profile`、`--model`、`--thought`、`--permission`、`--resume`、`--title` 和 `--skills-root`。 |
 | `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` | 在宿主之外手动将任务或验收结果追加到 `runs/<host>.cli.jsonl`，支持模型、耗时、报告、产物版本和 Token 选项。 |
 | `anulus stats <config.toml>` | 合并跨主机账本并输出聚合统计，支持 `--format json\|csv\|markdown`、`--workspace <id>` 和 `--host <name>`。 |

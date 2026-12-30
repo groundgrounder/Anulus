@@ -25,13 +25,13 @@ Follow these four steps to send your first message:
 
 1. **Prepare a CLI tool.** Anulus does not bundle models or API keys. Install and sign in to at least one supported official CLI in your terminal first (for example Codex, Claude Code / `claude-agent-acp`, OpenCode, or Gemini CLI).
 
-2. **Install Anulus.** Packages for `v0.4.2` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases), including six assets:
-   - `Anulus-0.4.2-arm64.dmg`
-   - `anulus-cli-0.4.2-arm64.tar.gz`
-   - `anulus-linux_0.4.2_amd64.deb`
-   - `anulus-linux-0.4.2-1.x86_64.rpm`
-   - `anulus-linux-0.4.2-x86_64-linux.tar.gz`
-   - `anulus-cli-0.4.2-x86_64-linux.tar.gz`
+2. **Install Anulus.** Packages for `v0.5.0` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases), including six assets:
+   - `Anulus-0.5.0-arm64.dmg`
+   - `anulus-cli-0.5.0-arm64.tar.gz`
+   - `anulus-linux_0.5.0_amd64.deb`
+   - `anulus-linux-0.5.0-1.x86_64.rpm`
+   - `anulus-linux-0.5.0-x86_64-linux.tar.gz`
+   - `anulus-cli-0.5.0-x86_64-linux.tar.gz`
 
    On **macOS** (26.0+, Apple silicon), release builds use ad-hoc signing. After dragging `Anulus.app` into `/Applications`, clear the quarantine attribute before first launch:
 
@@ -66,10 +66,11 @@ Validate it and launch a terminal session:
 
 ```sh
 anulus check-config ~/.config/anulus/config.toml
+anulus tui ~/.config/anulus/config.toml
 anulus run ~/.config/anulus/config.toml --workspace root
 ```
 
-For full options—including `[[level2]]`, `[[level3]]`, `[engines.*]`, `[profiles]`, `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, and `[proxy]`—see [example.toml](crates/anulus-core/src/config/example.toml).
+For full options—including `[[level2]]`, `[[level3]]`, `[engines.*]`, `[profiles]`, `adapter`, `protocol_read_only_args`, `[profile_descriptions]`, `[[family_rules]]`, `[proxy]`, `[host]`, and `[tui]`—see [example.toml](crates/anulus-core/src/config/example.toml).
 
 </details>
 
@@ -95,12 +96,13 @@ python3 -B tools/check-public-tree.py
 
 ## Workbench
 
-Native clients run on macOS 26.0+ (AppKit / SwiftUI) and Linux (GTK4 / libadwaita) with no WebView:
+Native clients run on macOS 26.0+ (AppKit / SwiftUI) and Linux (GTK4 / libadwaita) with no WebView, alongside a pure-Rust fullscreen terminal workbench (`anulus tui`):
 
 - **Workspace navigation**: Tiered workspace tree, active and historical sessions, active child session badges, parallel batch progress, and live awaiting-approval indicators.
 - **Structured conversation**: Streaming Markdown, syntax-highlighted code blocks, 22 native Rust Mermaid diagram kinds (`anulus-diagram`), collapsible thought and tool traces, built-in subagent cards, live step checklists, inline tool approvals, native interactive question forms (single-select, multi-select, free text, and masked secret inputs that are never skipped by auto-approve mode), live model/thought-level switching, and cold session resume.
 - **File inspector**: Directory tree with lazy expansion, Markdown and image previews, syntax-highlighted source viewing and editing, external editor launch, and file manager reveal.
-- **Background retention**: Closing the window hides Anulus to the macOS menu bar or Linux system tray so active sessions continue running.
+- **Terminal workbench**: Built-in pure-Rust fullscreen client (`anulus tui`) with three-breakpoint adaptive layouts and no four-sided box borders, 10 light and dark presets plus `ansi` 16-color and Helix-style `themes/*.toml` custom themes, fixed English default UI with `English / 简体中文` switching, Kitty `U+10EEEE` 2× Mermaid inline graphics with plain-character SSH fallback, directory tree with syntax-highlighted preview and lightweight source editing plus `$VISUAL` / `$EDITOR` suspend and resume, quick jump, statistics, and settings overlays, and an optional Vim keymap.
+- **Shared host sync**: Desktop apps and `anulus tui` attach by default to an on-demand local single-instance shared host daemon (`anulus daemon`), sharing active sessions, streaming deltas, inline approvals, and interactive question forms in real time. Closing the window hides desktop apps to the macOS menu bar or Linux system tray, and closing or detaching any client keeps active sessions running by default.
 
 ## Orchestration
 
@@ -138,10 +140,12 @@ The standalone Statistics window provides five modules: Overview, Usage, Quality
 
 ## CLI
 
-The `anulus` binary exposes five public subcommands, and `anulus run` reuses the same host runtime, dispatch flow, approvals, interactive questions, verification, and receipt protocol as the desktop app:
+The `anulus` binary exposes seven public subcommands, and both `anulus tui` and `anulus run` reuse the same host runtime, dispatch flow, approvals, interactive questions, verification, and receipt protocol as the desktop app:
 
 | Command | Purpose |
 | --- | --- |
+| `anulus tui [config.toml]` | Launch the fullscreen terminal workbench (supports `--lang <en\|zh>`, `--theme <name\|ansi\|path.toml>`, `--keymap <default\|vim>`, `--proto <auto\|kitty_unicode\|ascii>`, `--standalone`, `--workspace <id>`, `--session <id>`, `--dump-frame <COLS>x<ROWS>`). |
+| `anulus daemon <serve\|status\|stop> [config.toml]` | Manage the local single-instance shared host daemon (`serve` supports `--data-dir`, `--home-dir`, `--host-id`, `--skills-root`, `--path-env`, `--idle-timeout-ms`; `status` and `stop` support `--data-dir`, `--home-dir`, `--json`). |
 | `anulus run <config.toml> --workspace <id>` | Start an interactive terminal session against a configured `level1` or `level2` workspace (supports `--engine`, `--profile`, `--model`, `--thought`, `--permission`, `--resume`, `--title`, `--skills-root`). |
 | `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` | Append a manual task or verification outcome to `runs/<host>.cli.jsonl` outside the host runtime (supports model, duration, report, artifact, and token options). |
 | `anulus stats <config.toml>` | Merge cross-host ledgers and print aggregated statistics with `--format json\|csv\|markdown`, `--workspace <id>`, and `--host <name>`. |

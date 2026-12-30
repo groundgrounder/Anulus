@@ -22,7 +22,7 @@
       '';
       package = name: binary: extra: pkgs.rustPlatform.buildRustPackage ({
         pname = name;
-        version = "0.4.2";
+        version = "0.5.0";
         src = self;
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = [ "-p" name ];
