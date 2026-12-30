@@ -1,5 +1,5 @@
 use anulus_core::{
-    AnulusHost, Config, TuiGraphicsProtocol,
+    AnulusHost, Config, TuiGraphicsProtocol, TuiKeymapMode,
     config::{resolve_default_config_path, resolve_default_data_dir},
     orchestrator::HostOptions,
 };
@@ -13,11 +13,12 @@ use std::{
     sync::Arc,
 };
 
-const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--proto <auto|kitty_unicode|ascii>] [--standalone] [--workspace <id>] [--session <id>] [--dump-frame <COLS>x<ROWS>]";
+const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--standalone] [--workspace <id>] [--session <id>] [--dump-frame <COLS>x<ROWS>]";
 
 const VALUED_OPTIONS: &[&str] = &[
     "--lang",
     "--theme",
+    "--keymap",
     "--proto",
     "--workspace",
     "--session",
@@ -53,6 +54,10 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
         })
         .transpose()?;
     let theme_override = opts.remove("--theme");
+    let keymap_override = opts
+        .remove("--keymap")
+        .map(|raw| parse_keymap_arg(&raw))
+        .transpose()?;
     let proto_override = opts
         .remove("--proto")
         .map(|raw| parse_proto_arg(&raw))
@@ -93,9 +98,15 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     let launch_options = TuiLaunchOptions {
         lang_override,
         config_language: config.tui.language,
+        theme_override: theme_override.is_some(),
         theme_spec: theme_override.unwrap_or_else(|| config.tui.theme.clone()),
         config_dir: config_path.parent().map(Path::to_path_buf),
+        config_path: Some(config_path.clone()),
+        home_dir: Some(home_dir.clone()),
+        proto_override: proto_override.is_some(),
         proto: proto_override.unwrap_or(config.tui.graphics_protocol),
+        keymap_override,
+        config_keymap: config.tui.keymap,
         workspace_hint,
         session_hint,
     };
@@ -128,6 +139,14 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     drop(host);
     result?;
     Ok(())
+}
+
+fn parse_keymap_arg(raw: &str) -> Result<TuiKeymapMode, Box<dyn Error>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "default" => Ok(TuiKeymapMode::Default),
+        "vim" => Ok(TuiKeymapMode::Vim),
+        _ => Err(format!("invalid --keymap value '{raw}', expected default or vim").into()),
+    }
 }
 
 fn parse_proto_arg(raw: &str) -> Result<TuiGraphicsProtocol, Box<dyn Error>> {

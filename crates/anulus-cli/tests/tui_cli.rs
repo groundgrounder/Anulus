@@ -299,3 +299,176 @@ fn pty_smoke_enters_alt_screen_without_1003_and_detaches_cleanly() {
     );
     assert!(output.contains("\x1b[?1049l"), "missing alt screen exit");
 }
+
+#[test]
+fn cli_keymap_flag_and_ascii_proto_dump_frame() {
+    let fixture = CliFixture::new();
+    let help = Command::new(BIN).args(["tui", "--help"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--keymap"));
+
+    let bad = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args([
+            "--standalone",
+            "--keymap",
+            "emacs",
+            "--dump-frame",
+            "120x36",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    let vim_dump = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args([
+            "--standalone",
+            "--keymap",
+            "vim",
+            "--proto",
+            "ascii",
+            "--dump-frame",
+            "156x42",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        vim_dump.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&vim_dump.stderr)
+    );
+    let frame = String::from_utf8(vim_dump.stdout).unwrap();
+    assert!(frame.contains("NORMAL"), "{frame}");
+    assert!(frame.contains("Inspector"), "{frame}");
+    assert!(frame.contains("Quick Jump"), "{frame}");
+    assert!(frame.contains("Statistics"), "{frame}");
+    assert!(frame.contains("Settings"), "{frame}");
+    assert_no_box_chars(&frame, "156x42 vim ascii");
+}
+
+#[test]
+fn pty_external_editor_suspends_updates_file_resumes_and_reloads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = CliFixture::new();
+    let sample_file = fixture.home_dir.join("root/sample.txt");
+    fs::write(&sample_file, "INITIAL_BODY\n").unwrap();
+
+    let mock_editor = fixture.home_dir.join("mock_editor.sh");
+    fs::write(
+        &mock_editor,
+        "#!/bin/sh\nTARGET=\"$1\"\nprintf 'EDITED_BY_MOCK\\n' >> \"$TARGET\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&mock_editor).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&mock_editor, perms).unwrap();
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 42,
+            cols: 156,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+
+    let mut cmd = CommandBuilder::new(BIN);
+    cmd.args(["tui"]);
+    cmd.arg(&fixture.config_path);
+    cmd.args(["--standalone", "--proto", "ascii"]);
+    cmd.env("HOME", &fixture.home_dir);
+    cmd.env("ANULUS_DATA_DIR", &fixture.data_dir);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("VISUAL", &mock_editor);
+    cmd.env_remove("EDITOR");
+
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader_thread = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let wait_for = |needle: &[u8], buf: &mut Vec<u8>, timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if buf.windows(needle.len()).any(|w| w == needle) {
+                return true;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => buf.extend_from_slice(&chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        buf.windows(needle.len()).any(|w| w == needle)
+    };
+
+    let mut captured = Vec::new();
+    assert!(
+        wait_for(b"\x1b[?2026l", &mut captured, Duration::from_secs(5)),
+        "timed out waiting for initial frame"
+    );
+
+    // Open Quick Jump (Ctrl+P), filter sample.txt, Enter to open in Inspector.
+    writer.write_all(b"\x10sample.txt\r").unwrap();
+    writer.flush().unwrap();
+    assert!(
+        wait_for(b"INITIAL_BODY", &mut captured, Duration::from_secs(4)),
+        "timed out waiting for sample.txt preview"
+    );
+
+    // Trigger external editor (Ctrl+G).
+    writer.write_all(b"\x07").unwrap();
+    writer.flush().unwrap();
+    assert!(
+        wait_for(b"EDITED_BY_MOCK", &mut captured, Duration::from_secs(5)),
+        "timed out waiting for reloaded EDITED_BY_MOCK content"
+    );
+
+    // Exit cleanly via Ctrl+D.
+    writer.write_all(b"\x04").unwrap();
+    writer.flush().unwrap();
+    let status = child.wait().unwrap();
+    drop(writer);
+    let _ = reader_thread.join();
+
+    assert!(status.success(), "PTY child exited with {status:?}");
+    let disk = fs::read_to_string(&sample_file).unwrap();
+    assert!(disk.contains("EDITED_BY_MOCK"), "file not updated: {disk}");
+
+    // Verify exact ordering: exit alt screen (suspend) -> enter alt screen (resume) -> reloaded text.
+    let output = String::from_utf8_lossy(&captured);
+    let first_exit = output
+        .find("\x1b[?1049l")
+        .expect("missing suspend alt-screen exit");
+    let after_exit = &output[first_exit + "\x1b[?1049l".len()..];
+    let resume_rel = after_exit
+        .find("\x1b[?1049h")
+        .expect("missing resume alt-screen enter after suspend");
+    let after_resume = &after_exit[resume_rel + "\x1b[?1049h".len()..];
+    assert!(
+        after_resume.contains("EDITED_BY_MOCK"),
+        "expected reloaded EDITED_BY_MOCK after resume redraw"
+    );
+}
