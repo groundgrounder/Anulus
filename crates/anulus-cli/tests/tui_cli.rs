@@ -64,6 +64,7 @@ general = [{ engine = "demo" }]
 
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(BIN);
+        cmd.current_dir(env!("CARGO_MANIFEST_DIR"));
         cmd.env("HOME", &self.home_dir)
             .env("ANULUS_DATA_DIR", &self.data_dir)
             .env("LC_ALL", "zh_CN.UTF-8")
@@ -224,18 +225,31 @@ fn dump_frame_discovers_skills_in_target_triple_build_layout() {
     let cwd = layout.join("elsewhere/a/b/c");
     fs::create_dir_all(&cwd).unwrap();
 
-    let out = Command::new(&copied)
-        .current_dir(&cwd)
-        .env("HOME", &fixture.home_dir)
-        .env("ANULUS_DATA_DIR", &fixture.data_dir)
-        .env_remove("ANULUS_SKILLS")
-        .env_remove("XDG_DATA_HOME")
-        .env_remove("ANULUS_CONFIG")
-        .arg("tui")
-        .arg(&fixture.config_path)
-        .args(["--standalone", "--dump-frame", "112x38"])
-        .output()
-        .unwrap();
+    let out = {
+        let mut attempts = 0;
+        loop {
+            match Command::new(&copied)
+                .current_dir(&cwd)
+                .env("HOME", &fixture.home_dir)
+                .env("ANULUS_DATA_DIR", &fixture.data_dir)
+                .env_remove("ANULUS_SKILLS")
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("ANULUS_CONFIG")
+                .arg("tui")
+                .arg(&fixture.config_path)
+                .args(["--standalone", "--dump-frame", "112x38"])
+                .output()
+            {
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 =>
+                {
+                    attempts += 1;
+                    thread::sleep(Duration::from_millis(10));
+                }
+                result => break result.unwrap(),
+            }
+        }
+    };
     assert!(
         out.status.success(),
         "stderr: {}",
