@@ -287,22 +287,34 @@ fn dual_clients_sync_events_approvals_inputs_redaction_detach_and_idle_exit() {
     wait_until("session ready", Duration::from_secs(5), || {
         client_b
             .session_protocol(&session_id)
-            .is_some_and(|state| state.state == SessionState::Ready)
+            .is_some_and(|protocol| {
+                protocol.state == SessionState::Ready
+                    && protocol.capabilities.is_some()
+                    && protocol.engine_session_id.is_some()
+                    && !protocol.controls.models.is_empty()
+            })
     });
 
     let first_update = client_b.overview_if_changed(None).unwrap();
     assert!(
         first_update
             .overview
+            .as_ref()
             .unwrap()
             .sessions
             .iter()
             .any(|row| row.session_id == session_id)
     );
-    let unchanged = client_b
+    let first_unchanged = client_b
         .overview_if_changed(Some(first_update.revision))
         .unwrap();
-    assert!(unchanged.overview.is_none());
+    let second_unchanged = client_b
+        .overview_if_changed(Some(first_update.revision))
+        .unwrap();
+    assert!(first_unchanged.overview.is_none());
+    assert!(second_unchanged.overview.is_none());
+    assert_eq!(first_unchanged.revision, first_update.revision);
+    assert_eq!(second_unchanged.revision, first_update.revision);
 
     let wake_count_a = Arc::new(AtomicUsize::new(0));
     let wake_count_b = Arc::new(AtomicUsize::new(0));

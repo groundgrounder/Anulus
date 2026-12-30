@@ -2105,6 +2105,13 @@ fn handle_agent_event(
             _ => {}
         }
     }
+    let finished_event = match finished_turn {
+        Some(status) => Some((status, event)),
+        None => {
+            view.publish(event);
+            None
+        }
+    };
     if let (Some(recorder), Some((controls, filter))) = (catalog, catalog_update) {
         drop(view);
         let _ = recorder
@@ -2118,9 +2125,23 @@ fn handle_agent_event(
         view = view_mutex.lock().unwrap();
     }
     let mut wake_supervisor_thread = None;
-    if let Some(status) = finished_turn {
-        // Publish Ready only after the interactive turn is durably appended
-        // and its ledger cache entry is invalidated.
+    if let Some((status, event)) = finished_event {
+        let redacted_event = view.redact(event);
+        if let Some(history) = history {
+            let events: Vec<HostSessionEvent> = view
+                .history
+                .iter()
+                .cloned()
+                .chain(std::iter::once(redacted_event.clone()))
+                .collect();
+            let replay = view.replay.clone();
+            let filter = view.output_filter.clone();
+            drop(view);
+            history.flush_turn_transcript(&events, &replay, &filter);
+            view = view_mutex.lock().unwrap();
+        }
+        // Publish Ready only after the interactive turn is durably appended,
+        // its transcript is flushed, and its ledger cache entry is invalidated.
         view.completed_turns = view.completed_turns.saturating_add(1);
         view.last_turn_status = Some(status);
         if !view.closing {
@@ -2129,20 +2150,9 @@ fn handle_agent_event(
         view.active = false;
         view.active_turn = None;
         wake_supervisor_thread = view.supervisor_thread();
+        view.publish_redacted(redacted_event);
     }
-    view.publish(event);
-    let transcript_snapshot = if finished_turn.is_some() && history.is_some() {
-        let events: Vec<HostSessionEvent> = view.history.iter().cloned().collect();
-        let replay = view.replay.clone();
-        let filter = view.output_filter.clone();
-        Some((events, replay, filter))
-    } else {
-        None
-    };
     drop(view);
-    if let (Some(history), Some((events, replay, filter))) = (history, transcript_snapshot) {
-        history.flush_turn_transcript(&events, &replay, &filter);
-    }
     if let Some(thread) = wake_supervisor_thread {
         thread.unpark();
     }
@@ -2231,14 +2241,14 @@ fn run_session(
             let mut view = view.lock().unwrap();
             if !view.closing {
                 let state = handle.state();
-                // The runtime flips to Ready just before emitting TurnFinished.
-                // A turn still active here has not had its interactive ledger
-                // append drained yet, so do not expose Ready ahead of it.
-                if !(active.is_some() && state == SessionState::Ready) {
-                    if state == SessionState::Ready {
-                        view.ever_ready = true;
-                    }
+                // The runtime flips to Ready before emitting Ready/TurnFinished.
+                // Expose Ready only after the Ready event has been drained, and
+                // only when a still-active turn has finished its interactive
+                // ledger append and transcript flush.
+                if state != SessionState::Ready {
                     view.state = state;
+                } else if active.is_none() && view.ever_ready {
+                    view.state = SessionState::Ready;
                 }
             }
         }
