@@ -29490,9 +29490,12 @@ general = [{{ engine = "live" }}]
                 color: libadwaita::ColorScheme::Default,
             },
         );
+        window.widget.present();
         wait_until(|| {
             pump_gtk_for(std::time::Duration::from_millis(20));
-            window.test_overview().is_some() && !window.test_is_refreshing()
+            window.widget.is_mapped()
+                && window.test_overview().is_some()
+                && !window.test_is_refreshing()
         });
         let attached = Rc::new(std::cell::Cell::new(false));
         window.worker.call(

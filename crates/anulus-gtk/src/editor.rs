@@ -1225,7 +1225,13 @@ impl Editor {
             }
         ));
         *self.active_context_popover.borrow_mut() = Some(popover.clone());
-        popover.popup();
+        if anchor
+            .native()
+            .and_then(|native| native.surface())
+            .is_some()
+        {
+            popover.popup();
+        }
     }
 
     pub fn copy_relative_path(&self, path: &Path) -> String {

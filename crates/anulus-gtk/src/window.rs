@@ -2380,7 +2380,13 @@ impl Window {
         ));
         *self.active_session_context_session.borrow_mut() = Some(target_session_id);
         *self.active_session_context_popover.borrow_mut() = Some(popover.clone());
-        popover.popup();
+        if anchor
+            .native()
+            .and_then(|native| native.surface())
+            .is_some()
+        {
+            popover.popup();
+        }
     }
 
     fn has_live_session_context_popover_for(&self, overview: &HostOverview) -> bool {
@@ -2606,7 +2612,13 @@ impl Window {
         ));
         *self.active_history_workspace.borrow_mut() = Some(workspace_id.to_owned());
         *self.active_history_popover.borrow_mut() = Some(popover.clone());
-        popover.popup();
+        if anchor
+            .native()
+            .and_then(|native| native.surface())
+            .is_some()
+        {
+            popover.popup();
+        }
     }
 
     fn activate_history_entry(self: &Rc<Self>, entry: SessionHistoryEntry) {
