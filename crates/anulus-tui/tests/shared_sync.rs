@@ -355,6 +355,15 @@ fn shared_daemon_bidirectional_sync_approval_form_paste_and_detach() {
 
     // Subscribe on Client A to observe TUI-initiated resolutions syncing back.
     let (_init_a, rx_a) = client_a.subscribe_session_events(&session_id).unwrap();
+    // Streamed text may arrive split across several TextDelta events.
+    let mut rx_a_text = String::new();
+    let drain_rx_a = |buffer: &mut String| {
+        while let Ok(ev) = rx_a.try_recv() {
+            if let HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. }) = ev {
+                buffer.push_str(&text);
+            }
+        }
+    };
     client_a
         .submit_turn(&session_id, "HELLO_FROM_DESKTOP".into())
         .unwrap();
@@ -396,17 +405,8 @@ fn shared_daemon_bidirectional_sync_approval_form_paste_and_detach() {
         KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
     ));
     wait_until("approval resolution syncs to desktop", || {
-        let mut saw = false;
-        while let Ok(ev) = rx_a.try_recv() {
-            if matches!(
-                ev,
-                HostSessionEvent::Agent(AgentEvent::TextDelta { ref text, .. })
-                    if text.contains("approval=allow_once")
-            ) {
-                saw = true;
-            }
-        }
-        saw
+        drain_rx_a(&mut rx_a_text);
+        rx_a_text.contains("approval=allow_once")
     });
 
     // 2. Desktop triggers multi-question form -> TUI enforces blank optional second confirm.
@@ -456,17 +456,8 @@ fn shared_daemon_bidirectional_sync_approval_form_paste_and_detach() {
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
     );
     wait_until("form response syncs to desktop", || {
-        let mut saw = false;
-        while let Ok(ev) = rx_a.try_recv() {
-            if matches!(
-                ev,
-                HostSessionEvent::Agent(AgentEvent::TextDelta { ref text, .. })
-                    if text.contains(r#"form={"env": "dev"}"#)
-            ) {
-                saw = true;
-            }
-        }
-        saw
+        drain_rx_a(&mut rx_a_text);
+        rx_a_text.contains(r#"form={"env": "dev"}"#)
     });
 
     // 3. Multi-line burst paste (>= 4 lines) folds and submits verbatim.
@@ -528,17 +519,8 @@ fn shared_daemon_bidirectional_sync_approval_form_paste_and_detach() {
         .submit_turn(&session_id, "STILL_ALIVE".into())
         .unwrap();
     wait_until("client A keeps running after TUI detach", || {
-        let mut alive = false;
-        while let Ok(ev) = rx_a.try_recv() {
-            if matches!(
-                ev,
-                HostSessionEvent::Agent(AgentEvent::TextDelta { ref text, .. })
-                    if text.contains("ECHO:STILL_ALIVE")
-            ) {
-                alive = true;
-            }
-        }
-        alive
+        drain_rx_a(&mut rx_a_text);
+        rx_a_text.contains("ECHO:STILL_ALIVE")
     });
 }
 
