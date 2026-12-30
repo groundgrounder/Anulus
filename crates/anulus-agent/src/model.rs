@@ -4,13 +4,13 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Adapter {
     Acp,
     Codex,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum HomeMode {
     Native,
 }
@@ -23,7 +23,7 @@ pub enum AccessScope {
     ReadOnly,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     #[default]
@@ -106,10 +106,14 @@ impl SessionConfig {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct EngineSessionId(pub String);
 
-#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct ModelId(pub String);
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -169,7 +173,7 @@ pub struct SubagentInfo {
     pub agent_status: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum PlanEntryStatus {
     Pending,
     InProgress,
@@ -178,35 +182,41 @@ pub enum PlanEntryStatus {
     Failed,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PlanEntry {
     pub content: String,
     pub status: PlanEntryStatus,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct TurnId(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct ItemId(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct ApprovalId(pub u64);
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelProvenance {
     pub session_confirmed: Option<ModelId>,
     pub turn_confirmed: Option<ModelId>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SessionIdentity {
     pub adapter: Adapter,
     pub engine_session_id: EngineSessionId,
     pub model: ModelProvenance,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Capabilities {
     pub load_session: bool,
     pub resume_session: bool,
@@ -218,14 +228,14 @@ pub struct Capabilities {
     pub read_only: bool,
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentServerInfo {
     pub name: Option<String>,
     pub version: Option<String>,
     pub title: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeOutcome {
     pub adapter: Adapter,
     pub server: AgentServerInfo,
@@ -233,7 +243,7 @@ pub struct ProbeOutcome {
     pub auth_methods: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
     Starting,
@@ -262,28 +272,28 @@ impl From<&str> for TurnInput {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum TurnStatus {
     Completed,
     Cancelled,
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UsageScope {
     Turn,
     Session,
     Unspecified,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReportedCost {
     pub amount: f64,
     pub currency: String,
     pub scope: UsageScope,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TurnUsage {
     pub input: Option<u64>,
     pub output: Option<u64>,
@@ -325,10 +335,10 @@ impl TurnUsage {
 }
 
 /// The JSON payload of a structured tool result, independent of a JSON library.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StructuredContent(pub String);
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ToolUpdate {
     pub turn: TurnId,
     pub item: ItemId,
@@ -340,7 +350,7 @@ pub struct ToolUpdate {
     pub subagent: Option<SubagentInfo>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ApprovalOptionKind {
     AllowOnce,
     AllowAlways,
@@ -348,13 +358,13 @@ pub enum ApprovalOptionKind {
     RejectAlways,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalOption {
     pub kind: ApprovalOptionKind,
     pub label: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ApprovalRequest {
     pub id: ApprovalId,
     pub turn: TurnId,
@@ -363,7 +373,7 @@ pub struct ApprovalRequest {
     pub options: Vec<ApprovalOption>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ApprovalDecision {
     AllowOnce,
     AllowAlways,
@@ -371,7 +381,7 @@ pub enum ApprovalDecision {
     Select(usize),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ApprovalDisposition {
     Allowed,
     Denied,
@@ -379,10 +389,12 @@ pub enum ApprovalDisposition {
     Expired,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct UserInputId(pub u64);
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UserInputFieldKind {
     SingleSelect,
     MultiSelect,
@@ -392,14 +404,14 @@ pub enum UserInputFieldKind {
     Number,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UserInputOption {
     pub value: String,
     pub label: String,
     pub description: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UserInputField {
     pub id: String,
     pub header: Option<String>,
@@ -416,7 +428,7 @@ pub struct UserInputField {
     pub max_items: Option<usize>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UserInputRequest {
     pub id: UserInputId,
     pub turn: TurnId,
@@ -425,7 +437,7 @@ pub struct UserInputRequest {
     pub fields: Vec<UserInputField>,
 }
 
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UserInputAnswer {
     pub field_id: String,
     pub values: Vec<String>,
@@ -438,20 +450,20 @@ impl std::fmt::Debug for UserInputAnswer {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UserInputResponse {
     Submit(Vec<UserInputAnswer>),
     Decline,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum UserInputDisposition {
     Submitted,
     Declined,
     Cancelled,
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExitOutcome {
     pub code: Option<i32>,
     pub signal: Option<i32>,
@@ -459,7 +471,7 @@ pub struct ExitOutcome {
     pub group_reaped: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AgentEvent {
     Ready {
         identity: SessionIdentity,
@@ -509,7 +521,7 @@ pub enum AgentEvent {
     Exited(ExitOutcome),
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ErrorCode {
     UnsupportedCapability,
     InvalidFrame,
@@ -525,12 +537,82 @@ pub enum ErrorCode {
     QueueFull,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize)]
 pub struct RuntimeError {
     pub code: ErrorCode,
     pub stage: &'static str,
     pub protocol_code: Option<i64>,
     pub detail: Option<String>,
+}
+
+impl<'de> serde::Deserialize<'de> for RuntimeError {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        struct RawRuntimeError {
+            code: ErrorCode,
+            stage: String,
+            protocol_code: Option<i64>,
+            detail: Option<String>,
+        }
+        let raw = RawRuntimeError::deserialize(deserializer)?;
+        let stage = match raw.stage.as_str() {
+            "user_input" => "user_input",
+            "session_environment" => "session_environment",
+            "session_history" => "session_history",
+            "write" => "write",
+            "frame" => "frame",
+            "frame_size" => "frame_size",
+            "mcp" => "mcp",
+            "protocol_text" => "protocol_text",
+            "resume_id" => "resume_id",
+            "session_worker" => "session_worker",
+            "command" => "command",
+            "auth_required" => "auth_required",
+            "events" => "events",
+            "submit" => "submit",
+            "prompt" => "prompt",
+            "cancel_turn" => "cancel_turn",
+            "approval_option" => "approval_option",
+            "approval_history" => "approval_history",
+            "text" => "text",
+            "items" => "items",
+            "decision" => "decision",
+            "process" => "process",
+            "initialize" => "initialize",
+            "session/new" => "session/new",
+            "session/load" => "session/load",
+            "session/resume" => "session/resume",
+            "session/prompt" => "session/prompt",
+            "session/cancel" => "session/cancel",
+            "session/close" => "session/close",
+            "session/set_model" => "session/set_model",
+            "session/set_config_option" => "session/set_config_option",
+            "session/set_mode" => "session/set_mode",
+            "thread/start" => "thread/start",
+            "thread/resume" => "thread/resume",
+            "turn/start" => "turn/start",
+            "turn/interrupt" => "turn/interrupt",
+            "model" => "model",
+            "thought_level" => "thought_level",
+            "permission_mode" => "permission_mode",
+            "handshake" => "handshake",
+            "opening" => "opening",
+            "first_response" => "first_response",
+            "turn" => "turn",
+            "turn_idle" => "turn_idle",
+            "cancel" => "cancel",
+            _ => "remote",
+        };
+        Ok(Self {
+            code: raw.code,
+            stage,
+            protocol_code: raw.protocol_code,
+            detail: raw.detail,
+        })
+    }
 }
 
 impl RuntimeError {

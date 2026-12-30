@@ -40,7 +40,7 @@ impl EngineAdapter {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 pub struct Observability {
     pub model: Option<String>,
     pub engine_session_id: Option<String>,

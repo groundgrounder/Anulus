@@ -11,7 +11,7 @@ use anulus_agent::{
     RuntimeError, SessionConfig, SessionControls, SessionHandle, SessionState, TurnId, TurnInput,
     TurnStatus, TurnUsage, UsageScope, UserInputId, UserInputRequest, UserInputResponse,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     ffi::{OsStr, OsString},
     fs::File,
@@ -87,13 +87,13 @@ pub(super) fn sweep_orphan_job_temp_dirs(root: &Path) {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionExit {
     pub exit_code: Option<i32>,
     pub signal: Option<i32>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnOrigin {
     User,
@@ -102,13 +102,13 @@ pub enum TurnOrigin {
     Reply,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct QueuedUserTurn {
     pub id: u64,
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[allow(clippy::large_enum_variant)]
 pub enum HostSessionEvent {
     QueueUpdated(Vec<QueuedUserTurn>),
@@ -120,7 +120,7 @@ pub enum HostSessionEvent {
     Agent(AgentEvent),
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ProtocolSessionOverview {
     pub protocol: ProtocolKind,
     pub state: SessionState,
@@ -1245,6 +1245,26 @@ impl InteractiveTurnRecorder {
 }
 
 impl HistorySession {
+    fn flush_turn_transcript(
+        &self,
+        events: &[HostSessionEvent],
+        replay: &[ReplayedEntry],
+        filter: &RuntimeOutputFilter,
+    ) {
+        let submitted_count = crate::session_history::count_submitted_turns(events);
+        if submitted_count == 0 {
+            return;
+        }
+        let existing_turns = self.store.transcript_turn_count(&self.id).ok().flatten();
+        if existing_turns.is_some_and(|count| count >= submitted_count) {
+            return;
+        }
+        if let Some(json) = crate::session_history::encode_session_transcript(events, replay, true)
+        {
+            let _ = self.store.save_transcript_bounded(&self.id, &json, filter);
+        }
+    }
+
     fn record(&self, event: &HostSessionEvent, observed_model: Option<String>) -> Result<()> {
         match event {
             HostSessionEvent::Agent(AgentEvent::Ready { identity, .. }) => self.store.ready(
@@ -2111,7 +2131,18 @@ fn handle_agent_event(
         wake_supervisor_thread = view.supervisor_thread();
     }
     view.publish(event);
+    let transcript_snapshot = if finished_turn.is_some() && history.is_some() {
+        let events: Vec<HostSessionEvent> = view.history.iter().cloned().collect();
+        let replay = view.replay.clone();
+        let filter = view.output_filter.clone();
+        Some((events, replay, filter))
+    } else {
+        None
+    };
     drop(view);
+    if let (Some(history), Some((events, replay, filter))) = (history, transcript_snapshot) {
+        history.flush_turn_transcript(&events, &replay, &filter);
+    }
     if let Some(thread) = wake_supervisor_thread {
         thread.unpark();
     }

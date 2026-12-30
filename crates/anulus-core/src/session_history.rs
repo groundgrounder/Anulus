@@ -381,7 +381,8 @@ impl HistoryStore {
         if filtered.len() > MAX_TRANSCRIPT {
             return Err(HostError::invalid("transcript exceeds 8 MiB"));
         }
-        self.write_transcript(id, &filtered, version)
+        let incoming_turns = json_v1_turn_count(&filtered);
+        self.write_transcript(id, &filtered, version, incoming_turns)
     }
 
     pub(crate) fn save_transcript_bounded(
@@ -395,16 +396,44 @@ impl HistoryStore {
         }
         let version = self.next_version.fetch_add(1, Ordering::Relaxed) + 1;
         let filtered = filter.scrub_json(json)?;
+        let incoming_turns = json_v1_turn_count(&filtered);
+        if let Some(incoming) = incoming_turns
+            && self.is_transcript_regression(id, incoming)?
+        {
+            return Ok(false);
+        }
         let (transcript, truncated) = trim_transcript_json(&filtered, MAX_TRANSCRIPT)?;
-        self.write_transcript(id, &transcript, version)?;
+        self.write_transcript(id, &transcript, version, incoming_turns)?;
         Ok(truncated)
     }
 
-    fn write_transcript(&self, id: &str, json: &str, version: u64) -> Result<()> {
+    fn is_transcript_regression(&self, id: &str, incoming_turns: usize) -> Result<bool> {
+        let directory = self.directory(id)?;
+        let records = self.records.lock().unwrap();
+        let record = records.get(id).ok_or_else(unknown)?;
+        Ok(record.entry.has_transcript
+            && read_transcript_turn_count(&directory)
+                .is_some_and(|disk_turns| disk_turns != usize::MAX && incoming_turns < disk_turns))
+    }
+
+    fn write_transcript(
+        &self,
+        id: &str,
+        json: &str,
+        version: u64,
+        incoming_turns: Option<usize>,
+    ) -> Result<()> {
         let directory = self.directory(id)?;
         let mut records = self.records.lock().unwrap();
         let record = records.get_mut(id).ok_or_else(unknown)?;
         if version <= record.transcript_version {
+            return Ok(());
+        }
+        if let Some(incoming) = incoming_turns
+            && record.entry.has_transcript
+            && read_transcript_turn_count(&directory)
+                .is_some_and(|disk_turns| disk_turns != usize::MAX && incoming < disk_turns)
+        {
             return Ok(());
         }
         atomic_write(&directory.join("transcript.json"), json.as_bytes())?;
@@ -428,25 +457,7 @@ impl HistoryStore {
         let Some(raw) = self.load_transcript(id)? else {
             return Ok(None);
         };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return Ok(Some(usize::MAX));
-        };
-        if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(FORMAT)) {
-            return Ok(Some(usize::MAX));
-        }
-        let Some(entries) = value.get("entries").and_then(serde_json::Value::as_array) else {
-            return Ok(Some(usize::MAX));
-        };
-        let count = entries
-            .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.get("kind").and_then(serde_json::Value::as_str),
-                    Some("user" | "governance")
-                )
-            })
-            .count();
-        Ok(Some(count))
+        Ok(Some(json_v1_turn_count(&raw).unwrap_or(usize::MAX)))
     }
 
     fn update(
@@ -574,6 +585,30 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         .persist(path)
         .map_err(|error| operation(error.error))?;
     Ok(())
+}
+
+fn json_v1_turn_count(raw: &str) -> Option<usize> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(FORMAT)) {
+        return None;
+    }
+    let entries = value.get("entries").and_then(serde_json::Value::as_array)?;
+    Some(
+        entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.get("kind").and_then(serde_json::Value::as_str),
+                    Some("user" | "governance")
+                )
+            })
+            .count(),
+    )
+}
+
+fn read_transcript_turn_count(directory: &Path) -> Option<usize> {
+    let raw = read_regular(&directory.join("transcript.json"), MAX_TRANSCRIPT).ok()?;
+    Some(json_v1_turn_count(&raw).unwrap_or(usize::MAX))
 }
 
 pub(crate) fn count_submitted_turns(history: &[crate::HostSessionEvent]) -> usize {
@@ -1270,7 +1305,7 @@ mod tests {
         std::thread::scope(|scope| {
             scope.spawn(|| {
                 barrier.wait();
-                store.write_transcript("one", "[1]", older).unwrap();
+                store.write_transcript("one", "[1]", older, None).unwrap();
             });
             store
                 .save_transcript("one", "[2]", &RuntimeOutputFilter::default())
@@ -1280,6 +1315,80 @@ mod tests {
         assert_eq!(
             store.load_transcript("one").unwrap().as_deref(),
             Some("[2]")
+        );
+    }
+
+    #[test]
+    fn monotonic_v1_guard_rejects_fewer_turns_without_overwriting_newer_disk_snapshot() {
+        use serde_json::json;
+        let root = tempfile::tempdir().unwrap();
+        let store = HistoryStore::open(root.path().into()).unwrap();
+        store
+            .start(entry("mono", "first", ProtocolKind::Acp), false)
+            .unwrap();
+        let filter = RuntimeOutputFilter::default();
+
+        let two_turns = json!({
+            "version": 1,
+            "entries": [
+                {"kind": "user", "text": "first"},
+                {"kind": "assistant", "text": "reply 1", "thoughts": [], "tools": [], "approvals": [], "status": "completed"},
+                {"kind": "governance", "origin": "reply", "text": "second"},
+                {"kind": "assistant", "text": "reply 2", "thoughts": [], "tools": [], "approvals": [], "status": "completed"}
+            ]
+        })
+        .to_string();
+        let one_turn = json!({
+            "version": 1,
+            "entries": [
+                {"kind": "user", "text": "stale"},
+                {"kind": "assistant", "text": "stale reply", "thoughts": [], "tools": [], "approvals": [], "status": "completed"}
+            ]
+        })
+        .to_string();
+        let three_turns = json!({
+            "version": 1,
+            "entries": [
+                {"kind": "user", "text": "first"},
+                {"kind": "user", "text": "second"},
+                {"kind": "user", "text": "third"}
+            ]
+        })
+        .to_string();
+
+        assert!(
+            !store
+                .save_transcript_bounded("mono", &two_turns, &filter)
+                .unwrap()
+        );
+        assert_eq!(store.transcript_turn_count("mono").unwrap(), Some(2));
+
+        // Both save_transcript and save_transcript_bounded ignore strictly older snapshots.
+        store.save_transcript("mono", &one_turn, &filter).unwrap();
+        assert_eq!(
+            store.load_transcript("mono").unwrap().as_deref(),
+            Some(two_turns.as_str())
+        );
+        assert!(
+            !store
+                .save_transcript_bounded("mono", &one_turn, &filter)
+                .unwrap()
+        );
+        assert_eq!(
+            store.load_transcript("mono").unwrap().as_deref(),
+            Some(two_turns.as_str())
+        );
+
+        // Advancing forward still succeeds.
+        assert!(
+            !store
+                .save_transcript_bounded("mono", &three_turns, &filter)
+                .unwrap()
+        );
+        assert_eq!(store.transcript_turn_count("mono").unwrap(), Some(3));
+        assert_eq!(
+            store.load_transcript("mono").unwrap().as_deref(),
+            Some(three_turns.as_str())
         );
     }
 
