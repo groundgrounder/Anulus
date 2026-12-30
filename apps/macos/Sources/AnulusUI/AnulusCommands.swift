@@ -289,7 +289,7 @@ public final class AnulusAppDelegate: NSObject, NSApplicationDelegate {
                 return trimmed
             }
         }
-        return "0.4.1"
+        return "0.4.2"
     }
 
     public func showAboutPanel() {
