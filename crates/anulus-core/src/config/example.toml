@@ -67,3 +67,16 @@ family = "family-a"
 # engines = ["engine-a"]
 # [[proxy.rules]]
 # models = ["family-a-pro*"]
+
+# Optional shared host daemon settings (enabled by default for desktop + TUI sync).
+# [host]
+# shared_daemon = true
+# idle_timeout_sec = 30
+# on_ui_close = "detach" # or "auto_stop"
+
+# Optional terminal UI defaults.
+# [tui]
+# language = "en" # or "zh"
+# theme = "catppuccin_mocha"
+# keymap = "default" # or "vim"
+# graphics_protocol = "auto" # "kitty_unicode" or "ascii"

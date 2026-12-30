@@ -1,8 +1,12 @@
 use anulus_core::{
     BriefVersion, EngineAdapter, ProtocolKind, ProtocolPermissionMode,
-    config::{Config, EXAMPLE_TOML, HomeMode},
+    config::{
+        Config, EXAMPLE_TOML, HomeMode, HostDaemonConfig, HostUiClosePolicy, TuiConfig,
+        TuiGraphicsProtocol, TuiKeymapMode, TuiLanguage, resolve_default_config_path,
+        resolve_default_data_dir,
+    },
 };
-use std::{fs, os::unix::fs::symlink};
+use std::{ffi::OsStr, fs, os::unix::fs::symlink, path::Path};
 
 #[test]
 fn parses_optional_positive_turn_timeouts() {
@@ -769,4 +773,235 @@ code = "{exact_280}"
     let cleared_doc: toml::Table = fs::read_to_string(&path).unwrap().parse().unwrap();
     assert!(!cleared_doc.contains_key("profile_descriptions"));
     assert!(clean_host.configured_profile_descriptions().is_empty());
+}
+
+#[test]
+fn parses_host_and_tui_defaults_and_rejects_invalid_values() {
+    let root = tempfile::tempdir().unwrap();
+    let parse = |source: &str| Config::parse(source, root.path(), root.path());
+    let defaults = parse(EXAMPLE_TOML).unwrap();
+    assert_eq!(defaults.host, HostDaemonConfig::default());
+    assert!(defaults.host.shared_daemon);
+    assert_eq!(defaults.host.idle_timeout_sec, 30);
+    assert_eq!(defaults.host.on_ui_close, HostUiClosePolicy::Detach);
+    assert_eq!(defaults.tui, TuiConfig::default());
+    assert_eq!(defaults.tui.language, TuiLanguage::En);
+    assert_eq!(defaults.tui.theme, "catppuccin_mocha");
+    assert_eq!(defaults.tui.keymap, TuiKeymapMode::Default);
+    assert_eq!(defaults.tui.graphics_protocol, TuiGraphicsProtocol::Auto);
+
+    let custom = format!(
+        r#"
+{EXAMPLE_TOML}
+
+[host]
+shared_daemon = false
+idle_timeout_sec = 120
+on_ui_close = "auto_stop"
+
+[tui]
+language = "zh-hans"
+theme = "nord"
+keymap = "vim"
+graphics_protocol = "kitty_unicode"
+"#
+    );
+    let parsed = parse(&custom).unwrap();
+    assert!(!parsed.host.shared_daemon);
+    assert_eq!(parsed.host.idle_timeout_sec, 120);
+    assert_eq!(parsed.host.on_ui_close, HostUiClosePolicy::AutoStop);
+    assert_eq!(parsed.tui.language, TuiLanguage::Zh);
+    assert_eq!(
+        serde_json::to_string(&parsed.tui.language).unwrap(),
+        "\"zh\""
+    );
+    assert_eq!(parsed.tui.theme, "nord");
+    assert_eq!(parsed.tui.keymap, TuiKeymapMode::Vim);
+    assert_eq!(
+        parsed.tui.graphics_protocol,
+        TuiGraphicsProtocol::KittyUnicode
+    );
+
+    for (alias, expected) in [
+        ("en", TuiLanguage::En),
+        ("en-us", TuiLanguage::En),
+        ("EN_US", TuiLanguage::En),
+        ("zh", TuiLanguage::Zh),
+        ("zh-cn", TuiLanguage::Zh),
+        ("ZH-HANS", TuiLanguage::Zh),
+    ] {
+        let src = format!("{EXAMPLE_TOML}\n[tui]\nlanguage = \"{alias}\"\n");
+        assert_eq!(parse(&src).unwrap().tui.language, expected);
+    }
+
+    for invalid in [
+        format!("{EXAMPLE_TOML}\n[host]\nidle_timeout_sec = 0\n"),
+        format!("{EXAMPLE_TOML}\n[host]\nidle_timeout_sec = 86401\n"),
+        format!("{EXAMPLE_TOML}\n[host]\nunknown_key = true\n"),
+        format!("{EXAMPLE_TOML}\n[tui]\nunknown_key = true\n"),
+        format!("{EXAMPLE_TOML}\n[tui]\ntheme = \"   \"\n"),
+        format!("{EXAMPLE_TOML}\n[tui]\ntheme = \"bad\\ntheme\"\n"),
+        format!("{EXAMPLE_TOML}\n[tui]\nlanguage = \"fr\"\n"),
+    ] {
+        assert!(parse(&invalid).is_err(), "expected error for: {invalid}");
+    }
+}
+
+#[test]
+fn desktop_full_save_preserves_host_and_tui_tables_and_dedicated_saves_preserve_rest() {
+    use anulus_core::{AnulusHost, orchestrator::HostOptions, routing::ProfileDescriptions};
+
+    let root = tempfile::tempdir().unwrap();
+    let ws = root.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let path = root.path().join("config.toml");
+    let source = r#"
+[level1]
+id = "root"
+path = "ws"
+
+[engines.engine-a]
+program = "engine-a"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "engine-a" }]
+
+[host]
+shared_daemon = false
+idle_timeout_sec = 90
+on_ui_close = "auto_stop"
+
+[tui]
+language = "zh-cn"
+theme = "tokyonight"
+keymap = "vim"
+graphics_protocol = "ascii"
+"#;
+    fs::write(&path, source).unwrap();
+
+    let loaded = Config::load(&path, root.path()).unwrap();
+    let host = AnulusHost::new(
+        loaded,
+        HostOptions::new(
+            "offline",
+            root.path().join("anulus"),
+            root.path().join("skills"),
+        ),
+    )
+    .unwrap();
+    let mut settings = host.runtime_settings();
+    settings.confirm_before_dispatch = true;
+    host.update_full_settings_with_descriptions(
+        settings,
+        host.configured_workspaces(),
+        host.configured_engines(),
+        host.configured_profiles(),
+        ProfileDescriptions::new(),
+        &path,
+    )
+    .unwrap();
+
+    let after_full = Config::load(&path, root.path()).unwrap();
+    assert!(after_full.confirm_before_dispatch);
+    assert!(!after_full.host.shared_daemon);
+    assert_eq!(after_full.host.idle_timeout_sec, 90);
+    assert_eq!(after_full.host.on_ui_close, HostUiClosePolicy::AutoStop);
+    assert_eq!(after_full.tui.language, TuiLanguage::Zh);
+    assert_eq!(after_full.tui.theme, "tokyonight");
+    assert_eq!(after_full.tui.keymap, TuiKeymapMode::Vim);
+    assert_eq!(after_full.tui.graphics_protocol, TuiGraphicsProtocol::Ascii);
+
+    let updated_tui = TuiConfig {
+        language: TuiLanguage::En,
+        theme: "catppuccin_mocha".into(),
+        keymap: TuiKeymapMode::Default,
+        graphics_protocol: TuiGraphicsProtocol::KittyUnicode,
+    };
+    let after_tui = after_full
+        .save_tui_settings(updated_tui.clone(), &path)
+        .unwrap();
+    assert_eq!(after_tui.tui, updated_tui);
+    assert_eq!(after_tui.host, after_full.host);
+    assert!(after_tui.confirm_before_dispatch);
+
+    let updated_host = HostDaemonConfig {
+        shared_daemon: true,
+        idle_timeout_sec: 45,
+        on_ui_close: HostUiClosePolicy::Detach,
+    };
+    let after_host = after_tui
+        .save_host_daemon_settings(updated_host.clone(), &path)
+        .unwrap();
+    assert_eq!(after_host.host, updated_host);
+    assert_eq!(after_host.tui, updated_tui);
+    assert!(after_host.confirm_before_dispatch);
+
+    let reloaded = Config::load(&path, root.path()).unwrap();
+    assert_eq!(reloaded.host, updated_host);
+    assert_eq!(reloaded.tui, updated_tui);
+    assert!(reloaded.confirm_before_dispatch);
+}
+
+#[test]
+fn resolves_default_config_and_data_paths_with_expected_precedence() {
+    let home = Path::new("/tmp/anulus-home");
+    assert_eq!(
+        resolve_default_config_path(
+            Some(Path::new("~/cli.toml")),
+            Some(OsStr::new("~/env.toml")),
+            Some(OsStr::new("/tmp/xdg-config")),
+            home,
+        ),
+        home.join("cli.toml")
+    );
+    assert_eq!(
+        resolve_default_config_path(
+            Some(Path::new("   ")),
+            Some(OsStr::new("~/env.toml")),
+            Some(OsStr::new("/tmp/xdg-config")),
+            home,
+        ),
+        home.join("env.toml")
+    );
+    assert_eq!(
+        resolve_default_config_path(
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("~/xdg-cfg")),
+            home,
+        ),
+        home.join("xdg-cfg/anulus/config.toml")
+    );
+    assert_eq!(
+        resolve_default_config_path(None, None, None, home),
+        home.join(".config/anulus/config.toml")
+    );
+
+    assert_eq!(
+        resolve_default_data_dir(
+            Some(OsStr::new("~/custom-data")),
+            Some(OsStr::new("/tmp/xdg-data")),
+            home,
+        ),
+        home.join("custom-data")
+    );
+    let expected_default = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Anulus")
+    } else {
+        Path::new("/tmp/xdg-data/anulus").to_path_buf()
+    };
+    assert_eq!(
+        resolve_default_data_dir(None, Some(OsStr::new("/tmp/xdg-data")), home),
+        expected_default
+    );
+    let expected_home_fallback = if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Anulus")
+    } else {
+        home.join(".local/share/anulus")
+    };
+    assert_eq!(
+        resolve_default_data_dir(Some(OsStr::new("  ")), None, home),
+        expected_home_fallback
+    );
 }

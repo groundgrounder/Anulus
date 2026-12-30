@@ -27,6 +27,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::OsStr,
     fs,
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
@@ -69,6 +70,115 @@ pub enum HomeMode {
     Native,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostUiClosePolicy {
+    #[default]
+    Detach,
+    AutoStop,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostDaemonConfig {
+    pub shared_daemon: bool,
+    pub idle_timeout_sec: u64,
+    pub on_ui_close: HostUiClosePolicy,
+}
+
+impl Default for HostDaemonConfig {
+    fn default() -> Self {
+        Self {
+            shared_daemon: true,
+            idle_timeout_sec: 30,
+            on_ui_close: HostUiClosePolicy::Detach,
+        }
+    }
+}
+
+impl HostDaemonConfig {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if !(1..=86_400).contains(&self.idle_timeout_sec) {
+            return Err(ConfigError::Invalid(
+                "host.idle_timeout_sec must be between 1 and 86400".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuiLanguage {
+    #[default]
+    En,
+    Zh,
+}
+
+impl<'de> Deserialize<'de> for TuiLanguage {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "en" | "en-us" | "en_us" => Ok(Self::En),
+            "zh" | "zh-hans" | "zh-cn" | "zh_hans" | "zh_cn" => Ok(Self::Zh),
+            _ => Err(serde::de::Error::custom(format!(
+                "invalid tui.language {raw:?}: expected \"en\" or \"zh\""
+            ))),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuiKeymapMode {
+    #[default]
+    Default,
+    Vim,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TuiGraphicsProtocol {
+    #[default]
+    Auto,
+    KittyUnicode,
+    Ascii,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TuiConfig {
+    pub language: TuiLanguage,
+    pub theme: String,
+    pub keymap: TuiKeymapMode,
+    pub graphics_protocol: TuiGraphicsProtocol,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            language: TuiLanguage::En,
+            theme: "catppuccin_mocha".into(),
+            keymap: TuiKeymapMode::Default,
+            graphics_protocol: TuiGraphicsProtocol::Auto,
+        }
+    }
+}
+
+impl TuiConfig {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if self.theme.trim().is_empty() || self.theme.chars().any(char::is_control) {
+            return Err(ConfigError::Invalid(
+                "tui.theme must be nonblank and contain no control characters".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug)]
 pub struct Config {
     pub level1: Workspace,
@@ -79,6 +189,8 @@ pub struct Config {
     pub profile_descriptions: ProfileDescriptions,
     pub family_rules: Vec<FamilyRule>,
     pub proxy: ProxyConfig,
+    pub host: HostDaemonConfig,
+    pub tui: TuiConfig,
     pub home_mode: HomeMode,
     pub confirm_before_dispatch: bool,
     pub skip_auto_verify: bool,
@@ -90,6 +202,7 @@ pub struct Config {
     pub turn_timeout_sec: Option<u64>,
     pub paths: PathTemplates,
     pub evidence_dir_template: String,
+    base_dir: PathBuf,
     home_dir: PathBuf,
     evidence_root: Option<PathBuf>,
     workspaces: WorkspacesConfig,
@@ -106,13 +219,15 @@ struct RawConfig {
     profile_descriptions: ProfileDescriptions,
     family_rules: Vec<FamilyRule>,
     proxy: ProxyConfig,
+    host: HostDaemonConfig,
+    tui: TuiConfig,
     home_mode: HomeMode,
     confirm_before_dispatch: bool,
     skip_auto_verify: bool,
     external_editor: Option<Vec<String>>,
     interactive_retry_limit: u32,
     handoff_retry_limit: u32,
-    #[serde(default, rename = "trial_min_samples")]
+    #[serde(default, skip_serializing, rename = "trial_min_samples")]
     _legacy_trial_min_samples: Option<usize>,
     first_response_timeout_sec: Option<u64>,
     turn_idle_timeout_sec: Option<u64>,
@@ -133,6 +248,8 @@ impl Default for RawConfig {
             profile_descriptions: BTreeMap::new(),
             family_rules: Vec::new(),
             proxy: ProxyConfig::default(),
+            host: HostDaemonConfig::default(),
+            tui: TuiConfig::default(),
             home_mode: HomeMode::Isolated,
             confirm_before_dispatch: false,
             skip_auto_verify: false,
@@ -402,7 +519,7 @@ impl EngineConfig {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PathTemplates {
     pub brief: String,
@@ -431,7 +548,7 @@ pub struct TaskPaths {
 }
 
 /// Settings that can change without restarting the host.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RuntimeSettings {
     pub confirm_before_dispatch: bool,
     pub skip_auto_verify: bool,
@@ -694,11 +811,14 @@ impl Config {
         }
         let evidence_root = raw.evidence_root.as_deref().map(resolve_root).transpose()?;
         validate_editor(raw.external_editor.as_deref())?;
+        raw.host.validate()?;
+        raw.tui.validate()?;
         let config = Self {
             level1,
             level2,
             level3,
             workspaces,
+            base_dir,
             home_dir,
             evidence_root,
             engines: raw.engines,
@@ -706,6 +826,8 @@ impl Config {
             profile_descriptions,
             family_rules: raw.family_rules,
             proxy: raw.proxy,
+            host: raw.host,
+            tui: raw.tui,
             home_mode: raw.home_mode,
             confirm_before_dispatch: raw.confirm_before_dispatch,
             skip_auto_verify: raw.skip_auto_verify,
@@ -738,8 +860,108 @@ impl Config {
             .map(|entry| entry.path.as_path())
     }
 
+    pub(crate) fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
     pub(crate) fn home_dir(&self) -> &Path {
         &self.home_dir
+    }
+
+    pub(crate) fn to_raw_toml(&self) -> Result<String, ConfigError> {
+        // Convert FamilyRule items via toml::Value since FamilyRule lives in routing.rs.
+        let mut table = toml::Table::new();
+        table.insert(
+            "level1".into(),
+            toml::Value::try_from(&self.workspaces.level1)?,
+        );
+        table.insert(
+            "level2".into(),
+            toml::Value::try_from(&self.workspaces.level2)?,
+        );
+        table.insert(
+            "level3".into(),
+            toml::Value::try_from(&self.workspaces.level3)?,
+        );
+        table.insert("engines".into(), toml::Value::try_from(&self.engines)?);
+        table.insert("profiles".into(), toml::Value::try_from(&self.profiles)?);
+        table.insert(
+            "profile_descriptions".into(),
+            toml::Value::try_from(&self.profile_descriptions)?,
+        );
+        let family_rules: Vec<toml::Value> = self
+            .family_rules
+            .iter()
+            .map(|rule| {
+                let mut entry = toml::Table::new();
+                entry.insert("prefix".into(), toml::Value::String(rule.prefix.clone()));
+                entry.insert("family".into(), toml::Value::String(rule.family.clone()));
+                toml::Value::Table(entry)
+            })
+            .collect();
+        table.insert("family_rules".into(), toml::Value::Array(family_rules));
+        table.insert("proxy".into(), toml::Value::try_from(&self.proxy)?);
+        table.insert("host".into(), toml::Value::try_from(&self.host)?);
+        table.insert("tui".into(), toml::Value::try_from(&self.tui)?);
+        table.insert("home_mode".into(), toml::Value::try_from(self.home_mode)?);
+        table.insert(
+            "confirm_before_dispatch".into(),
+            toml::Value::Boolean(self.confirm_before_dispatch),
+        );
+        table.insert(
+            "skip_auto_verify".into(),
+            toml::Value::Boolean(self.skip_auto_verify),
+        );
+        if let Some(editor) = &self.external_editor {
+            table.insert("external_editor".into(), toml::Value::try_from(editor)?);
+        }
+        table.insert(
+            "interactive_retry_limit".into(),
+            toml::Value::Integer(i64::from(self.interactive_retry_limit)),
+        );
+        table.insert(
+            "handoff_retry_limit".into(),
+            toml::Value::Integer(i64::from(self.handoff_retry_limit)),
+        );
+        if let Some(value) = self.first_response_timeout_sec {
+            table.insert(
+                "first_response_timeout_sec".into(),
+                toml::Value::Integer(
+                    i64::try_from(value)
+                        .map_err(|_| ConfigError::Invalid("timeout exceeds i64 range".into()))?,
+                ),
+            );
+        }
+        if let Some(value) = self.turn_idle_timeout_sec {
+            table.insert(
+                "turn_idle_timeout_sec".into(),
+                toml::Value::Integer(
+                    i64::try_from(value)
+                        .map_err(|_| ConfigError::Invalid("timeout exceeds i64 range".into()))?,
+                ),
+            );
+        }
+        if let Some(value) = self.turn_timeout_sec {
+            table.insert(
+                "turn_timeout_sec".into(),
+                toml::Value::Integer(
+                    i64::try_from(value)
+                        .map_err(|_| ConfigError::Invalid("timeout exceeds i64 range".into()))?,
+                ),
+            );
+        }
+        table.insert("paths".into(), toml::Value::try_from(&self.paths)?);
+        if let Some(root) = &self.evidence_root {
+            table.insert(
+                "evidence_root".into(),
+                toml::Value::String(root.to_string_lossy().into_owned()),
+            );
+        }
+        table.insert(
+            "evidence_dir_template".into(),
+            toml::Value::String(self.evidence_dir_template.clone()),
+        );
+        Ok(toml::to_string_pretty(&table)?)
     }
 
     pub fn effective_home_mode(&self, engine_id: &str) -> HomeMode {
@@ -819,6 +1041,30 @@ impl Config {
         engines: &BTreeMap<String, EngineConfig>,
     ) -> Result<(), ConfigError> {
         validate_engines(engines, &self.profiles, &self.proxy)
+    }
+
+    /// Atomically persist only the `[tui]` table while preserving all other config sections.
+    pub fn save_tui_settings(&self, tui: TuiConfig, location: &Path) -> Result<Self, ConfigError> {
+        tui.validate()?;
+        Self::save_table(location, self.home_dir(), |document, _| {
+            let table = toml::Value::try_from(&tui)?;
+            document.insert("tui".to_owned(), table);
+            Ok(())
+        })
+    }
+
+    /// Atomically persist only the `[host]` table while preserving all other config sections.
+    pub fn save_host_daemon_settings(
+        &self,
+        host: HostDaemonConfig,
+        location: &Path,
+    ) -> Result<Self, ConfigError> {
+        host.validate()?;
+        Self::save_table(location, self.home_dir(), |document, _| {
+            let table = toml::Value::try_from(&host)?;
+            document.insert("host".to_owned(), table);
+            Ok(())
+        })
     }
 
     pub fn save_engines(
@@ -1272,6 +1518,63 @@ fn merge_setting<'a, T: Eq>(
 
 pub fn is_valid_engine_id(value: &str) -> bool {
     identifier(value)
+}
+
+fn nonblank_os_path(value: Option<&OsStr>, home: &Path) -> Option<PathBuf> {
+    let raw = value?;
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(text) = raw.to_str() {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        return Some(expand_home(trimmed, home).unwrap_or_else(|_| PathBuf::from(trimmed)));
+    }
+    Some(PathBuf::from(raw))
+}
+
+/// Resolve the default configuration file path across CLI, daemon, and desktop hosts.
+///
+/// Precedence: `cli_config` > `ANULUS_CONFIG` > `$XDG_CONFIG_HOME/anulus/config.toml` > `~/.config/anulus/config.toml`.
+pub fn resolve_default_config_path(
+    cli_config: Option<&Path>,
+    env_config: Option<&OsStr>,
+    xdg_config_home: Option<&OsStr>,
+    home: &Path,
+) -> PathBuf {
+    if let Some(path) = cli_config.and_then(|path| nonblank_os_path(Some(path.as_os_str()), home)) {
+        return path;
+    }
+    if let Some(path) = nonblank_os_path(env_config, home) {
+        return path;
+    }
+    if let Some(xdg) = nonblank_os_path(xdg_config_home, home) {
+        return xdg.join("anulus/config.toml");
+    }
+    home.join(".config/anulus/config.toml")
+}
+
+/// Resolve the default runtime data directory across CLI, daemon, and desktop hosts.
+///
+/// Precedence: `ANULUS_DATA_DIR` > macOS `~/Library/Application Support/Anulus` /
+/// non-macOS `$XDG_DATA_HOME/anulus` or `~/.local/share/anulus`.
+pub fn resolve_default_data_dir(
+    env_data_dir: Option<&OsStr>,
+    xdg_data_home: Option<&OsStr>,
+    home: &Path,
+) -> PathBuf {
+    if let Some(path) = nonblank_os_path(env_data_dir, home) {
+        return path;
+    }
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/Anulus")
+    } else if let Some(xdg) = nonblank_os_path(xdg_data_home, home) {
+        xdg.join("anulus")
+    } else {
+        home.join(".local/share/anulus")
+    }
 }
 
 pub(crate) fn nonblank(value: &str) -> bool {
