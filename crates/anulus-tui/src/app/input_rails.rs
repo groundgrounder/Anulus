@@ -245,7 +245,15 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
                 ..
             } = &items[idx]
             {
-                state.select_session(parent_id.clone());
+                let parent_exists = state
+                    .overview
+                    .sessions
+                    .iter()
+                    .any(|session| session.session_id == *parent_id);
+                if parent_exists {
+                    state.select_session(parent_id.clone());
+                    state.focus = Focus::Composer;
+                }
             }
         }
         _ => {}

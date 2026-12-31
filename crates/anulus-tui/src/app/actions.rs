@@ -4,7 +4,7 @@ use super::{
     external_editor::PendingEditorLaunch,
     settings_actions,
     state::{
-        AppState, CompactPane, HistoryPreview, LeftTab, NewSessionStep, PickerState,
+        AppState, CompactPane, Focus, HistoryPreview, LeftTab, NewSessionStep, PickerState,
         SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt, TurnBlock, workspace_role_for,
     },
     sync::HostSync,
@@ -526,6 +526,7 @@ pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_i
             state.set_toast(text(state.lang, Key::StatusSessionResumed), false);
             sync.poll(state);
             state.select_session(resumed_id);
+            state.focus = Focus::Composer;
         }
         Err(error) => state.set_toast(
             fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),

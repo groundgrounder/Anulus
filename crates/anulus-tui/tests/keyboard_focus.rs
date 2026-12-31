@@ -500,6 +500,52 @@ fn find_pane_blank_cell(hits: &ui::layout::HitMap, target: HitAction) -> (u16, u
     }
     panic!("could not find hit cell for {target:?}");
 }
+fn find_text_cell(buf: &Buffer, needle: &str, min_col: u16) -> (u16, u16) {
+    let area = buf.area;
+    let chars: Vec<char> = needle.chars().collect();
+    for row in area.top()..area.bottom() {
+        for col in min_col..area.right() {
+            if col + chars.len() as u16 > area.right() {
+                break;
+            }
+            let matched = chars.iter().enumerate().all(|(i, ch)| {
+                let symbol = buf[(col + i as u16, row)].symbol();
+                symbol.chars().eq(std::iter::once(*ch))
+            });
+            if matched {
+                return (col, row);
+            }
+        }
+    }
+    panic!("could not find {needle:?} at col >= {min_col}");
+}
+
+fn find_center_rule_row(buf: &Buffer, center: Rect) -> u16 {
+    for row in (center.top() + 1)..center.bottom() {
+        if (center.left()..center.right()).all(|col| buf[(col, row)].symbol() == "─") {
+            return row;
+        }
+    }
+    panic!("could not find composer divider rule in center pane");
+}
+
+fn find_stream_blank_cell(
+    buf: &Buffer,
+    hits: &ui::layout::HitMap,
+    center: Rect,
+    rule_row: u16,
+) -> (u16, u16) {
+    for row in (center.top() + 1)..rule_row {
+        for col in center.left()..center.right() {
+            if buf[(col, row)].symbol() == " "
+                && matches!(hits.hit_test(col, row), Some(HitAction::FocusComposer))
+            {
+                return (col, row);
+            }
+        }
+    }
+    panic!("could not find blank stream cell in center pane");
+}
 
 fn click(sync: &mut HostSync, state: &mut AppState, hits: &ui::layout::HitMap, col: u16, row: u16) {
     assert!(input::handle_mouse(
@@ -551,10 +597,29 @@ fn render_wide(state: &AppState) -> (Buffer, ui::layout::HitMap, Option<(u16, u1
 fn focus_isolation_honest_cursor_click_focus_and_wheel_routing() {
     let env = KbEnv::new();
     let mut sync = HostSync::new(env.host.clone(), None);
-    let mut state = env.make_state();
+    let sid = env
+        .host
+        .open_session(SessionRequest::new(Role::L1, "ws", "general"))
+        .unwrap();
+    wait_until("session ready", || {
+        env.host
+            .session_protocol(&sid)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        Some("ws".into()),
+        None,
+    );
+    state.home_dir = Some(env.root.clone());
+    sync.bootstrap(&mut state);
+    state.select_session(sid.clone());
     state
         .transcripts
-        .get_mut("s1")
+        .get_mut(&sid)
         .unwrap()
         .apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
             turn: TurnId(1),
@@ -630,14 +695,20 @@ fn focus_isolation_honest_cursor_click_focus_and_wheel_routing() {
     assert!(state.composer.text.is_empty());
     assert!(!state.should_quit);
 
-    // Files Preview Reading -> None cursor, zero leak; click preview body locks Focus::Files.
+    // Files Preview Reading -> None cursor, zero leak; click preview body text locks Focus::Files.
     state
         .inspector
         .open_file_from_tree(env.ws_dir().join("notes.md"));
     assert_eq!(state.inspector.mode, PreviewMode::Reading);
     state.focus = Focus::Composer;
-    let (_buf, hits_preview, _) = render_wide(&state);
-    let (fx, fy) = find_pane_blank_cell(&hits_preview, HitAction::FocusFiles);
+    let (buf_preview, hits_preview, _) = render_wide(&state);
+    let (fx, fy) = find_text_cell(&buf_preview, "alpha", 112);
+    assert_eq!(buf_preview[(fx, fy)].symbol(), "a");
+    assert!(
+        matches!(hits_preview.hit_test(fx, fy), Some(HitAction::FocusFiles)),
+        "preview body cell must hit FocusFiles, got {:?}",
+        hits_preview.hit_test(fx, fy)
+    );
     click(&mut sync, &mut state, &hits_preview, fx, fy);
     assert_eq!(state.focus, Focus::Files);
     let (_buf, _, cursor) = render_wide(&state);
@@ -661,17 +732,17 @@ fn focus_isolation_honest_cursor_click_focus_and_wheel_routing() {
     assert!(!state.should_quit);
 
     // Mouse wheel over preview scrolls preview_scroll, not transcript.
-    let before_stream = state.transcripts.get("s1").unwrap().scroll_from_bottom;
+    let before_stream = state.transcripts.get(&sid).unwrap().scroll_from_bottom;
     wheel(&mut sync, &mut state, &hits_preview, fx, fy, false);
     assert!(state.inspector.preview_scroll > 0);
     assert_eq!(
-        state.transcripts.get("s1").unwrap().scroll_from_bottom,
+        state.transcripts.get(&sid).unwrap().scroll_from_bottom,
         before_stream
     );
 
     // Files Preview Source -> returns honest editor cursor inside right pane, typing edits file.
     assert!(state.inspector.toggle_source_mode());
-    let (_buf, hits_src, cursor) = render_wide(&state);
+    let (buf_src, hits_src, cursor) = render_wide(&state);
     let (sx, _sy) = cursor.expect("source editor must return hardware cursor");
     assert!(
         sx >= 110,
@@ -686,18 +757,48 @@ fn focus_isolation_honest_cursor_click_focus_and_wheel_routing() {
     let ed = state.inspector.editor.as_ref().unwrap();
     assert!(ed.lines[ed.cursor_line].starts_with('Z'));
 
-    // Click center stream blank area -> Focus::Composer, typing + Enter submits.
-    let (mx, my) = find_pane_blank_cell(&hits_src, HitAction::FocusComposer);
+    // Click center stream blank area -> Focus::Composer, typing + Enter submits to the live peer.
+    let areas = ui::layout::WorkbenchAreas::compute_responsive(
+        Rect::new(0, 0, 156, 42),
+        state.left_visible,
+        state.right_visible,
+        state.dual_show_right,
+        state.compact_pane,
+    );
+    let center = areas.center.expect("center pane must be visible");
+    let rule_row = find_center_rule_row(&buf_src, center);
+    let (mx, my) = find_stream_blank_cell(&buf_src, &hits_src, center, rule_row);
+    assert_eq!(buf_src[(mx, my)].symbol(), " ");
+    assert!(
+        matches!(hits_src.hit_test(mx, my), Some(HitAction::FocusComposer)),
+        "stream blank cell must hit FocusComposer, got {:?}",
+        hits_src.hit_test(mx, my)
+    );
     click(&mut sync, &mut state, &hits_src, mx, my);
     assert_eq!(state.focus, Focus::Composer);
-    for ch in ['h', 'i'] {
+    for ch in "CLICK_SUBMIT".chars() {
         assert!(input::handle_key(
             &mut sync,
             &mut state,
             key(KeyCode::Char(ch))
         ));
     }
-    assert_eq!(state.composer.text, "hi");
+    assert_eq!(state.composer.text, "CLICK_SUBMIT");
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        key(KeyCode::Enter)
+    ));
+    assert!(state.composer.text.is_empty());
+    wait_until("click submit reaches transcript and mock echo", || {
+        sync.poll(&mut state);
+        let submitted = state.transcripts.get(&sid).is_some_and(|transcript| {
+            transcript.turns.iter().any(
+                |block| matches!(block, TurnBlock::User { text, .. } if text == "CLICK_SUBMIT"),
+            )
+        });
+        submitted && assistant_text(&state, &sid).contains("ECHO:CLICK_SUBMIT")
+    });
 
     // Mouse wheel over left rail moves sidebar selection.
     let (lx, ly) = find_pane_blank_cell(&hits, HitAction::FocusSidebar);
@@ -706,7 +807,7 @@ fn focus_isolation_honest_cursor_click_focus_and_wheel_routing() {
 
     // Mouse wheel over center scrolls transcript.
     wheel(&mut sync, &mut state, &hits_src, mx, my, true);
-    assert_eq!(state.transcripts.get("s1").unwrap().scroll_from_bottom, 3);
+    assert_eq!(state.transcripts.get(&sid).unwrap().scroll_from_bottom, 3);
 }
 
 #[test]
@@ -1153,6 +1254,21 @@ fn sidebar_keyboard_governance_history_and_scrolling_loop() {
     state.active_session_id = Some("s_child".into());
     input::handle_key(&mut sync, &mut state, key(KeyCode::Char('p')));
     assert_eq!(state.active_session_id.as_deref(), Some("s1"));
+    assert_eq!(state.focus, Focus::Composer);
+    state.focus = Focus::Sidebar;
+
+    // Compact 84x34: `p` jumps to parent without leaving focus on the hidden sidebar pane.
+    state.viewport_cols = 84;
+    state.compact_pane = CompactPane::Workspaces;
+    state.sidebar_selected = 2;
+    state.active_session_id = Some("s_child".into());
+    state.focus = Focus::Sidebar;
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('p')));
+    assert_eq!(state.active_session_id.as_deref(), Some("s1"));
+    assert_eq!(state.compact_pane, CompactPane::Session);
+    assert_eq!(state.focus, Focus::Composer);
+    state.viewport_cols = 156;
+    state.focus = Focus::Sidebar;
 
     // Move to exited session s_dead: `r` calls retry (real resume_history_session), `x` calls dismiss.
     input::handle_key(&mut sync, &mut state, key(KeyCode::Char('j')));
@@ -1168,6 +1284,7 @@ fn sidebar_keyboard_governance_history_and_scrolling_loop() {
         "got {:?}",
         state.toast
     );
+    assert_eq!(state.focus, Focus::Composer);
 
     // Dismiss exited session using `x`.
     state.focus = Focus::Sidebar;
