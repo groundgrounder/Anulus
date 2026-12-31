@@ -33,6 +33,7 @@ pub struct VimState {
     pub mode: VimMode,
     pub pending_g: bool,
     pub pending_d: bool,
+    pub pending_w: bool,
     pub command_input: Option<String>,
     pub search_input: Option<String>,
     pub last_search: Option<String>,
@@ -53,6 +54,7 @@ impl VimState {
     pub fn on_keymap_changed(&mut self, keymap: TuiKeymapMode) {
         self.pending_g = false;
         self.pending_d = false;
+        self.pending_w = false;
         self.command_input = None;
         self.search_input = None;
         self.mode = match keymap {
@@ -74,6 +76,7 @@ impl VimState {
     pub fn clear_pending(&mut self) {
         self.pending_g = false;
         self.pending_d = false;
+        self.pending_w = false;
     }
 
     pub fn prompt_text(&self) -> Option<String> {

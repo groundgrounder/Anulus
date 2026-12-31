@@ -20,7 +20,7 @@ use self::{
     stream::render_center,
 };
 use crate::{
-    app::state::{AppState, CompactPane, Focus},
+    app::state::{AppState, Focus, InspectorTab, PreviewMode},
     i18n::{Key, text},
 };
 use ratatui_core::{
@@ -60,10 +60,19 @@ pub fn render(state: &AppState, buf: &mut Buffer) -> (HitMap, Option<(u16, u16)>
         return (overlay_hits, overlay_cursor);
     }
 
-    let cursor = if state.focus == Focus::Files {
-        right_cursor.or(center_cursor)
-    } else {
+    let cursor = if state.vim.prompt_text().is_some() {
         center_cursor
+    } else {
+        match state.focus {
+            Focus::Files
+                if state.inspector.tab == InspectorTab::Preview
+                    && state.inspector.mode == PreviewMode::Source =>
+            {
+                right_cursor
+            }
+            Focus::Composer => center_cursor,
+            Focus::Sidebar | Focus::Stream | Focus::Files => None,
+        }
     };
 
     (hits, cursor)
@@ -77,9 +86,21 @@ fn render_compact_nav(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     let mut cx = area.left() + 1;
 
     for (idx, (pane, label_key, key_hint)) in [
-        (CompactPane::Workspaces, Key::WorkspacesTab, " Alt+1"),
-        (CompactPane::Session, Key::SessionTab, " Alt+2"),
-        (CompactPane::Files, Key::FilesTab, " Alt+3"),
+        (
+            crate::app::state::CompactPane::Workspaces,
+            Key::WorkspacesTab,
+            " Alt+1",
+        ),
+        (
+            crate::app::state::CompactPane::Session,
+            Key::SessionTab,
+            " Alt+2",
+        ),
+        (
+            crate::app::state::CompactPane::Files,
+            Key::FilesTab,
+            " Alt+3",
+        ),
     ]
     .into_iter()
     .enumerate()

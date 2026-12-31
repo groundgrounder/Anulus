@@ -2,10 +2,13 @@
 
 use super::layout::{HitAction, HitMap, fill_rect, put_text, truncate_width};
 use crate::{
-    app::state::{AppState, LeftTab},
+    app::{
+        input_rails::{SidebarItem, sidebar_items},
+        state::{AppState, Focus, LeftTab},
+    },
     i18n::{Key, fmt1, history_status, role_badge, text},
 };
-use anulus_core::{Role, SessionOverview, agent::SessionState};
+use anulus_core::{Role, SessionHistoryEntry, SessionOverview, agent::SessionState};
 use ratatui_core::{
     buffer::Buffer,
     layout::Rect,
@@ -13,17 +16,124 @@ use ratatui_core::{
 };
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SidebarSection {
+    None,
+    PendingDispatches,
+    UndeliveredReceipts,
+    Tier(Role),
+}
+
+fn item_section(state: &AppState, item: &SidebarItem) -> SidebarSection {
+    match item {
+        SidebarItem::PendingDispatch { .. } => SidebarSection::PendingDispatches,
+        SidebarItem::UndeliveredReceipt { .. } => SidebarSection::UndeliveredReceipts,
+        SidebarItem::Workspace { id } => state
+            .overview
+            .workspaces
+            .iter()
+            .find(|w| w.id == *id)
+            .map_or(SidebarSection::None, |w| SidebarSection::Tier(w.role)),
+        SidebarItem::Session { session_id, .. } => state
+            .overview
+            .sessions
+            .iter()
+            .find(|s| s.session_id == *session_id)
+            .and_then(|s| {
+                state
+                    .overview
+                    .workspaces
+                    .iter()
+                    .find(|w| w.id == s.workspace)
+                    .map(|w| SidebarSection::Tier(w.role))
+            })
+            .unwrap_or(SidebarSection::None),
+        SidebarItem::History { .. } => SidebarSection::None,
+    }
+}
+
+fn item_height(item: &SidebarItem, max_h: usize) -> usize {
+    match item {
+        SidebarItem::PendingDispatch { .. } | SidebarItem::UndeliveredReceipt { .. } => 2,
+        SidebarItem::Workspace { .. } => 1,
+        SidebarItem::Session { exited: true, .. } => 2,
+        SidebarItem::Session { exited: false, .. } => 1,
+        SidebarItem::History { .. } => {
+            if max_h >= 2 {
+                2
+            } else {
+                1
+            }
+        }
+    }
+}
+
+fn rows_for_range(
+    state: &AppState,
+    items: &[SidebarItem],
+    start: usize,
+    end: usize,
+    h: usize,
+) -> usize {
+    let mut rows = 0usize;
+    let mut prev_sec: Option<SidebarSection> = None;
+    for item in &items[start..=end] {
+        let sec = item_section(state, item);
+        if prev_sec != Some(sec) {
+            if prev_sec.is_some() {
+                rows += 1;
+            }
+            if sec != SidebarSection::None {
+                rows += 1;
+            }
+            prev_sec = Some(sec);
+        }
+        rows += item_height(item, h);
+    }
+    rows
+}
+
+fn effective_scroll(state: &AppState, items: &[SidebarItem], view_h: usize) -> usize {
+    if items.is_empty() || view_h == 0 {
+        return 0;
+    }
+    let mut scroll = state.sidebar_scroll.min(items.len() - 1);
+    if state.focus != Focus::Sidebar {
+        return scroll;
+    }
+    let sel = state.sidebar_selected.min(items.len() - 1);
+    if sel < scroll {
+        scroll = sel;
+    }
+    while scroll < sel && rows_for_range(state, items, scroll, sel, view_h) > view_h {
+        scroll += 1;
+    }
+    scroll
+}
+
 pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitMap) {
     let theme = &state.theme;
     fill_rect(buf, area, theme.mantle, theme.fg_secondary);
+    hits.push(area, HitAction::FocusSidebar);
     if area.height == 0 || area.width < 12 {
         return;
     }
 
-    // Header tab row: `Workspaces`  `History`   `+ New`
+    // Header tab row: optional `▍ ` focus marker + `Workspaces`  `History`   `+ New`
     let y = area.top();
     let max_x = area.right().saturating_sub(1);
-    let mut cx = area.left().saturating_add(1);
+    let mut cx = if state.focus == Focus::Sidebar {
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x,
+            "▍ ",
+            Style::default().fg(theme.accent).bg(theme.mantle),
+        )
+    } else {
+        area.left().saturating_add(1)
+    };
 
     let ws_label = text(state.lang, Key::WorkspacesTab);
     let ws_style = if state.left_tab == LeftTab::Workspaces {
@@ -84,205 +194,219 @@ pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         return;
     }
 
+    let items = sidebar_items(state);
     match state.left_tab {
-        LeftTab::Workspaces => render_workspaces(state, body, buf, hits),
-        LeftTab::History => render_history(state, body, buf, hits),
+        LeftTab::Workspaces => render_workspaces(state, &items, body, buf, hits),
+        LeftTab::History => render_history(state, &items, body, buf, hits),
     }
 }
 
-fn render_workspaces(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitMap) {
+fn render_section_header(
+    state: &AppState,
+    section: SidebarSection,
+    area: Rect,
+    y: u16,
+    buf: &mut Buffer,
+) {
+    let theme = &state.theme;
+    let max_x = area.right().saturating_sub(1);
+    let (key, color, bold) = match section {
+        SidebarSection::PendingDispatches => (Key::PendingDispatchSection, theme.warn, true),
+        SidebarSection::UndeliveredReceipts => (Key::UndeliveredReceiptSection, theme.warn, true),
+        SidebarSection::Tier(Role::L1) => (Key::Level1Section, theme.muted, false),
+        SidebarSection::Tier(Role::L2Interactive) => (Key::Level2Section, theme.muted, false),
+        SidebarSection::Tier(Role::L3) => (Key::Level3Section, theme.muted, false),
+        _ => return,
+    };
+    let mut style = Style::default().fg(color).bg(theme.mantle);
+    if bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    put_text(buf, area.left() + 1, y, max_x, text(state.lang, key), style);
+}
+
+fn render_workspaces(
+    state: &AppState,
+    items: &[SidebarItem],
+    area: Rect,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) {
     let theme = &state.theme;
     let mut y = area.top();
     let bottom = area.bottom();
     let inner_w = area.width.saturating_sub(2) as usize;
     let max_x = area.right().saturating_sub(1);
+    let focused = state.focus == Focus::Sidebar;
+    let selected = state.sidebar_selected.min(items.len().saturating_sub(1));
+    let scroll = effective_scroll(state, items, area.height as usize);
+    let mut prev_section: Option<SidebarSection> = None;
 
-    // Pending dispatches section
-    if !state.overview.pending_dispatches.is_empty() && y < bottom {
-        put_text(
-            buf,
-            area.left() + 1,
-            y,
-            max_x,
-            text(state.lang, Key::PendingDispatchSection),
-            Style::default()
-                .fg(theme.warn)
-                .bg(theme.mantle)
-                .add_modifier(Modifier::BOLD),
-        );
-        y += 1;
-        for dispatch in &state.overview.pending_dispatches {
-            if y >= bottom {
-                return;
-            }
-            let summary = format!("{} -> {}", dispatch.task_id, dispatch.target);
-            put_text(
-                buf,
-                area.left() + 1,
-                y,
-                max_x,
-                &truncate_width(&summary, inner_w),
-                Style::default().fg(theme.fg).bg(theme.mantle),
-            );
-            y += 1;
-            if y >= bottom {
-                return;
-            }
-            let allow_txt = text(state.lang, Key::AllowDispatchBtn);
-            let deny_txt = text(state.lang, Key::DenyBtn);
-            let ax = area.left() + 2;
-            let a_end = put_text(
-                buf,
-                ax,
-                y,
-                max_x,
-                allow_txt,
-                Style::default().fg(theme.ok).bg(theme.mantle),
-            );
-            hits.push(
-                Rect::new(ax, y, a_end.saturating_sub(ax), 1),
-                HitAction::ConfirmDispatch {
-                    job_id: dispatch.job_id.clone(),
-                    allow: true,
-                },
-            );
-            let dx = a_end.saturating_add(2);
-            let d_end = put_text(
-                buf,
-                dx,
-                y,
-                max_x,
-                deny_txt,
-                Style::default().fg(theme.err).bg(theme.mantle),
-            );
-            hits.push(
-                Rect::new(dx, y, d_end.saturating_sub(dx), 1),
-                HitAction::ConfirmDispatch {
-                    job_id: dispatch.job_id.clone(),
-                    allow: false,
-                },
-            );
-            y += 1;
+    for (idx, item) in items.iter().enumerate().skip(scroll) {
+        if y >= bottom {
+            break;
         }
-        y = y.saturating_add(1);
-    }
-
-    // Undelivered receipts section
-    if !state.overview.undelivered_receipts.is_empty() && y < bottom {
-        put_text(
-            buf,
-            area.left() + 1,
-            y,
-            max_x,
-            text(state.lang, Key::UndeliveredReceiptSection),
-            Style::default()
-                .fg(theme.warn)
-                .bg(theme.mantle)
-                .add_modifier(Modifier::BOLD),
-        );
-        y += 1;
-        for receipt in &state.overview.undelivered_receipts {
-            if y >= bottom {
-                return;
-            }
-            let label = format!("{} · {}", receipt.task_id, receipt.status);
-            put_text(
-                buf,
-                area.left() + 1,
-                y,
-                max_x,
-                &truncate_width(&label, inner_w),
-                Style::default().fg(theme.fg).bg(theme.mantle),
-            );
-            y += 1;
-            if y >= bottom {
-                return;
-            }
-            let btn = text(state.lang, Key::MarkHandledBtn);
-            let bx = area.left() + 2;
-            let b_end = put_text(
-                buf,
-                bx,
-                y,
-                max_x,
-                btn,
-                Style::default().fg(theme.link).bg(theme.mantle),
-            );
-            hits.push(
-                Rect::new(bx, y, b_end.saturating_sub(bx), 1),
-                HitAction::DismissReceipt(receipt.receipt_id.clone()),
-            );
-            y += 1;
-        }
-        y = y.saturating_add(1);
-    }
-
-    // Workspace tiers: Level 1, Level 2, Level 3
-    for (tier_role, tier_key) in [
-        (Role::L1, Key::Level1Section),
-        (Role::L2Interactive, Key::Level2Section),
-        (Role::L3, Key::Level3Section),
-    ] {
-        let workspaces: Vec<_> = state
-            .overview
-            .workspaces
-            .iter()
-            .filter(|w| w.role == tier_role)
-            .collect();
-        if workspaces.is_empty() || y >= bottom {
-            continue;
-        }
-        put_text(
-            buf,
-            area.left() + 1,
-            y,
-            max_x,
-            text(state.lang, tier_key),
-            Style::default().fg(theme.muted).bg(theme.mantle),
-        );
-        y += 1;
-
-        for ws in workspaces {
-            if y >= bottom {
-                return;
-            }
-            let selected = state.selected_workspace.as_deref() == Some(ws.id.as_str());
-            let ws_style = if selected {
-                Style::default()
-                    .fg(theme.fg)
-                    .bg(theme.mantle)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                Style::default().fg(theme.fg_secondary).bg(theme.mantle)
-            };
-            put_text(
-                buf,
-                area.left() + 1,
-                y,
-                max_x,
-                &truncate_width(&ws.id, inner_w),
-                ws_style,
-            );
-            hits.push(
-                Rect::new(area.left(), y, area.width, 1),
-                HitAction::SelectWorkspace(ws.id.clone()),
-            );
-            y += 1;
-
-            let sessions: Vec<_> = state
-                .overview
-                .sessions
-                .iter()
-                .filter(|s| s.workspace == ws.id)
-                .collect();
-            for session in sessions {
+        let sec = item_section(state, item);
+        if prev_section != Some(sec) {
+            if prev_section.is_some() {
+                y = y.saturating_add(1);
                 if y >= bottom {
-                    return;
+                    break;
                 }
-                y = render_session_row(state, session, area, y, bottom, buf, hits);
             }
+            if sec != SidebarSection::None {
+                render_section_header(state, sec, area, y, buf);
+                y += 1;
+                if y >= bottom {
+                    break;
+                }
+            }
+            prev_section = Some(sec);
         }
-        y = y.saturating_add(1);
+
+        let is_sel = focused && idx == selected;
+        match item {
+            SidebarItem::PendingDispatch { job_id } => {
+                if let Some(dispatch) = state
+                    .overview
+                    .pending_dispatches
+                    .iter()
+                    .find(|d| d.job_id == *job_id)
+                {
+                    let bg = if is_sel { theme.surface } else { theme.mantle };
+                    fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
+                    let marker = if is_sel { "› " } else { "" };
+                    let summary = format!("{marker}{} -> {}", dispatch.task_id, dispatch.target);
+                    put_text(
+                        buf,
+                        area.left() + 1,
+                        y,
+                        max_x,
+                        &truncate_width(&summary, inner_w),
+                        Style::default().fg(theme.fg).bg(bg),
+                    );
+                    y += 1;
+                    if y < bottom {
+                        let allow_txt = text(state.lang, Key::AllowDispatchBtn);
+                        let deny_txt = text(state.lang, Key::DenyBtn);
+                        let ax = area.left() + 2;
+                        let a_end = put_text(
+                            buf,
+                            ax,
+                            y,
+                            max_x,
+                            allow_txt,
+                            Style::default().fg(theme.ok).bg(bg),
+                        );
+                        hits.push(
+                            Rect::new(ax, y, a_end.saturating_sub(ax), 1),
+                            HitAction::ConfirmDispatch {
+                                job_id: dispatch.job_id.clone(),
+                                allow: true,
+                            },
+                        );
+                        let dx = a_end.saturating_add(2);
+                        let d_end = put_text(
+                            buf,
+                            dx,
+                            y,
+                            max_x,
+                            deny_txt,
+                            Style::default().fg(theme.err).bg(bg),
+                        );
+                        hits.push(
+                            Rect::new(dx, y, d_end.saturating_sub(dx), 1),
+                            HitAction::ConfirmDispatch {
+                                job_id: dispatch.job_id.clone(),
+                                allow: false,
+                            },
+                        );
+                        y += 1;
+                    }
+                }
+            }
+            SidebarItem::UndeliveredReceipt { receipt_id } => {
+                if let Some(receipt) = state
+                    .overview
+                    .undelivered_receipts
+                    .iter()
+                    .find(|r| r.receipt_id == *receipt_id)
+                {
+                    let bg = if is_sel { theme.surface } else { theme.mantle };
+                    fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
+                    let marker = if is_sel { "› " } else { "" };
+                    let label = format!("{marker}{} · {}", receipt.task_id, receipt.status);
+                    put_text(
+                        buf,
+                        area.left() + 1,
+                        y,
+                        max_x,
+                        &truncate_width(&label, inner_w),
+                        Style::default().fg(theme.fg).bg(bg),
+                    );
+                    y += 1;
+                    if y < bottom {
+                        let btn = text(state.lang, Key::MarkHandledBtn);
+                        let bx = area.left() + 2;
+                        let b_end = put_text(
+                            buf,
+                            bx,
+                            y,
+                            max_x,
+                            btn,
+                            Style::default().fg(theme.link).bg(bg),
+                        );
+                        hits.push(
+                            Rect::new(bx, y, b_end.saturating_sub(bx), 1),
+                            HitAction::DismissReceipt(receipt.receipt_id.clone()),
+                        );
+                        y += 1;
+                    }
+                }
+            }
+            SidebarItem::Workspace { id } => {
+                if let Some(ws) = state.overview.workspaces.iter().find(|w| w.id == *id) {
+                    let is_active_ws = state.selected_workspace.as_deref() == Some(ws.id.as_str());
+                    let bg = if is_sel { theme.surface } else { theme.mantle };
+                    if is_sel {
+                        fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
+                    }
+                    let marker = if is_sel { "› " } else { "" };
+                    let ws_style = if is_active_ws || is_sel {
+                        Style::default()
+                            .fg(theme.fg)
+                            .bg(bg)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.fg_secondary).bg(bg)
+                    };
+                    put_text(
+                        buf,
+                        area.left() + 1,
+                        y,
+                        max_x,
+                        &truncate_width(&format!("{marker}{}", ws.id), inner_w),
+                        ws_style,
+                    );
+                    hits.push(
+                        Rect::new(area.left(), y, area.width, 1),
+                        HitAction::SelectWorkspace(ws.id.clone()),
+                    );
+                    y += 1;
+                }
+            }
+            SidebarItem::Session { session_id, .. } => {
+                if let Some(session) = state
+                    .overview
+                    .sessions
+                    .iter()
+                    .find(|s| s.session_id == *session_id)
+                {
+                    y = render_session_row(state, session, is_sel, area, y, bottom, buf, hits);
+                }
+            }
+            SidebarItem::History { .. } => {}
+        }
     }
 
     if state.overview.sessions.is_empty() && y < bottom {
@@ -297,9 +421,11 @@ fn render_workspaces(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_session_row(
     state: &AppState,
     session: &SessionOverview,
+    is_sel: bool,
     area: Rect,
     mut y: u16,
     bottom: u16,
@@ -309,7 +435,9 @@ fn render_session_row(
     let theme = &state.theme;
     let is_active = state.history_preview.is_none()
         && state.active_session_id.as_deref() == Some(session.session_id.as_str());
-    let bg = if is_active {
+    let bg = if is_sel {
+        theme.surface
+    } else if is_active {
         theme.row_active
     } else {
         theme.mantle
@@ -325,6 +453,19 @@ fn render_session_row(
     let max_x = area.right().saturating_sub(1);
     let badge = role_badge(session.role);
     let badge_w = badge.len() as u16 + 1;
+    if is_sel {
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x,
+            "›",
+            Style::default()
+                .fg(theme.accent)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
     let dot_x = area.left().saturating_add(indent);
     put_text(
         buf,
@@ -343,7 +484,7 @@ fn render_session_row(
         .unwrap_or(&session.session_id);
     let name_x = dot_x.saturating_add(2);
     let name_budget = max_x.saturating_sub(name_x).saturating_sub(badge_w) as usize;
-    let name_style = if is_active {
+    let name_style = if is_active || is_sel {
         Style::default()
             .fg(theme.fg)
             .bg(bg)
@@ -375,7 +516,6 @@ fn render_session_row(
     );
     y += 1;
 
-    // Abnormal exited retained sessions offer inline Retry Connection and Remove from List actions.
     if (session.protocol.state == SessionState::Exited || session.protocol.exit.is_some())
         && y < bottom
     {
@@ -415,14 +555,20 @@ fn render_session_row(
     y
 }
 
-fn render_history(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitMap) {
+fn render_history(
+    state: &AppState,
+    items: &[SidebarItem],
+    area: Rect,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) {
     let theme = &state.theme;
     let max_x = area.right().saturating_sub(1);
     let inner_w = area.width.saturating_sub(2) as usize;
     let mut y = area.top();
     let bottom = area.bottom();
 
-    if state.history_entries.is_empty() {
+    if items.is_empty() {
         put_text(
             buf,
             area.left() + 1,
@@ -434,73 +580,105 @@ fn render_history(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut Hit
         return;
     }
 
-    for entry in &state.history_entries {
+    let focused = state.focus == Focus::Sidebar;
+    let selected = state.sidebar_selected.min(items.len().saturating_sub(1));
+    let scroll = effective_scroll(state, items, area.height as usize);
+
+    for (idx, item) in items.iter().enumerate().skip(scroll) {
         if y >= bottom {
             return;
         }
-        let is_previewing = state
-            .history_preview
-            .as_ref()
-            .is_some_and(|p| p.session_id == entry.session_id);
-        let bg = if is_previewing {
-            theme.row_active
-        } else {
-            theme.mantle
+        let SidebarItem::History { entry } = item else {
+            continue;
         };
-        let row_h = if y + 1 < bottom { 2 } else { 1 };
-        fill_rect(
-            buf,
-            Rect::new(area.left(), y, area.width, row_h),
-            bg,
-            theme.fg,
+        let is_sel = focused && idx == selected;
+        y = render_history_row(
+            state, entry, is_sel, area, y, bottom, inner_w, max_x, buf, hits,
         );
+    }
+}
 
-        let badge = role_badge(entry.role);
-        let title = if entry.title.trim().is_empty() {
-            &entry.session_id
-        } else {
-            &entry.title
-        };
-        let title_budget = inner_w.saturating_sub(badge.len() + 2);
-        put_text(
-            buf,
-            area.left() + 1,
-            y,
-            max_x,
-            &truncate_width(title, title_budget),
-            Style::default().fg(theme.fg_secondary).bg(bg),
+#[allow(clippy::too_many_arguments)]
+fn render_history_row(
+    state: &AppState,
+    entry: &SessionHistoryEntry,
+    is_sel: bool,
+    area: Rect,
+    y: u16,
+    bottom: u16,
+    inner_w: usize,
+    max_x: u16,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) -> u16 {
+    let theme = &state.theme;
+    let is_previewing = state
+        .history_preview
+        .as_ref()
+        .is_some_and(|p| p.session_id == entry.session_id);
+    let bg = if is_sel {
+        theme.surface
+    } else if is_previewing {
+        theme.row_active
+    } else {
+        theme.mantle
+    };
+    let row_h = if y + 1 < bottom { 2 } else { 1 };
+    fill_rect(
+        buf,
+        Rect::new(area.left(), y, area.width, row_h),
+        bg,
+        theme.fg,
+    );
+
+    let badge = role_badge(entry.role);
+    let title = if entry.title.trim().is_empty() {
+        &entry.session_id
+    } else {
+        &entry.title
+    };
+    let marker = if is_sel { "› " } else { "" };
+    let title_budget = inner_w.saturating_sub(badge.len() + 2);
+    put_text(
+        buf,
+        area.left() + 1,
+        y,
+        max_x,
+        &truncate_width(&format!("{marker}{title}"), title_budget),
+        Style::default()
+            .fg(if is_sel { theme.fg } else { theme.fg_secondary })
+            .bg(bg),
+    );
+    put_text(
+        buf,
+        max_x.saturating_sub(badge.len() as u16),
+        y,
+        max_x,
+        badge,
+        Style::default().fg(theme.muted).bg(bg),
+    );
+
+    if row_h == 2 {
+        let meta = format!(
+            "{} · {}",
+            history_status(state.lang, entry.status),
+            format_relative_time(state.lang, entry.updated_at_ms)
         );
         put_text(
             buf,
-            max_x.saturating_sub(badge.len() as u16),
-            y,
+            area.left() + 2,
+            y + 1,
             max_x,
-            badge,
+            &truncate_width(&meta, inner_w.saturating_sub(1)),
             Style::default().fg(theme.muted).bg(bg),
         );
-
-        if row_h == 2 {
-            let meta = format!(
-                "{} · {}",
-                history_status(state.lang, entry.status),
-                format_relative_time(state.lang, entry.updated_at_ms)
-            );
-            put_text(
-                buf,
-                area.left() + 2,
-                y + 1,
-                max_x,
-                &truncate_width(&meta, inner_w.saturating_sub(1)),
-                Style::default().fg(theme.muted).bg(bg),
-            );
-        }
-
-        hits.push(
-            Rect::new(area.left(), y, area.width, row_h),
-            HitAction::ActivateHistory(Box::new(entry.clone())),
-        );
-        y += row_h;
     }
+
+    hits.push(
+        Rect::new(area.left(), y, area.width, row_h),
+        HitAction::ActivateHistory(Box::new(entry.clone())),
+    );
+    y + row_h
 }
 
 pub fn session_state_color(

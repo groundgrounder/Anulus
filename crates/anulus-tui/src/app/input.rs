@@ -1,19 +1,202 @@
-//! Keyboard, bracketed-paste, and mouse event dispatch.
+//! Top-level keyboard, bracketed-paste, and mouse dispatch with strict pane focus isolation.
 
 use super::{
-    actions, input_modes, input_vim, settings_actions,
+    actions, input_modes, input_prompts, input_rails, input_vim, settings_actions,
     state::{
-        AppState, CompactPane, FieldDraft, Focus, InspectorTab, LeftTab, NewSessionStep,
-        OverlayState, PickerState, PreviewMode, SettingsTab, SlashCommand, VimMode,
+        AppState, CompactPane, Focus, InspectorTab, OverlayState, PreviewMode, SettingsTab, VimMode,
     },
     sync::HostSync,
 };
-use crate::ui::layout::{HitAction, HitMap};
-use anulus_core::{
-    ProtocolPermissionMode, TuiKeymapMode,
-    agent::{ApprovalDecision, UserInputFieldKind},
+use crate::{
+    i18n::{Key, text},
+    ui::layout::{Breakpoint, HitMap, HitPane},
 };
+use anulus_core::{TuiKeymapMode, agent::SessionState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind};
+use std::time::{Duration, Instant};
+
+const ESC_CANCEL_ARM_WINDOW: Duration = Duration::from_millis(1500);
+
+fn is_turn_running(state: &AppState) -> bool {
+    state
+        .active_transcript()
+        .is_some_and(|t| t.active_turn.is_some())
+        || state.active_session().is_some_and(|s| {
+            s.protocol.active_turn.is_some() || s.protocol.state == SessionState::Running
+        })
+}
+
+fn focus_order(state: &AppState) -> Vec<Focus> {
+    let bp = Breakpoint::for_width(state.viewport_cols);
+    let mut order = Vec::with_capacity(4);
+    order.push(Focus::Composer);
+    if bp == Breakpoint::Compact || state.left_visible {
+        order.push(Focus::Sidebar);
+    }
+    order.push(Focus::Stream);
+    if bp == Breakpoint::Compact || state.right_visible {
+        order.push(Focus::Files);
+    }
+    order
+}
+
+fn apply_focus(state: &mut AppState, target: Focus) {
+    let bp = Breakpoint::for_width(state.viewport_cols);
+    state.focus = target;
+    match target {
+        Focus::Sidebar => {
+            state.compact_pane = CompactPane::Workspaces;
+            if bp == Breakpoint::Dual {
+                state.dual_show_right = false;
+            }
+        }
+        Focus::Composer | Focus::Stream => {
+            state.compact_pane = CompactPane::Session;
+        }
+        Focus::Files => {
+            state.compact_pane = CompactPane::Files;
+            if bp == Breakpoint::Dual {
+                state.dual_show_right = true;
+            }
+        }
+    }
+}
+
+fn cycle_focus(state: &mut AppState, forward: bool) {
+    let order = focus_order(state);
+    if order.is_empty() {
+        return;
+    }
+    let next = match order.iter().position(|f| *f == state.focus) {
+        Some(idx) if forward => order[(idx + 1) % order.len()],
+        Some(idx) => order[(idx + order.len() - 1) % order.len()],
+        None => order[0],
+    };
+    apply_focus(state, next);
+}
+
+fn close_overlay_layer(state: &mut AppState) {
+    if let Some(OverlayState::Settings(s)) = &mut state.overlay
+        && let Some(editor) = &mut s.custom_theme_editor
+    {
+        if editor.editing {
+            editor.editing = false;
+        } else {
+            s.custom_theme_editor = None;
+        }
+        return;
+    }
+    state.overlay = None;
+}
+
+fn handle_ctrl_c(sync: &mut HostSync, state: &mut AppState) -> bool {
+    state.cancel_armed_until = None;
+    if state.overlay.is_some() {
+        close_overlay_layer(state);
+    } else if state.vim.command_input.is_some() || state.vim.search_input.is_some() {
+        state.vim.command_input = None;
+        state.vim.search_input = None;
+    } else if state.picker.is_some() {
+        state.picker = None;
+    } else if is_turn_running(state) {
+        actions::cancel_turn(sync, state);
+    } else if state.focus == Focus::Composer && !state.composer.is_empty() {
+        state.composer.clear();
+    } else {
+        state.set_toast(text(state.lang, Key::StatusDetachHint), false);
+    }
+    true
+}
+
+fn handle_escape(sync: &HostSync, state: &mut AppState) -> bool {
+    state.vim.clear_pending();
+
+    // Layer 4: peel right inspector modes before returning focus to Composer.
+    if state.focus == Focus::Files {
+        if state.inspector.tab == InspectorTab::Preview
+            && state.inspector.mode == PreviewMode::Source
+        {
+            if !state.inspector.toggle_source_mode() {
+                state.inspector.mode = PreviewMode::Reading;
+            }
+            return true;
+        }
+        if state.inspector.tab == InspectorTab::Preview {
+            state.inspector.tab = InspectorTab::Files;
+            return true;
+        }
+        state.focus = Focus::Composer;
+        state.compact_pane = CompactPane::Session;
+        return true;
+    }
+
+    // Layer 5: exit rail focus back to Composer.
+    if matches!(state.focus, Focus::Sidebar | Focus::Stream) {
+        state.focus = Focus::Composer;
+        state.compact_pane = CompactPane::Session;
+        return true;
+    }
+
+    // Layer 6: close read-only history preview.
+    if state.history_preview.is_some() {
+        state.history_preview = None;
+        return true;
+    }
+
+    // Layer 7: dismiss blank-optional confirmation warning on user input form.
+    if input_prompts::clear_confirm_blank_optional(state) {
+        return true;
+    }
+
+    // Layer 8: double-Esc guard before stopping a running turn from Composer.
+    if is_turn_running(state) {
+        let now = Instant::now();
+        if state
+            .cancel_armed_until
+            .is_some_and(|deadline| now < deadline)
+        {
+            state.cancel_armed_until = None;
+            actions::cancel_turn(sync, state);
+        } else {
+            state.cancel_armed_until = Some(now + ESC_CANCEL_ARM_WINDOW);
+            state.set_toast(text(state.lang, Key::StatusCancelArmed), false);
+        }
+        return true;
+    }
+
+    false
+}
+
+fn handle_vim_window_prefix(state: &mut AppState, key: KeyEvent) -> bool {
+    state.vim.pending_w = false;
+    match key.code {
+        KeyCode::Char('h') | KeyCode::Char('H') | KeyCode::Left => {
+            state.left_visible = true;
+            state.dual_show_right = false;
+            state.compact_pane = CompactPane::Workspaces;
+            state.focus = Focus::Sidebar;
+        }
+        KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Down => {
+            state.compact_pane = CompactPane::Session;
+            state.focus = Focus::Composer;
+        }
+        KeyCode::Char('k') | KeyCode::Char('K') | KeyCode::Up => {
+            state.compact_pane = CompactPane::Session;
+            state.focus = Focus::Stream;
+        }
+        KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Right => {
+            state.right_visible = true;
+            state.dual_show_right = true;
+            state.compact_pane = CompactPane::Files;
+            state.focus = Focus::Files;
+        }
+        KeyCode::Char('w') | KeyCode::Char('W') => {
+            cycle_focus(state, true);
+        }
+        _ => {}
+    }
+    true
+}
 
 pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> bool {
     if key.kind == KeyEventKind::Release {
@@ -23,13 +206,31 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let pure_ctrl = ctrl && !alt && !shift;
 
-    // Top-level overlay intercepts all keys when open.
+    // Any non-Esc key disarms double-Esc turn cancellation.
+    if key.code != KeyCode::Esc && state.cancel_armed_until.take().is_some() {
+        let armed_msg = text(state.lang, Key::StatusCancelArmed);
+        if state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg == armed_msg)
+        {
+            state.toast = None;
+        }
+    }
+
+    // Ctrl+C single-key layered close / immediate turn stop / clear draft / detach hint.
+    if pure_ctrl && key.code == KeyCode::Char('c') {
+        return handle_ctrl_c(sync, state);
+    }
+
+    // Layer 1: top-level overlay intercepts all keys when open.
     if state.overlay.is_some() {
         return input_modes::handle_overlay_key(sync, state, key);
     }
 
-    // Active Vim command (`:`) or search (`/`) prompt line.
+    // Layer 2a: active Vim command (`:`) or search (`/`) prompt line.
     if state.vim.command_input.is_some() || state.vim.search_input.is_some() {
         return input_vim::handle_vim_prompt_key(sync, state, key);
     }
@@ -47,8 +248,12 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         settings_actions::open_stats(sync, state);
         return true;
     }
+    if ctrl && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
+        actions::open_model_picker(state);
+        return true;
+    }
 
-    // Global detach shortcut in Default mode (Vim handles Ctrl+d scrolling in Normal mode).
+    // Global detach shortcut in Default mode (Vim handles Ctrl+D scrolling in Normal mode).
     if ctrl
         && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
         && (state.keymap_mode == TuiKeymapMode::Default || state.vim.mode == VimMode::Insert)
@@ -78,14 +283,20 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         return input_modes::save_inspector_file(state);
     }
 
-    // Pane visibility toggles.
+    // Pane visibility toggles and direct focus jumps.
     if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
         state.left_visible = !state.left_visible;
+        if !state.left_visible && state.focus == Focus::Sidebar {
+            state.focus = Focus::Composer;
+        }
         return true;
     }
-    if ctrl && matches!(key.code, KeyCode::Char('\\')) {
+    if ctrl && key.code == KeyCode::Char('\\') {
         state.right_visible = !state.right_visible;
         state.dual_show_right = !state.dual_show_right;
+        if !state.right_visible && state.focus == Focus::Files {
+            state.focus = Focus::Composer;
+        }
         return true;
     }
     if alt {
@@ -109,7 +320,16 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
                 state.focus = Focus::Files;
                 return true;
             }
-            KeyCode::Enter if !state.is_composer_disabled() && state.picker.is_none() => {
+            KeyCode::Char('4') => {
+                state.compact_pane = CompactPane::Session;
+                state.focus = Focus::Stream;
+                return true;
+            }
+            KeyCode::Enter
+                if state.focus == Focus::Composer
+                    && !state.is_composer_disabled()
+                    && state.picker.is_none() =>
+            {
                 state.composer.insert_newline();
                 return true;
             }
@@ -117,76 +337,129 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         }
     }
 
-    // Active upward inline picker intercepts navigation keys.
+    // Layer 2b: active upward inline picker intercepts navigation keys.
     if state.picker.is_some() {
-        return handle_picker_key(sync, state, key);
+        return input_prompts::handle_picker_key(sync, state, key);
     }
 
-    // Vim modal handling when enabled.
-    if state.keymap_mode == TuiKeymapMode::Vim {
-        if state.vim.mode == VimMode::Insert && key.code == KeyCode::Esc {
-            state.vim.mode = VimMode::Normal;
-            state.vim.clear_pending();
-            return true;
-        }
-        if state.vim.mode == VimMode::Normal
-            && !(state.focus == Focus::Files && state.inspector.tab == InspectorTab::Files)
-        {
-            return input_vim::handle_vim_normal_key(sync, state, key);
-        }
-    }
-
-    // Focused inspector handles file tree navigation, reading scroll, and source editing.
-    if state.focus == Focus::Files && input_modes::handle_inspector_key(state, key) {
+    // Global F6 pane cycle when no overlay/picker/prompt is open.
+    if key.code == KeyCode::F(6) && !ctrl && !alt && !shift {
+        cycle_focus(state, true);
         return true;
     }
 
-    // Esc stops the running turn when no picker/overlay is open (Default mode).
+    // Layer 3: exit Vim Insert mode back to Normal before lower Esc layers.
+    if state.keymap_mode == TuiKeymapMode::Vim
+        && state.vim.mode == VimMode::Insert
+        && key.code == KeyCode::Esc
+    {
+        state.vim.mode = VimMode::Normal;
+        state.vim.clear_pending();
+        return true;
+    }
+
+    // Layers 4-8: unified Esc peeling shared by Default and Vim Normal modes.
     if key.code == KeyCode::Esc {
-        if state.history_preview.is_some() {
-            state.history_preview = None;
+        return handle_escape(sync, state);
+    }
+
+    // Vim Normal `Ctrl+W` window prefix works across all panes.
+    if state.keymap_mode == TuiKeymapMode::Vim && state.vim.mode == VimMode::Normal {
+        if state.vim.pending_w {
+            return handle_vim_window_prefix(state, key);
+        }
+        if ctrl && !alt && matches!(key.code, KeyCode::Char('w') | KeyCode::Char('W')) {
+            state.vim.pending_w = true;
             return true;
         }
-        actions::cancel_turn(sync, state);
+    }
+
+    let in_source_edit = state.focus == Focus::Files
+        && state.inspector.tab == InspectorTab::Preview
+        && state.inspector.mode == PreviewMode::Source;
+    let is_plain_tab = key.code == KeyCode::Tab && !shift && !ctrl && !alt;
+    let is_backtab = key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift);
+
+    // Tab / Shift+Tab cross-pane switching.
+    if state.focus != Focus::Composer && !in_source_edit {
+        if is_plain_tab {
+            cycle_focus(state, true);
+            return true;
+        }
+        if is_backtab {
+            cycle_focus(state, false);
+            return true;
+        }
+    } else if state.focus == Focus::Composer
+        && !input_prompts::has_pending_user_input(state)
+        && state.composer.is_empty()
+        && is_plain_tab
+    {
+        cycle_focus(state, true);
         return true;
     }
 
-    // Global model / thought shortcuts.
-    if ctrl && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
-        actions::open_model_picker(state);
+    // Unmodified `i` in non-Source non-Composer panes jumps straight into Composer input.
+    if state.focus != Focus::Composer
+        && !in_source_edit
+        && key.code == KeyCode::Char('i')
+        && !ctrl
+        && !alt
+        && !shift
+    {
+        state.focus = Focus::Composer;
+        state.compact_pane = CompactPane::Session;
+        if state.keymap_mode == TuiKeymapMode::Vim {
+            state.vim.mode = VimMode::Insert;
+            state.vim.clear_pending();
+        }
         return true;
     }
-    if key.code == KeyCode::BackTab && !has_pending_user_input(state) {
+
+    // Toggle latest thought block with Ctrl+T in Composer or Stream.
+    if pure_ctrl
+        && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
+        && matches!(state.focus, Focus::Composer | Focus::Stream)
+    {
+        actions::toggle_latest_thought(state);
+        return true;
+    }
+
+    // Strict focus dispatch: non-Composer panes always consume every key (zero leak).
+    match state.focus {
+        Focus::Sidebar => return input_rails::handle_sidebar_key(sync, state, key),
+        Focus::Stream => return input_rails::handle_stream_key(sync, state, key),
+        Focus::Files => {
+            if state.keymap_mode == TuiKeymapMode::Vim
+                && state.vim.mode == VimMode::Normal
+                && state.inspector.tab == InspectorTab::Preview
+            {
+                return input_vim::handle_vim_normal_key(sync, state, key);
+            }
+            return input_modes::handle_inspector_key(state, key);
+        }
+        Focus::Composer => {}
+    }
+
+    // Composer Shift+Tab cycles thought level when no multi-question form is active.
+    if is_backtab && !input_prompts::has_pending_user_input(state) {
         actions::cycle_thought_level(sync, state);
         return true;
     }
 
-    // Pending approval quick keys when composer is empty (y / a / n or 1 / 2 / 3).
-    if state.composer.is_empty()
-        && state.history_preview.is_none()
-        && let Some(approval_id) = active_approval_id(state)
-    {
-        let decision = match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Char('1') => {
-                Some(ApprovalDecision::AllowOnce)
-            }
-            KeyCode::Char('a') | KeyCode::Char('A') | KeyCode::Char('2') => {
-                Some(ApprovalDecision::AllowAlways)
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('3') => {
-                Some(ApprovalDecision::Deny)
-            }
-            _ => None,
-        };
-        if let Some(decision) = decision {
-            actions::decide_approval(sync, state, approval_id, decision);
-            return true;
-        }
+    // Vim modal handling inside Composer.
+    if state.keymap_mode == TuiKeymapMode::Vim && state.vim.mode == VimMode::Normal {
+        return input_vim::handle_vim_normal_key(sync, state, key);
+    }
+
+    // Pending approval quick keys & arrows when composer is empty.
+    if input_prompts::handle_approval_key(sync, state, key) {
+        return true;
     }
 
     // Active multi-question user input prompt takes precedence over the composer.
-    if state.history_preview.is_none() && has_pending_user_input(state) {
-        return handle_user_input_key(sync, state, key);
+    if state.history_preview.is_none() && input_prompts::has_pending_user_input(state) {
+        return input_prompts::handle_user_input_key(sync, state, key);
     }
 
     // `q` in empty composer detaches cleanly.
@@ -195,7 +468,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         return true;
     }
 
-    // Stream scrolling via PageUp / PageDown.
+    // Stream scrolling via PageUp / PageDown while focused on Composer.
     match key.code {
         KeyCode::PageUp => {
             if let Some(transcript) = state.active_transcript_mut() {
@@ -228,12 +501,12 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         }
         KeyCode::Backspace => {
             state.composer.backspace();
-            sync_slash_picker(state);
+            input_prompts::sync_slash_picker(state);
             true
         }
         KeyCode::Delete => {
             state.composer.delete();
-            sync_slash_picker(state);
+            input_prompts::sync_slash_picker(state);
             true
         }
         KeyCode::Left => {
@@ -254,7 +527,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         }
         KeyCode::Char(ch) if !ctrl && !alt => {
             state.composer.insert_char(ch);
-            sync_slash_picker(state);
+            input_prompts::sync_slash_picker(state);
             true
         }
         _ => false,
@@ -262,7 +535,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
 }
 
 pub fn handle_paste(state: &mut AppState, raw: &str) -> bool {
-    if state.is_composer_disabled() {
+    if state.focus != Focus::Composer || state.is_composer_disabled() {
         return false;
     }
     state.composer.handle_paste(raw);
@@ -276,19 +549,26 @@ pub fn handle_mouse(
     hits: &HitMap,
 ) -> bool {
     match mouse.kind {
-        MouseEventKind::ScrollUp => {
-            if let Some(transcript) = state.active_transcript_mut() {
-                transcript.scroll_from_bottom = transcript.scroll_from_bottom.saturating_add(3);
-                return true;
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let up = mouse.kind == MouseEventKind::ScrollUp;
+            match hits.pane_at(mouse.column, mouse.row) {
+                Some(HitPane::Sidebar) => {
+                    input_rails::scroll_sidebar(state, if up { -1 } else { 1 });
+                    true
+                }
+                Some(HitPane::Files) => scroll_inspector_wheel(state, up),
+                Some(HitPane::Center) | None => {
+                    if let Some(transcript) = state.active_transcript_mut() {
+                        transcript.scroll_from_bottom = if up {
+                            transcript.scroll_from_bottom.saturating_add(3)
+                        } else {
+                            transcript.scroll_from_bottom.saturating_sub(3)
+                        };
+                        return true;
+                    }
+                    false
+                }
             }
-            false
-        }
-        MouseEventKind::ScrollDown => {
-            if let Some(transcript) = state.active_transcript_mut() {
-                transcript.scroll_from_bottom = transcript.scroll_from_bottom.saturating_sub(3);
-                return true;
-            }
-            false
         }
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let Some(action) = hits.hit_test(mouse.column, mouse.row).cloned() else {
@@ -298,526 +578,36 @@ pub fn handle_mouse(
                 }
                 return false;
             };
-            dispatch_hit(sync, state, action);
+            input_modes::dispatch_hit(sync, state, action);
             true
         }
         _ => false,
     }
 }
 
-fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: HitAction) {
-    match action {
-        HitAction::SelectLeftTab(tab) => {
-            state.left_tab = tab;
-            if tab == LeftTab::History {
-                sync.refresh_history(state);
-            }
-        }
-        HitAction::SelectCompactPane(pane) => {
-            state.compact_pane = pane;
-            state.focus = match pane {
-                CompactPane::Workspaces => Focus::Sidebar,
-                CompactPane::Session => Focus::Composer,
-                CompactPane::Files => Focus::Files,
-            };
-        }
-        HitAction::OpenNewSession => actions::open_new_session_picker(sync, state),
-        HitAction::SelectSession(id) => state.select_session(id),
-        HitAction::RetryExited(id) => actions::retry_exited_session(sync, state, id),
-        HitAction::DismissExited(id) => actions::dismiss_exited_session(sync, state, id),
-        HitAction::ConfirmDispatch { job_id, allow } => {
-            actions::confirm_dispatch(sync, state, job_id, allow);
-        }
-        HitAction::DismissReceipt(id) => actions::dismiss_receipt(sync, state, id),
-        HitAction::ActivateHistory(entry) => actions::activate_history_entry(sync, state, &entry),
-        HitAction::CloseHistoryPreview => state.history_preview = None,
-        HitAction::ToggleThought { turn, thought } => {
-            if let Some(transcript) = state.active_transcript_mut() {
-                transcript.toggle_thought(turn, thought);
-            }
-        }
-        HitAction::DecideApproval { id, decision } => {
-            actions::decide_approval(sync, state, id, decision);
-        }
-        HitAction::SelectInputOption {
-            input_id,
-            field,
-            option,
-            multi,
-        } => {
-            if let Some(transcript) = state.active_transcript_mut()
-                && let Some(form) = transcript.pending_user_inputs.get_mut(&input_id)
-            {
-                form.clear_confirm();
-                form.field_cursor = field;
-                match form.drafts.get_mut(field) {
-                    Some(FieldDraft::SingleSelect {
-                        selected,
-                        using_other,
-                        ..
-                    }) => {
-                        *selected = Some(option);
-                        *using_other = false;
-                    }
-                    Some(FieldDraft::MultiSelect { selected }) if multi => {
-                        if !selected.insert(option) {
-                            selected.remove(&option);
-                        }
-                    }
-                    Some(FieldDraft::Boolean { value }) => {
-                        *value = Some(option == 0);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        HitAction::SelectInputOther { input_id, field } => {
-            if let Some(transcript) = state.active_transcript_mut()
-                && let Some(form) = transcript.pending_user_inputs.get_mut(&input_id)
-            {
-                form.clear_confirm();
-                form.field_cursor = field;
-                if let Some(FieldDraft::SingleSelect {
-                    selected,
-                    using_other,
-                    ..
-                }) = form.drafts.get_mut(field)
-                {
-                    *selected = None;
-                    *using_other = true;
-                }
-            }
-        }
-        HitAction::SubmitUserInput(id) => actions::submit_user_input(sync, state, id),
-        HitAction::SkipUserInput(id) => actions::skip_user_input(sync, state, id),
-        HitAction::WithdrawQueued(id) => actions::withdraw_queued_turn(sync, state, id),
-        HitAction::RemovePaste(id) => state.composer.remove_paste(id),
-        HitAction::OpenModelPicker => actions::open_model_picker(state),
-        HitAction::OpenThoughtPicker => actions::open_thought_picker(state),
-        HitAction::OpenPermissionPicker => actions::open_permission_picker(state),
-        HitAction::PickItem(index) => apply_picker_choice(sync, state, index),
-        HitAction::SelectInspectorTab(tab) => {
-            state.inspector.tab = tab;
-            state.focus = Focus::Files;
-        }
-        HitAction::ToggleInspectorDir(path) => {
-            state.inspector.toggle_dir(path);
-            state.focus = Focus::Files;
-        }
-        HitAction::OpenInspectorFile(path) => {
-            state.inspector.open_file_from_tree(path);
-            state.focus = Focus::Files;
-        }
-        HitAction::OpenPath { path, line } => {
-            settings_actions::open_inspector_path(state, path, line);
-        }
-        HitAction::ToggleInspectorSource => {
-            state.inspector.toggle_source_mode();
-            state.focus = Focus::Files;
-        }
-        HitAction::OpenExternalEditor => actions::request_open_editor(state),
-        HitAction::InspectorBack => {
-            state.inspector.tab = InspectorTab::Files;
-            state.focus = Focus::Files;
-        }
-        HitAction::OpenQuickJump => settings_actions::open_quick_jump(sync, state),
-        HitAction::OpenStats => settings_actions::open_stats(sync, state),
-        HitAction::OpenSettings => {
-            settings_actions::open_settings(sync, state, SettingsTab::Appearance);
-        }
-        HitAction::CloseOverlay => state.overlay = None,
-        HitAction::QuickJumpPick(idx) => {
-            if let Some(OverlayState::QuickJump(qj)) = &mut state.overlay {
-                qj.selected = idx;
-            }
-            settings_actions::activate_quick_jump(sync, state);
-        }
-        HitAction::SelectStatsTab(tab) => {
-            if let Some(OverlayState::Stats(st)) = &mut state.overlay {
-                st.tab = tab;
-                st.scroll = 0;
-            }
-        }
-        HitAction::SelectStatsWindow(window) => {
-            settings_actions::set_stats_window(sync, state, window);
-        }
-        HitAction::ExportStats(format) => settings_actions::export_current_stats(state, format),
-        HitAction::SelectSettingsTab(tab) => {
-            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                s.tab = tab;
-                s.selected = 0;
-                s.custom_theme_editor = None;
-            }
-        }
-        HitAction::SettingsToggleLanguage => settings_actions::cycle_language(sync, state),
-        HitAction::SettingsCycleTheme => settings_actions::cycle_theme(sync, state, true),
-        HitAction::SettingsToggleKeymap => settings_actions::cycle_keymap(sync, state),
-        HitAction::SettingsCycleProtocol => {
-            settings_actions::cycle_graphics_protocol(sync, state);
-        }
-        HitAction::SettingsOpenCustomTheme => settings_actions::open_custom_theme_editor(state),
-        HitAction::SettingsSaveCustomTheme => settings_actions::save_custom_theme(sync, state),
-        HitAction::SettingsCancelCustomTheme => {
-            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                s.custom_theme_editor = None;
-            }
-        }
-        HitAction::SettingsToggleSharedDaemon => settings_actions::toggle_host_shared(sync, state),
-        HitAction::SettingsToggleClosePolicy => {
-            settings_actions::toggle_host_close_policy(sync, state);
-        }
-        HitAction::SettingsProbeTool(engine_id) => {
-            settings_actions::trigger_tool_probe(sync, state, engine_id);
-        }
-        HitAction::SettingsPromoteProfile {
-            profile_idx,
-            candidate_idx,
-        } => {
-            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                s.routing_profile_idx = profile_idx;
-                s.routing_candidate_idx = candidate_idx;
-            }
-            settings_actions::promote_selected_candidate(sync, state);
-        }
-        HitAction::SettingsEditConfig => actions::request_edit_config(state),
-        HitAction::FocusComposer => state.focus = Focus::Composer,
-        HitAction::Noop => {}
-        HitAction::SelectWorkspace(ws_id) => {
-            state.selected_workspace = Some(ws_id);
-            if state.left_tab == LeftTab::History {
-                sync.refresh_history(state);
-            }
-            state.refresh_inspector_root();
-        }
-    }
-}
-
-fn sync_slash_picker(state: &mut AppState) {
-    if state.composer.pasted_blocks.is_empty()
-        && state.composer.text.starts_with('/')
-        && !state.composer.text.contains(' ')
-        && !state.composer.text.contains('\n')
-    {
-        state.picker = Some(PickerState::Slash {
-            selected: 0,
-            filter: state.composer.text.clone(),
-        });
-    } else if matches!(state.picker, Some(PickerState::Slash { .. })) {
-        state.picker = None;
-    }
-}
-
-fn handle_picker_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> bool {
-    if key.code == KeyCode::Esc {
-        state.picker = None;
+fn scroll_inspector_wheel(state: &mut AppState, up: bool) -> bool {
+    if state.inspector.tab == InspectorTab::Files {
+        state.inspector.move_tree_cursor(if up { -3 } else { 3 });
         return true;
     }
-    let Some(picker) = state.picker.as_mut() else {
-        return false;
-    };
-    let count = match picker {
-        PickerState::Model { items, .. } | PickerState::Thought { items, .. } => items.len(),
-        PickerState::Permission { .. } => 2,
-        PickerState::Slash { filter, .. } => SlashCommand::filtered(filter).len(),
-        PickerState::NewSession {
-            step,
-            workspaces,
-            engines,
-            ..
-        } => match step {
-            NewSessionStep::Workspace => workspaces.len(),
-            NewSessionStep::Tool => engines.len(),
-        },
-    };
-    match key.code {
-        KeyCode::Up => {
-            let sel = picker_selected_mut(picker);
-            if count > 0 {
-                *sel = (*sel + count - 1) % count;
-            }
-            true
-        }
-        KeyCode::Down => {
-            let sel = picker_selected_mut(picker);
-            if count > 0 {
-                *sel = (*sel + 1) % count;
-            }
-            true
-        }
-        KeyCode::Enter => {
-            let sel = *picker_selected_mut(picker);
-            apply_picker_choice(sync, state, sel);
-            true
-        }
-        KeyCode::Backspace if matches!(picker, PickerState::Slash { .. }) => {
-            state.composer.backspace();
-            sync_slash_picker(state);
-            true
-        }
-        KeyCode::Char(ch)
-            if matches!(picker, PickerState::Slash { .. })
-                && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-        {
-            if ch == ' ' {
-                state.composer.insert_char(ch);
-                state.picker = None;
-            } else {
-                state.composer.insert_char(ch);
-                sync_slash_picker(state);
-            }
-            true
-        }
-        _ => true,
-    }
-}
-
-fn picker_selected_mut(picker: &mut PickerState) -> &mut usize {
-    match picker {
-        PickerState::Model { selected, .. }
-        | PickerState::Thought { selected, .. }
-        | PickerState::Permission { selected }
-        | PickerState::Slash { selected, .. }
-        | PickerState::NewSession { selected, .. } => selected,
-    }
-}
-
-fn apply_picker_choice(sync: &mut HostSync, state: &mut AppState, index: usize) {
-    let Some(picker) = state.picker.take() else {
-        return;
-    };
-    match picker {
-        PickerState::Model { items, .. } => {
-            if let Some((id, _)) = items.into_iter().nth(index) {
-                actions::set_model(sync, state, id);
-            }
-        }
-        PickerState::Thought { items, .. } => {
-            if let Some((id, _)) = items.into_iter().nth(index) {
-                actions::set_thought_level(sync, state, id);
-            }
-        }
-        PickerState::Permission { .. } => {
-            let mode = if index == 0 {
-                ProtocolPermissionMode::Interactive
-            } else {
-                ProtocolPermissionMode::AutoApprove
-            };
-            actions::set_permission_mode(sync, state, mode);
-        }
-        PickerState::Slash { filter, .. } => {
-            let cmds = SlashCommand::filtered(&filter);
-            if let Some(cmd) = cmds.get(index).copied() {
-                actions::run_slash_command(sync, state, cmd);
-            }
-        }
-        PickerState::NewSession {
-            step,
-            workspace,
-            workspaces,
-            engines,
-            ..
-        } => match step {
-            NewSessionStep::Workspace => {
-                if let Some((ws_id, _)) = workspaces.get(index).cloned() {
-                    if engines.len() == 1 {
-                        actions::create_session(sync, state, ws_id, engines[0].clone());
-                    } else {
-                        state.picker = Some(PickerState::NewSession {
-                            step: NewSessionStep::Tool,
-                            selected: 0,
-                            workspace: Some(ws_id),
-                            workspaces,
-                            engines,
-                        });
-                    }
+    if state.inspector.mode == PreviewMode::Source {
+        if let Some(ed) = &mut state.inspector.editor {
+            for _ in 0..3 {
+                if up {
+                    ed.move_up();
+                } else {
+                    ed.move_down();
                 }
             }
-            NewSessionStep::Tool => {
-                if let (Some(ws_id), Some(engine)) = (workspace, engines.get(index).cloned()) {
-                    actions::create_session(sync, state, ws_id, engine);
-                }
-            }
-        },
-    }
-}
-
-fn active_approval_id(state: &AppState) -> Option<anulus_core::agent::ApprovalId> {
-    state
-        .active_transcript()?
-        .pending_approvals
-        .keys()
-        .next()
-        .copied()
-}
-
-fn has_pending_user_input(state: &AppState) -> bool {
-    state
-        .active_transcript()
-        .is_some_and(|t| !t.pending_user_inputs.is_empty())
-}
-
-fn handle_user_input_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> bool {
-    let Some(input_id) = state
-        .active_transcript()
-        .and_then(|t| t.pending_user_inputs.keys().next().copied())
-    else {
-        return false;
-    };
-
-    if key.code == KeyCode::Enter {
-        actions::submit_user_input(sync, state, input_id);
-        return true;
-    }
-
-    let Some(transcript) = state.active_transcript_mut() else {
-        return false;
-    };
-    let Some(form) = transcript.pending_user_inputs.get_mut(&input_id) else {
-        return false;
-    };
-
-    match key.code {
-        KeyCode::Tab => {
-            form.next_field();
             return true;
         }
-        KeyCode::BackTab => {
-            form.prev_field();
-            return true;
-        }
-        _ => {}
-    }
-
-    let field_idx = form.field_cursor;
-    let Some(field) = form.request.fields.get(field_idx).cloned() else {
         return false;
-    };
-    let max_opts = field.options.len() + usize::from(field.allow_other);
-
-    match key.code {
-        KeyCode::Up => {
-            if max_opts > 0 {
-                form.option_cursor = (form.option_cursor + max_opts - 1) % max_opts;
-            }
-            true
-        }
-        KeyCode::Down => {
-            if max_opts > 0 {
-                form.option_cursor = (form.option_cursor + 1) % max_opts;
-            }
-            true
-        }
-        KeyCode::Char(' ') => {
-            form.clear_confirm();
-            match (field.kind, form.drafts.get_mut(field_idx)) {
-                (
-                    UserInputFieldKind::SingleSelect,
-                    Some(FieldDraft::SingleSelect {
-                        selected,
-                        using_other,
-                        other_text,
-                    }),
-                ) => {
-                    if *using_other {
-                        other_text.push(' ');
-                    } else if form.option_cursor < field.options.len() {
-                        *selected = Some(form.option_cursor);
-                        *using_other = false;
-                    } else if field.allow_other {
-                        *selected = None;
-                        *using_other = true;
-                    }
-                }
-                (UserInputFieldKind::MultiSelect, Some(FieldDraft::MultiSelect { selected })) => {
-                    if form.option_cursor < field.options.len()
-                        && !selected.insert(form.option_cursor)
-                    {
-                        selected.remove(&form.option_cursor);
-                    }
-                }
-                (UserInputFieldKind::Boolean, Some(FieldDraft::Boolean { value })) => {
-                    *value = Some(!value.unwrap_or(false));
-                }
-                (UserInputFieldKind::Text, Some(FieldDraft::Text { value })) => {
-                    value.push(' ');
-                }
-                _ => {}
-            }
-            true
-        }
-        KeyCode::Backspace => {
-            form.clear_confirm();
-            match form.drafts.get_mut(field_idx) {
-                Some(FieldDraft::Text { value }) | Some(FieldDraft::Number { value }) => {
-                    value.pop();
-                }
-                Some(FieldDraft::SingleSelect {
-                    using_other: true,
-                    other_text,
-                    ..
-                }) => {
-                    other_text.pop();
-                }
-                _ => {}
-            }
-            true
-        }
-        KeyCode::Char(ch) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-            form.clear_confirm();
-            match (field.kind, form.drafts.get_mut(field_idx)) {
-                (UserInputFieldKind::Boolean, Some(FieldDraft::Boolean { value })) => {
-                    match ch.to_ascii_lowercase() {
-                        'y' | '1' => *value = Some(true),
-                        'n' | '0' => *value = Some(false),
-                        _ => {}
-                    }
-                }
-                (UserInputFieldKind::Text, Some(FieldDraft::Text { value })) => value.push(ch),
-                (
-                    UserInputFieldKind::Integer | UserInputFieldKind::Number,
-                    Some(FieldDraft::Number { value }),
-                ) => {
-                    if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.') {
-                        value.push(ch);
-                    }
-                }
-                (
-                    UserInputFieldKind::SingleSelect,
-                    Some(FieldDraft::SingleSelect {
-                        selected,
-                        using_other,
-                        other_text,
-                    }),
-                ) => {
-                    if *using_other && field.allow_other {
-                        other_text.push(ch);
-                    } else if let Some(digit) = ch.to_digit(10)
-                        && digit >= 1
-                        && (digit as usize) <= field.options.len()
-                    {
-                        *selected = Some((digit - 1) as usize);
-                        *using_other = false;
-                    } else if field.allow_other {
-                        *selected = None;
-                        *using_other = true;
-                        other_text.push(ch);
-                    }
-                }
-                (UserInputFieldKind::MultiSelect, Some(FieldDraft::MultiSelect { selected })) => {
-                    if let Some(digit) = ch.to_digit(10)
-                        && digit >= 1
-                        && (digit as usize) <= field.options.len()
-                    {
-                        let idx = (digit - 1) as usize;
-                        if !selected.insert(idx) {
-                            selected.remove(&idx);
-                        }
-                    }
-                }
-                _ => {}
-            }
-            true
-        }
-        _ => false,
     }
+    let max_s = state.inspector.preview_lines.len().saturating_sub(1);
+    state.inspector.preview_scroll = if up {
+        state.inspector.preview_scroll.saturating_sub(3)
+    } else {
+        state.inspector.preview_scroll.saturating_add(3).min(max_s)
+    };
+    true
 }

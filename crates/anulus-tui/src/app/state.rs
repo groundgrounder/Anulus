@@ -100,6 +100,7 @@ pub enum SlashCommand {
     Editor,
     History,
     Cancel,
+    Withdraw,
     Detach,
     Help,
 }
@@ -116,6 +117,7 @@ impl SlashCommand {
         Self::Editor,
         Self::History,
         Self::Cancel,
+        Self::Withdraw,
         Self::Detach,
         Self::Help,
     ];
@@ -132,6 +134,7 @@ impl SlashCommand {
             Self::Editor => "/editor",
             Self::History => "/history",
             Self::Cancel => "/cancel",
+            Self::Withdraw => "/withdraw",
             Self::Detach => "/detach",
             Self::Help => "/help",
         }
@@ -149,6 +152,7 @@ impl SlashCommand {
             Self::Editor => Key::SlashCmdEditorDesc,
             Self::History => Key::SlashCmdHistoryDesc,
             Self::Cancel => Key::SlashCmdCancelDesc,
+            Self::Withdraw => Key::SlashCmdWithdrawDesc,
             Self::Detach => Key::SlashCmdDetachDesc,
             Self::Help => Key::SlashCmdHelpDesc,
         }
@@ -198,6 +202,11 @@ pub struct AppState {
     pub history_preview: Option<HistoryPreview>,
     pub transcripts: BTreeMap<String, SessionTranscript>,
     pub sidebar_scroll: usize,
+    pub sidebar_selected: usize,
+    pub stream_target_idx: Option<usize>,
+    pub approval_selected: usize,
+    pub cancel_armed_until: Option<Instant>,
+    pub viewport_cols: u16,
     pub composer: ComposerState,
     pub picker: Option<PickerState>,
     pub overlay: Option<OverlayState>,
@@ -265,6 +274,11 @@ impl AppState {
             history_preview: None,
             transcripts: BTreeMap::new(),
             sidebar_scroll: 0,
+            sidebar_selected: 0,
+            stream_target_idx: None,
+            approval_selected: 0,
+            cancel_armed_until: None,
+            viewport_cols: 156,
             composer: ComposerState::default(),
             picker: None,
             overlay: None,
@@ -368,6 +382,9 @@ impl AppState {
             self.inspector.load_root(session.cwd.clone());
         }
         self.active_session_id = Some(session_id);
+        self.stream_target_idx = None;
+        self.approval_selected = 0;
+        self.cancel_armed_until = None;
         self.compact_pane = CompactPane::Session;
     }
 

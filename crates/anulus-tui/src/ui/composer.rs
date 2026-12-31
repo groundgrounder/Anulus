@@ -5,7 +5,10 @@ use super::{
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
-    app::state::{AppState, NewSessionStep, PickerState, SlashCommand, VimMode},
+    app::{
+        input_rails::count_stream_turn_targets,
+        state::{AppState, Focus, NewSessionStep, PickerState, SlashCommand, VimMode},
+    },
     i18n::{Key, fmt1, role_badge, text},
 };
 use anulus_core::{ProtocolPermissionMode, TuiKeymapMode, agent::PlanEntryStatus};
@@ -128,14 +131,31 @@ pub fn render_composer(
     // Queued user turns strip with withdraw action
     if state.history_preview.is_none()
         && let Some(transcript) = state.active_transcript()
+        && !transcript.queued_turns.is_empty()
     {
-        for queued in transcript.queued_turns.iter().take(3) {
+        let q_base = if state.focus == Focus::Stream && state.stream_target_idx.is_some() {
+            count_stream_turn_targets(state)
+        } else {
+            0
+        };
+        for (q_idx, queued) in transcript.queued_turns.iter().take(3).enumerate() {
             if y >= bottom.saturating_sub(2) {
                 break;
             }
+            let is_focused =
+                state.focus == Focus::Stream && state.stream_target_idx == Some(q_base + q_idx);
+            let bg = if is_focused {
+                theme.surface
+            } else {
+                theme.base
+            };
+            if is_focused {
+                fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
+            }
             let withdraw = text(state.lang, Key::WithdrawBtn);
             let ww = display_width(withdraw) as u16;
-            let prefix = format!("{}: ", text(state.lang, Key::QueuedLabel));
+            let marker = if is_focused { "› " } else { "" };
+            let prefix = format!("{marker}{}: ", text(state.lang, Key::QueuedLabel));
             let line = format!("{prefix}{}", queued.text.replace('\n', " "));
             let text_budget = inner_w.saturating_sub(ww as usize + 2);
             put_text(
@@ -144,17 +164,20 @@ pub fn render_composer(
                 y,
                 max_x,
                 &truncate_width(&line, text_budget),
-                Style::default().fg(theme.muted).bg(theme.base),
+                Style::default()
+                    .fg(if is_focused { theme.fg } else { theme.muted })
+                    .bg(bg),
             );
             let wx = max_x.saturating_sub(ww);
-            let end = put_text(
-                buf,
-                wx,
-                y,
-                max_x,
-                withdraw,
-                Style::default().fg(theme.warn).bg(theme.base),
-            );
+            let w_style = if is_focused {
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(bg)
+                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(theme.warn).bg(bg)
+            };
+            let end = put_text(buf, wx, y, max_x, withdraw, w_style);
             hits.push(
                 Rect::new(wx, y, end.saturating_sub(wx), 1),
                 HitAction::WithdrawQueued(queued.id),
@@ -200,7 +223,11 @@ pub fn render_composer(
     // Prompt input row(s)
     let meta_y = bottom.saturating_sub(1);
     let disabled = state.is_composer_disabled();
-    let glyph_color = if disabled { theme.muted } else { theme.accent };
+    let glyph_color = if disabled || state.focus != Focus::Composer {
+        theme.muted
+    } else {
+        theme.accent
+    };
     let mut cursor_pos = None;
     hits.push(
         Rect::new(area.left(), y, area.width, meta_y.saturating_sub(y)),
@@ -256,7 +283,8 @@ pub fn render_composer(
                     &truncate_width(text(state.lang, Key::ComposerPlaceholder), inner_w),
                     Style::default().fg(theme.muted).bg(theme.base),
                 );
-                if state.picker.is_none()
+                if state.focus == Focus::Composer
+                    && state.picker.is_none()
                     && state.overlay.is_none()
                     && state
                         .active_transcript()
@@ -279,7 +307,8 @@ pub fn render_composer(
                         Style::default().fg(theme.fg).bg(theme.base),
                     );
                 }
-                if state.picker.is_none()
+                if state.focus == Focus::Composer
+                    && state.picker.is_none()
                     && state.overlay.is_none()
                     && state
                         .active_transcript()

@@ -6,6 +6,8 @@ pub mod editor_state;
 pub mod external_editor;
 pub mod input;
 mod input_modes;
+pub mod input_prompts;
+pub mod input_rails;
 mod input_vim;
 mod inspector_state;
 pub mod overlays;
@@ -178,6 +180,7 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
     host_sync.bootstrap(&mut app_state);
 
     let (mut cols, mut rows) = crossterm::terminal::size().unwrap_or((120, 36));
+    app_state.viewport_cols = cols;
     let mut hits = ui::layout::HitMap::default();
     let mut dirty = true;
 
@@ -280,6 +283,7 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
             Ok(LoopMessage::Term(TermEvent::Resize(w, h))) => {
                 cols = w;
                 rows = h;
+                app_state.viewport_cols = w;
                 app_state.cell_px = cell_pixel_size();
                 dirty = true;
             }

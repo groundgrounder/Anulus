@@ -90,9 +90,13 @@ fn execute_ex_command(sync: &mut HostSync, state: &mut AppState, raw: &str) {
     }
 }
 
-pub fn handle_vim_normal_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> bool {
+pub fn handle_vim_normal_key(_sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let in_reading_preview = state.focus == Focus::Files
+        && state.inspector.tab == InspectorTab::Preview
+        && state.inspector.mode == PreviewMode::Reading;
     let editing_source = state.focus == Focus::Files
         && state.inspector.tab == InspectorTab::Preview
         && state.inspector.mode == PreviewMode::Source
@@ -129,8 +133,12 @@ pub fn handle_vim_normal_key(sync: &mut HostSync, state: &mut AppState, key: Key
                 }
                 return true;
             }
-            _ => return false,
+            _ => return true,
         }
+    }
+
+    if in_reading_preview {
+        return handle_vim_reading_preview_key(state, key, alt, shift);
     }
 
     if state.vim.pending_g {
@@ -386,13 +394,77 @@ pub fn handle_vim_normal_key(sync: &mut HostSync, state: &mut AppState, key: Key
         KeyCode::Esc => {
             if state.history_preview.is_some() {
                 state.history_preview = None;
-            } else {
-                actions::cancel_turn(sync, state);
             }
             true
         }
         _ => true,
     }
+}
+
+fn handle_vim_reading_preview_key(
+    state: &mut AppState,
+    key: KeyEvent,
+    alt: bool,
+    shift: bool,
+) -> bool {
+    if state.vim.pending_g {
+        state.vim.pending_g = false;
+        if key.code == KeyCode::Char('g') {
+            state.inspector.preview_scroll = 0;
+            return true;
+        }
+    }
+    state.vim.pending_d = false;
+    let max_s = state.inspector.preview_lines.len().saturating_sub(1);
+    match key.code {
+        KeyCode::Char(':') => {
+            state.vim.command_input = Some(String::new());
+        }
+        KeyCode::Char('/') => {
+            state.vim.search_input = Some(String::new());
+        }
+        KeyCode::Char('n') => {
+            if let Some(q) = state.vim.last_search.clone() {
+                run_search(state, &q, true);
+            }
+        }
+        KeyCode::Char('N') => {
+            if let Some(q) = state.vim.last_search.clone() {
+                run_search(state, &q, false);
+            }
+        }
+        KeyCode::Char('g') => {
+            state.vim.pending_g = true;
+        }
+        KeyCode::Char('G') => {
+            state.inspector.preview_scroll = max_s;
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            state.inspector.preview_scroll =
+                state.inspector.preview_scroll.saturating_add(1).min(max_s);
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            state.inspector.preview_scroll = state.inspector.preview_scroll.saturating_sub(1);
+        }
+        KeyCode::PageDown => {
+            state.inspector.preview_scroll =
+                state.inspector.preview_scroll.saturating_add(12).min(max_s);
+        }
+        KeyCode::PageUp => {
+            state.inspector.preview_scroll = state.inspector.preview_scroll.saturating_sub(12);
+        }
+        KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') if !alt => {
+            state.inspector.tab = InspectorTab::Files;
+        }
+        KeyCode::Char('e') if !alt && !shift => {
+            state.inspector.toggle_source_mode();
+        }
+        KeyCode::Char('o') if !alt && !shift => {
+            actions::request_open_editor(state);
+        }
+        _ => {}
+    }
+    true
 }
 
 fn run_search(state: &mut AppState, query: &str, forward: bool) {

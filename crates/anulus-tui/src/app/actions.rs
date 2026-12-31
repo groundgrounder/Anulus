@@ -5,7 +5,7 @@ use super::{
     settings_actions,
     state::{
         AppState, CompactPane, HistoryPreview, LeftTab, NewSessionStep, PickerState,
-        SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt, workspace_role_for,
+        SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt, TurnBlock, workspace_role_for,
     },
     sync::HostSync,
 };
@@ -122,6 +122,10 @@ pub fn execute_slash_line(sync: &mut HostSync, state: &mut AppState, line: &str)
             cancel_turn(sync, state);
             true
         }
+        "/withdraw" => {
+            withdraw_latest_queued_turn(sync, state);
+            true
+        }
         "/detach" | "/quit" | "/exit" => {
             state.should_quit = true;
             true
@@ -155,6 +159,7 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
             sync.refresh_history(state);
         }
         SlashCommand::Cancel => cancel_turn(sync, state),
+        SlashCommand::Withdraw => withdraw_latest_queued_turn(sync, state),
         SlashCommand::Detach => state.should_quit = true,
         SlashCommand::Help => state.set_toast(text(state.lang, Key::HelpToast), false),
     }
@@ -197,6 +202,7 @@ pub fn request_edit_config(state: &mut AppState) {
 }
 
 pub fn cancel_turn(sync: &HostSync, state: &mut AppState) {
+    state.cancel_armed_until = None;
     let Some(session_id) = state.active_session_id.as_deref() else {
         return;
     };
@@ -206,6 +212,20 @@ pub fn cancel_turn(sync: &HostSync, state: &mut AppState) {
             fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
             false,
         ),
+    }
+}
+
+pub fn toggle_latest_thought(state: &mut AppState) {
+    let Some(transcript) = state.active_transcript_mut() else {
+        return;
+    };
+    for block in transcript.turns.iter_mut().rev() {
+        if let TurnBlock::Assistant { thoughts, .. } = block
+            && let Some(thought) = thoughts.last_mut()
+        {
+            thought.expanded = !thought.expanded;
+            return;
+        }
     }
 }
 
@@ -228,6 +248,7 @@ pub fn decide_approval(
         );
     } else if let Some(transcript) = state.transcripts.get_mut(&session_id) {
         transcript.pending_approvals.remove(&approval_id);
+        state.approval_selected = 0;
     }
 }
 
@@ -278,6 +299,17 @@ pub fn skip_user_input(sync: &mut HostSync, state: &mut AppState, input_id: User
     } else if let Some(transcript) = state.transcripts.get_mut(&session_id) {
         transcript.pending_user_inputs.remove(&input_id);
     }
+}
+
+pub fn withdraw_latest_queued_turn(sync: &mut HostSync, state: &mut AppState) {
+    let Some(queued_id) = state
+        .active_transcript()
+        .and_then(|t| t.queued_turns.last().map(|q| q.id))
+    else {
+        state.set_toast(text(state.lang, Key::StatusNoQueuedTurn), false);
+        return;
+    };
+    withdraw_queued_turn(sync, state, queued_id);
 }
 
 pub fn withdraw_queued_turn(sync: &mut HostSync, state: &mut AppState, queued_id: u64) {

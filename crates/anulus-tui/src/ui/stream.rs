@@ -8,7 +8,7 @@ use super::{
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
-    app::state::{AppState, TurnBlock},
+    app::state::{AppState, Focus, TurnBlock},
     diagram::kitty::{image_id_color, placeholder_cell},
     i18n::{Key, TuiLanguage, role_badge, text},
     theme::Theme,
@@ -16,14 +16,20 @@ use crate::{
 use anulus_core::{
     TurnOrigin,
     agent::{ApprovalDisposition, SessionState, TurnStatus},
-    document::location::{find_paths, location},
+    document::{
+        location::{
+            ResolvedLinkTarget, encode_plain_path_for_markdown, find_paths, location,
+            merge_detected_paths, resolve_markdown_link_target,
+        },
+        markdown_parser::{ParsedBlock, RichTextBlock, parse_document},
+    },
 };
 use ratatui_core::{
     buffer::{Buffer, CellDiffOption},
     layout::Rect,
     style::{Modifier, Style},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 struct StreamRow {
     rendered: RenderedLine,
@@ -60,6 +66,7 @@ pub fn render_center(
 ) -> Option<(u16, u16)> {
     let theme = &state.theme;
     fill_rect(buf, area, theme.base, theme.fg);
+    hits.push(area, HitAction::FocusComposer);
     if area.height == 0 || area.width < 12 {
         return None;
     }
@@ -139,6 +146,16 @@ fn render_header(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitM
     fill_rect(buf, area, theme.mantle, theme.fg);
     let y = area.top();
     let max_x = area.right().saturating_sub(1);
+    if state.focus == Focus::Stream {
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x,
+            "▍ ",
+            Style::default().fg(theme.accent).bg(theme.mantle),
+        );
+    }
     let mut cx = area.left() + 2;
 
     if let Some(preview) = &state.history_preview {
@@ -294,13 +311,25 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         image_registry: Some(&state.image_registry),
     };
 
+    let focused_target = (state.focus == Focus::Stream)
+        .then_some(state.stream_target_idx)
+        .flatten();
+    let mut target_cursor = 0usize;
     let mut rows: Vec<StreamRow> = Vec::new();
     for (turn_idx, block) in transcript.turns.iter().enumerate() {
         if turn_idx > 0 {
             rows.push(StreamRow::from_rendered(RenderedLine::empty()));
         }
         build_turn_rows(
-            turn_idx, block, content_w, theme, state.lang, &md_ctx, &mut rows,
+            turn_idx,
+            block,
+            content_w,
+            theme,
+            state.lang,
+            &md_ctx,
+            &mut target_cursor,
+            focused_target,
+            &mut rows,
         );
     }
 
@@ -354,6 +383,7 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_turn_rows(
     turn_idx: usize,
     block: &TurnBlock,
@@ -361,6 +391,8 @@ fn build_turn_rows(
     theme: &Theme,
     lang: TuiLanguage,
     md_ctx: &MarkdownContext<'_>,
+    target_cursor: &mut usize,
+    focused_target: Option<usize>,
     rows: &mut Vec<StreamRow>,
 ) {
     match block {
@@ -415,14 +447,28 @@ fn build_turn_rows(
 
             // Collapsible frameless thoughts (`▏` guide)
             for (t_idx, thought) in thoughts.iter().enumerate() {
+                let is_focused = focused_target == Some(*target_cursor);
+                *target_cursor += 1;
                 let arrow = if thought.expanded { "▾" } else { "▸" };
-                let label = format!("{arrow} {}", text(lang, Key::ThoughtLabel));
+                let marker = if is_focused { "› " } else { "" };
+                let label = format!("{marker}{arrow} {}", text(lang, Key::ThoughtLabel));
+                let row_style = if is_focused {
+                    Style::default()
+                        .fg(theme.accent)
+                        .bg(theme.surface)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.muted).bg(theme.base)
+                };
+                let mut rendered = RenderedLine::plain(label, row_style);
+                if is_focused {
+                    rendered = rendered.with_bg(theme.surface);
+                }
                 rows.push(
-                    StreamRow::plain(label, Style::default().fg(theme.muted).bg(theme.base))
-                        .with_hit(HitAction::ToggleThought {
-                            turn: turn_idx,
-                            thought: t_idx,
-                        }),
+                    StreamRow::from_rendered(rendered).with_hit(HitAction::ToggleThought {
+                        turn: turn_idx,
+                        thought: t_idx,
+                    }),
                 );
                 if thought.expanded {
                     for line in wrap_text(&thought.text, width.saturating_sub(2)) {
@@ -517,10 +563,19 @@ fn build_turn_rows(
                                         line: loc.line,
                                     });
                                 let st = if hit.is_some() {
-                                    Style::default()
-                                        .fg(theme.link)
-                                        .bg(theme.base)
-                                        .add_modifier(Modifier::UNDERLINED)
+                                    let is_focused = focused_target == Some(*target_cursor);
+                                    *target_cursor += 1;
+                                    if is_focused {
+                                        Style::default()
+                                            .fg(theme.accent)
+                                            .bg(theme.surface)
+                                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+                                    } else {
+                                        Style::default()
+                                            .fg(theme.link)
+                                            .bg(theme.base)
+                                            .add_modifier(Modifier::UNDERLINED)
+                                    }
                                 } else {
                                     Style::default().fg(theme.muted).bg(theme.base)
                                 };
@@ -549,7 +604,32 @@ fn build_turn_rows(
             }
 
             if !body.is_empty() {
-                for line in render_markdown_with_ctx(body, width, theme, lang, md_ctx) {
+                let mut prev_open: Option<(PathBuf, Option<usize>)> = None;
+                let mut cur_tid: Option<usize> = None;
+                for mut line in render_markdown_with_ctx(body, width, theme, lang, md_ctx) {
+                    for seg in &mut line.segments {
+                        if seg.hit.is_none() && seg.text == "▍ " {
+                            continue;
+                        }
+                        if let Some(HitAction::OpenPath { path, line: ln }) = &seg.hit {
+                            let key = (path.clone(), *ln);
+                            if prev_open.as_ref() != Some(&key) {
+                                cur_tid = Some(*target_cursor);
+                                *target_cursor += 1;
+                                prev_open = Some(key);
+                            }
+                            if focused_target == cur_tid {
+                                seg.style = seg
+                                    .style
+                                    .fg(theme.accent)
+                                    .bg(theme.surface)
+                                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                            }
+                        } else {
+                            prev_open = None;
+                            cur_tid = None;
+                        }
+                    }
                     rows.push(StreamRow::from_rendered(line));
                 }
             }
@@ -608,6 +688,99 @@ fn build_turn_rows(
             }
         }
     }
+}
+
+fn collect_rich_path_hits(
+    rich: &RichTextBlock,
+    cwd: Option<&Path>,
+    home: &Path,
+    out: &mut Vec<HitAction>,
+) {
+    let mut links = rich.links.clone();
+    let detected = find_paths(&rich.text, cwd);
+    merge_detected_paths(&mut links, detected, encode_plain_path_for_markdown);
+    let char_len = rich.text.chars().count();
+    let mut prev: Option<(usize, PathBuf, Option<usize>)> = None;
+    for link in &links {
+        let start = link.start.min(char_len);
+        let end = link.end.min(char_len);
+        if start >= end {
+            continue;
+        }
+        if let Some(ResolvedLinkTarget::LocalPath(loc)) =
+            resolve_markdown_link_target(&link.destination, cwd, home)
+        {
+            let is_adjacent_dup = prev
+                .as_ref()
+                .is_some_and(|(pe, pp, pl)| *pe == start && *pp == loc.path && *pl == loc.line);
+            if !is_adjacent_dup {
+                out.push(HitAction::OpenPath {
+                    path: loc.path.clone(),
+                    line: loc.line,
+                });
+            }
+            prev = Some((end, loc.path, loc.line));
+        }
+    }
+}
+
+/// Collect interactive targets inside conversation turns in exact visual order.
+pub(crate) fn collect_stream_turn_targets(state: &AppState) -> Vec<HitAction> {
+    let Some(transcript) = state.active_transcript() else {
+        return Vec::new();
+    };
+    let cwd_owned = state.active_session_cwd();
+    let cwd = cwd_owned.as_deref();
+    let home = state.home_dir.as_deref().unwrap_or_else(|| Path::new("."));
+    let path_cwd = cwd.unwrap_or_else(|| Path::new("."));
+    let mut out = Vec::new();
+
+    for (turn_idx, block) in transcript.turns.iter().enumerate() {
+        let TurnBlock::Assistant {
+            thoughts,
+            tools,
+            text: body,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        for t_idx in 0..thoughts.len() {
+            out.push(HitAction::ToggleThought {
+                turn: turn_idx,
+                thought: t_idx,
+            });
+        }
+        for tool in tools {
+            if let Some(output) = &tool.output {
+                for line in output.lines().take(3) {
+                    for cand in find_paths(line, cwd) {
+                        if let Some(loc) = location(&cand.raw, path_cwd, home) {
+                            out.push(HitAction::OpenPath {
+                                path: loc.path,
+                                line: loc.line,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !body.is_empty() {
+            let doc = parse_document(body, false);
+            for parsed in &doc.blocks {
+                match parsed {
+                    ParsedBlock::RichText(rich) => {
+                        collect_rich_path_hits(rich, cwd, home, &mut out);
+                    }
+                    ParsedBlock::Callout(callout) => {
+                        collect_rich_path_hits(&callout.body, cwd, home, &mut out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 fn render_welcome(state: &AppState, area: Rect, buf: &mut Buffer) {

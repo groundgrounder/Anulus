@@ -23,6 +23,7 @@ pub fn render_inspector(
 ) -> Option<(u16, u16)> {
     let theme = &state.theme;
     fill_rect(buf, area, theme.mantle, theme.fg_secondary);
+    hits.push(area, HitAction::FocusFiles);
     if area.height == 0 || area.width < 12 {
         return None;
     }
@@ -32,8 +33,18 @@ pub fn render_inspector(
     let max_x = area.right().saturating_sub(1);
     let inner_w = area.width.saturating_sub(2) as usize;
 
-    // Header row: `Inspector` + `Preview` / `Files` tabs
-    let mut cx = area.left() + 1;
+    // Header row: optional `▍ ` focus marker + `Inspector` + `Preview` / `Files` tabs
+    if state.focus == Focus::Files {
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x,
+            "▍ ",
+            Style::default().fg(theme.accent).bg(theme.mantle),
+        );
+    }
+    let mut cx = area.left() + 2;
     cx = put_text(
         buf,
         cx,

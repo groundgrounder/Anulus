@@ -2,7 +2,7 @@
 
 use super::layout::{HitAction, HitMap, display_width, fill_rect, put_text, truncate_width};
 use crate::{
-    app::state::{AppState, FieldDraft, UserInputFormState},
+    app::state::{AppState, FieldDraft, Focus, UserInputFormState},
     i18n::{Key, TuiLanguage, text},
     theme::Theme,
 };
@@ -75,7 +75,9 @@ pub fn render_prompts(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         let card_h = 4u16.min(bottom.saturating_sub(y));
         if card_h > 0 {
             let card = Rect::new(area.left(), y, area.width, card_h);
-            render_approval_card(req, card, &state.theme, state.lang, buf, hits);
+            let focused_btn = (state.focus == Focus::Composer && state.composer.is_empty())
+                .then_some(state.approval_selected);
+            render_approval_card(req, focused_btn, card, &state.theme, state.lang, buf, hits);
             y = y.saturating_add(card_h);
         }
     }
@@ -91,6 +93,7 @@ pub fn render_prompts(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
 
 fn render_approval_card(
     req: &ApprovalRequest,
+    focused_btn: Option<usize>,
     area: Rect,
     theme: &Theme,
     lang: TuiLanguage,
@@ -142,7 +145,7 @@ fn render_approval_card(
     if y0 + 2 < area.bottom() {
         let ay = y0 + 2;
         let mut cx = area.left() + 2;
-        for (label_key, hotkey, color, decision) in [
+        for (idx, (label_key, hotkey, color, decision)) in [
             (
                 Key::AllowOnceBtn,
                 " [y]",
@@ -156,27 +159,42 @@ fn render_approval_card(
                 ApprovalDecision::AllowAlways,
             ),
             (Key::DenyBtn, " [n]", theme.err, ApprovalDecision::Deny),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let is_sel = focused_btn == Some(idx);
+            let bg = if is_sel { theme.surface } else { theme.mantle };
             let label = text(lang, label_key);
             let start = cx;
-            cx = put_text(
-                buf,
-                cx,
-                ay,
-                max_x,
-                label,
-                Style::default()
-                    .fg(color)
-                    .bg(theme.mantle)
-                    .add_modifier(Modifier::BOLD),
-            );
+            if is_sel {
+                cx = put_text(
+                    buf,
+                    cx,
+                    ay,
+                    max_x,
+                    "› ",
+                    Style::default()
+                        .fg(color)
+                        .bg(bg)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+            let mut label_style = Style::default()
+                .fg(color)
+                .bg(bg)
+                .add_modifier(Modifier::BOLD);
+            if is_sel {
+                label_style = label_style.add_modifier(Modifier::UNDERLINED);
+            }
+            cx = put_text(buf, cx, ay, max_x, label, label_style);
             cx = put_text(
                 buf,
                 cx,
                 ay,
                 max_x,
                 hotkey,
-                Style::default().fg(theme.muted).bg(theme.mantle),
+                Style::default().fg(theme.muted).bg(bg),
             );
             hits.push(
                 Rect::new(start, ay, cx.saturating_sub(start), 1),
@@ -512,34 +530,72 @@ fn render_user_input_card(
     }
     if fy < bottom {
         let mut cx = area.left() + 2;
+        let sub_focused = form.is_submit_focused();
+        let sub_bg = if sub_focused {
+            theme.surface
+        } else {
+            theme.mantle
+        };
+        let sub_start = cx;
+        if sub_focused {
+            cx = put_text(
+                buf,
+                cx,
+                fy,
+                max_x,
+                "› ",
+                Style::default()
+                    .fg(theme.accent)
+                    .bg(sub_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        let mut sub_style = Style::default()
+            .fg(theme.accent)
+            .bg(sub_bg)
+            .add_modifier(Modifier::BOLD);
+        if sub_focused {
+            sub_style = sub_style.add_modifier(Modifier::UNDERLINED);
+        }
         let sub_label = text(lang, Key::SubmitBtn);
-        let s_end = put_text(
-            buf,
-            cx,
-            fy,
-            max_x,
-            sub_label,
-            Style::default()
-                .fg(theme.accent)
-                .bg(theme.mantle)
-                .add_modifier(Modifier::BOLD),
-        );
+        let s_end = put_text(buf, cx, fy, max_x, sub_label, sub_style);
         hits.push(
-            Rect::new(cx, fy, s_end.saturating_sub(cx), 1),
+            Rect::new(sub_start, fy, s_end.saturating_sub(sub_start), 1),
             HitAction::SubmitUserInput(input_id),
         );
         cx = s_end.saturating_add(3);
+        let skip_focused = form.is_skip_focused();
+        let skip_bg = if skip_focused {
+            theme.surface
+        } else {
+            theme.mantle
+        };
+        let skip_start = cx;
+        if skip_focused {
+            cx = put_text(
+                buf,
+                cx,
+                fy,
+                max_x,
+                "› ",
+                Style::default()
+                    .fg(theme.warn)
+                    .bg(skip_bg)
+                    .add_modifier(Modifier::BOLD),
+            );
+        }
+        let skip_style = if skip_focused {
+            Style::default()
+                .fg(theme.warn)
+                .bg(skip_bg)
+                .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(theme.muted).bg(skip_bg)
+        };
         let skip_label = text(lang, Key::SkipBtn);
-        let k_end = put_text(
-            buf,
-            cx,
-            fy,
-            max_x,
-            skip_label,
-            Style::default().fg(theme.muted).bg(theme.mantle),
-        );
+        let k_end = put_text(buf, cx, fy, max_x, skip_label, skip_style);
         hits.push(
-            Rect::new(cx, fy, k_end.saturating_sub(cx), 1),
+            Rect::new(skip_start, fy, k_end.saturating_sub(skip_start), 1),
             HitAction::SkipUserInput(input_id),
         );
         let hint = text(lang, Key::UserInputHintKeys);

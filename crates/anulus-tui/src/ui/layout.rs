@@ -252,8 +252,17 @@ pub enum HitAction {
         candidate_idx: usize,
     },
     SettingsEditConfig,
+    FocusSidebar,
     FocusComposer,
+    FocusFiles,
     Noop,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HitPane {
+    Sidebar,
+    Center,
+    Files,
 }
 
 /// Compute a centered frameless overlay rectangle clamped inside `total`.
@@ -292,6 +301,22 @@ impl HitMap {
             let inside_x = col >= rect.x && col < rect.x.saturating_add(rect.width);
             let inside_y = row >= rect.y && row < rect.y.saturating_add(rect.height);
             (inside_x && inside_y).then_some(action)
+        })
+    }
+
+    pub fn pane_at(&self, col: u16, row: u16) -> Option<HitPane> {
+        self.regions.iter().find_map(|(rect, action)| {
+            let inside_x = col >= rect.x && col < rect.x.saturating_add(rect.width);
+            let inside_y = row >= rect.y && row < rect.y.saturating_add(rect.height);
+            if !(inside_x && inside_y) {
+                return None;
+            }
+            match action {
+                HitAction::FocusSidebar => Some(HitPane::Sidebar),
+                HitAction::FocusComposer => Some(HitPane::Center),
+                HitAction::FocusFiles => Some(HitPane::Files),
+                _ => None,
+            }
         })
     }
 }

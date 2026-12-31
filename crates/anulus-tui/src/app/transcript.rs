@@ -119,19 +119,28 @@ impl UserInputFormState {
         self.request.fields.get(self.field_cursor)
     }
 
+    pub fn focus_count(&self) -> usize {
+        self.request.fields.len() + 2
+    }
+
+    pub fn is_submit_focused(&self) -> bool {
+        self.field_cursor == self.request.fields.len()
+    }
+
+    pub fn is_skip_focused(&self) -> bool {
+        self.field_cursor == self.request.fields.len() + 1
+    }
+
     pub fn next_field(&mut self) {
-        if !self.request.fields.is_empty() {
-            self.field_cursor = (self.field_cursor + 1) % self.request.fields.len();
-            self.option_cursor = 0;
-        }
+        let len = self.focus_count();
+        self.field_cursor = (self.field_cursor + 1) % len;
+        self.option_cursor = 0;
     }
 
     pub fn prev_field(&mut self) {
-        if !self.request.fields.is_empty() {
-            let len = self.request.fields.len();
-            self.field_cursor = (self.field_cursor + len - 1) % len;
-            self.option_cursor = 0;
-        }
+        let len = self.focus_count();
+        self.field_cursor = (self.field_cursor + len - 1) % len;
+        self.option_cursor = 0;
     }
 
     pub fn is_blank_optional(&self, idx: usize) -> bool {

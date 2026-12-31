@@ -3,13 +3,17 @@
 use super::{
     actions,
     editor_state::SaveOutcome,
+    input_prompts, input_rails,
     overlays::{OverlayState, SettingsTab, StatsExportFormat, StatsTab, StatsWindow},
     settings_actions,
-    state::{AppState, Focus, InspectorTab, PreviewMode},
+    state::{AppState, CompactPane, FieldDraft, Focus, InspectorTab, LeftTab, PreviewMode},
     sync::HostSync,
     vim::VimMode,
 };
-use crate::i18n::{Key, fmt1, text};
+use crate::{
+    i18n::{Key, fmt1, text},
+    ui::layout::HitAction,
+};
 use anulus_core::TuiKeymapMode;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -391,19 +395,18 @@ pub fn save_inspector_file(state: &mut AppState) -> bool {
 pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     if state.inspector.tab == InspectorTab::Files {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 state.inspector.move_tree_cursor(-1);
-                return true;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 state.inspector.move_tree_cursor(1);
-                return true;
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                return state.inspector.activate_tree_cursor();
+                state.inspector.activate_tree_cursor();
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 if let Some(row) = state
@@ -411,20 +414,26 @@ pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
                     .tree_rows
                     .get(state.inspector.tree_cursor)
                     .cloned()
-                    && row.is_dir
-                    && row.is_expanded
                 {
-                    state.inspector.toggle_dir(row.path);
-                    return true;
+                    if row.is_dir && row.is_expanded {
+                        state.inspector.toggle_dir(row.path);
+                    } else if let Some(parent) = row.path.parent()
+                        && let Some(parent_idx) = state
+                            .inspector
+                            .tree_rows
+                            .iter()
+                            .position(|r| r.is_dir && r.is_expanded && r.path == parent)
+                    {
+                        state.inspector.tree_cursor = parent_idx;
+                    }
                 }
-                return false;
             }
             KeyCode::Esc => {
                 state.focus = Focus::Composer;
-                return true;
             }
-            _ => return false,
+            _ => {}
         }
+        return true;
     }
 
     // Preview tab: Reading vs Source mode.
@@ -432,92 +441,262 @@ pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 state.inspector.preview_scroll = state.inspector.preview_scroll.saturating_sub(1);
-                return true;
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 let max_s = state.inspector.preview_lines.len().saturating_sub(1);
                 state.inspector.preview_scroll =
                     state.inspector.preview_scroll.saturating_add(1).min(max_s);
-                return true;
             }
             KeyCode::PageUp => {
                 state.inspector.preview_scroll = state.inspector.preview_scroll.saturating_sub(12);
-                return true;
             }
             KeyCode::PageDown => {
                 let max_s = state.inspector.preview_lines.len().saturating_sub(1);
                 state.inspector.preview_scroll =
                     state.inspector.preview_scroll.saturating_add(12).min(max_s);
-                return true;
+            }
+            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') if !ctrl && !alt => {
+                state.inspector.tab = InspectorTab::Files;
+            }
+            KeyCode::Char('e') if !ctrl && !alt && !shift => {
+                state.inspector.toggle_source_mode();
+            }
+            KeyCode::Char('o') if !ctrl && !alt && !shift => {
+                actions::request_open_editor(state);
             }
             KeyCode::Esc => {
-                state.focus = Focus::Composer;
-                return true;
+                state.inspector.tab = InspectorTab::Files;
             }
-            _ => return false,
+            _ => {}
         }
+        return true;
     }
 
     // Source editing mode.
     if ctrl && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z')) {
         if let Some(editor) = &mut state.inspector.editor {
-            return editor.undo();
+            editor.undo();
         }
-        return false;
+        return true;
     }
     if ctrl && matches!(key.code, KeyCode::Char('y') | KeyCode::Char('Y')) {
         if let Some(editor) = &mut state.inspector.editor {
-            return editor.redo();
+            editor.redo();
         }
-        return false;
+        return true;
     }
     if state.keymap_mode == TuiKeymapMode::Vim && state.vim.mode == VimMode::Normal {
-        return false;
+        return true;
     }
     let Some(editor) = state.inspector.editor.as_mut() else {
-        return false;
+        return true;
     };
     match key.code {
-        KeyCode::Enter => {
-            editor.insert_newline();
-            true
+        KeyCode::Enter => editor.insert_newline(),
+        KeyCode::Backspace => editor.backspace(),
+        KeyCode::Delete => editor.delete(),
+        KeyCode::Left => editor.move_left(),
+        KeyCode::Right => editor.move_right(),
+        KeyCode::Up => editor.move_up(),
+        KeyCode::Down => editor.move_down(),
+        KeyCode::Home => editor.move_home(),
+        KeyCode::End => editor.move_end(),
+        KeyCode::Char(ch) if !ctrl && !alt => editor.insert_char(ch),
+        _ => {}
+    }
+    true
+}
+
+pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: HitAction) {
+    match action {
+        HitAction::SelectLeftTab(tab) => {
+            state.left_tab = tab;
+            state.focus = Focus::Sidebar;
+            state.sidebar_selected = 0;
+            state.sidebar_scroll = 0;
+            if tab == LeftTab::History {
+                sync.refresh_history(state);
+            }
+            input_rails::clamp_sidebar_selection(state);
         }
-        KeyCode::Backspace => {
-            editor.backspace();
-            true
+        HitAction::SelectCompactPane(pane) => {
+            state.compact_pane = pane;
+            state.focus = match pane {
+                CompactPane::Workspaces => Focus::Sidebar,
+                CompactPane::Session => Focus::Composer,
+                CompactPane::Files => Focus::Files,
+            };
         }
-        KeyCode::Delete => {
-            editor.delete();
-            true
+        HitAction::OpenNewSession => actions::open_new_session_picker(sync, state),
+        HitAction::SelectSession(id) => {
+            state.select_session(id);
+            state.focus = Focus::Composer;
         }
-        KeyCode::Left => {
-            editor.move_left();
-            true
+        HitAction::RetryExited(id) => actions::retry_exited_session(sync, state, id),
+        HitAction::DismissExited(id) => actions::dismiss_exited_session(sync, state, id),
+        HitAction::ConfirmDispatch { job_id, allow } => {
+            actions::confirm_dispatch(sync, state, job_id, allow);
         }
-        KeyCode::Right => {
-            editor.move_right();
-            true
+        HitAction::DismissReceipt(id) => actions::dismiss_receipt(sync, state, id),
+        HitAction::ActivateHistory(entry) => actions::activate_history_entry(sync, state, &entry),
+        HitAction::CloseHistoryPreview => state.history_preview = None,
+        HitAction::ToggleThought { turn, thought } => {
+            if let Some(transcript) = state.active_transcript_mut() {
+                transcript.toggle_thought(turn, thought);
+            }
         }
-        KeyCode::Up => {
-            editor.move_up();
-            true
+        HitAction::DecideApproval { id, decision } => {
+            actions::decide_approval(sync, state, id, decision);
         }
-        KeyCode::Down => {
-            editor.move_down();
-            true
+        HitAction::SelectInputOption {
+            input_id,
+            field,
+            option,
+            multi,
+        } => {
+            if let Some(transcript) = state.active_transcript_mut()
+                && let Some(form) = transcript.pending_user_inputs.get_mut(&input_id)
+            {
+                form.clear_confirm();
+                form.field_cursor = field;
+                match form.drafts.get_mut(field) {
+                    Some(FieldDraft::SingleSelect {
+                        selected,
+                        using_other,
+                        ..
+                    }) => {
+                        *selected = Some(option);
+                        *using_other = false;
+                    }
+                    Some(FieldDraft::MultiSelect { selected }) if multi => {
+                        if !selected.insert(option) {
+                            selected.remove(&option);
+                        }
+                    }
+                    Some(FieldDraft::Boolean { value }) => {
+                        *value = Some(option == 0);
+                    }
+                    _ => {}
+                }
+            }
         }
-        KeyCode::Home => {
-            editor.move_home();
-            true
+        HitAction::SelectInputOther { input_id, field } => {
+            if let Some(transcript) = state.active_transcript_mut()
+                && let Some(form) = transcript.pending_user_inputs.get_mut(&input_id)
+            {
+                form.clear_confirm();
+                form.field_cursor = field;
+                if let Some(FieldDraft::SingleSelect {
+                    selected,
+                    using_other,
+                    ..
+                }) = form.drafts.get_mut(field)
+                {
+                    *selected = None;
+                    *using_other = true;
+                }
+            }
         }
-        KeyCode::End => {
-            editor.move_end();
-            true
+        HitAction::SubmitUserInput(id) => actions::submit_user_input(sync, state, id),
+        HitAction::SkipUserInput(id) => actions::skip_user_input(sync, state, id),
+        HitAction::WithdrawQueued(id) => actions::withdraw_queued_turn(sync, state, id),
+        HitAction::RemovePaste(id) => state.composer.remove_paste(id),
+        HitAction::OpenModelPicker => actions::open_model_picker(state),
+        HitAction::OpenThoughtPicker => actions::open_thought_picker(state),
+        HitAction::OpenPermissionPicker => actions::open_permission_picker(state),
+        HitAction::PickItem(index) => input_prompts::apply_picker_choice(sync, state, index),
+        HitAction::SelectInspectorTab(tab) => {
+            state.inspector.tab = tab;
+            state.focus = Focus::Files;
         }
-        KeyCode::Char(ch) if !ctrl && !alt => {
-            editor.insert_char(ch);
-            true
+        HitAction::ToggleInspectorDir(path) => {
+            state.inspector.toggle_dir(path);
+            state.focus = Focus::Files;
         }
-        _ => false,
+        HitAction::OpenInspectorFile(path) => {
+            state.inspector.open_file_from_tree(path);
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenPath { path, line } => {
+            settings_actions::open_inspector_path(state, path, line);
+        }
+        HitAction::ToggleInspectorSource => {
+            state.inspector.toggle_source_mode();
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenExternalEditor => actions::request_open_editor(state),
+        HitAction::InspectorBack => {
+            state.inspector.tab = InspectorTab::Files;
+            state.focus = Focus::Files;
+        }
+        HitAction::OpenQuickJump => settings_actions::open_quick_jump(sync, state),
+        HitAction::OpenStats => settings_actions::open_stats(sync, state),
+        HitAction::OpenSettings => {
+            settings_actions::open_settings(sync, state, SettingsTab::Appearance);
+        }
+        HitAction::CloseOverlay => state.overlay = None,
+        HitAction::QuickJumpPick(idx) => {
+            if let Some(OverlayState::QuickJump(qj)) = &mut state.overlay {
+                qj.selected = idx;
+            }
+            settings_actions::activate_quick_jump(sync, state);
+        }
+        HitAction::SelectStatsTab(tab) => {
+            if let Some(OverlayState::Stats(st)) = &mut state.overlay {
+                st.tab = tab;
+                st.scroll = 0;
+            }
+        }
+        HitAction::SelectStatsWindow(window) => {
+            settings_actions::set_stats_window(sync, state, window);
+        }
+        HitAction::ExportStats(format) => settings_actions::export_current_stats(state, format),
+        HitAction::SelectSettingsTab(tab) => {
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                s.tab = tab;
+                s.selected = 0;
+                s.custom_theme_editor = None;
+            }
+        }
+        HitAction::SettingsToggleLanguage => settings_actions::cycle_language(sync, state),
+        HitAction::SettingsCycleTheme => settings_actions::cycle_theme(sync, state, true),
+        HitAction::SettingsToggleKeymap => settings_actions::cycle_keymap(sync, state),
+        HitAction::SettingsCycleProtocol => settings_actions::cycle_graphics_protocol(sync, state),
+        HitAction::SettingsOpenCustomTheme => settings_actions::open_custom_theme_editor(state),
+        HitAction::SettingsSaveCustomTheme => settings_actions::save_custom_theme(sync, state),
+        HitAction::SettingsCancelCustomTheme => {
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                s.custom_theme_editor = None;
+            }
+        }
+        HitAction::SettingsToggleSharedDaemon => settings_actions::toggle_host_shared(sync, state),
+        HitAction::SettingsToggleClosePolicy => {
+            settings_actions::toggle_host_close_policy(sync, state);
+        }
+        HitAction::SettingsProbeTool(engine_id) => {
+            settings_actions::trigger_tool_probe(sync, state, engine_id);
+        }
+        HitAction::SettingsPromoteProfile {
+            profile_idx,
+            candidate_idx,
+        } => {
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                s.routing_profile_idx = profile_idx;
+                s.routing_candidate_idx = candidate_idx;
+            }
+            settings_actions::promote_selected_candidate(sync, state);
+        }
+        HitAction::SettingsEditConfig => actions::request_edit_config(state),
+        HitAction::FocusSidebar => state.focus = Focus::Sidebar,
+        HitAction::FocusComposer => state.focus = Focus::Composer,
+        HitAction::FocusFiles => state.focus = Focus::Files,
+        HitAction::Noop => {}
+        HitAction::SelectWorkspace(ws_id) => {
+            state.selected_workspace = Some(ws_id);
+            if state.left_tab == LeftTab::History {
+                sync.refresh_history(state);
+            }
+            state.refresh_inspector_root();
+        }
     }
 }
