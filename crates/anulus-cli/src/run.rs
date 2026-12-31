@@ -81,7 +81,7 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
         None
     };
     let program = env::current_exe()?;
-    let skills = skills_root(&program, opts.remove("--skills-root"))?;
+    let skills = super::resolve_skills_root(&program, opts.remove("--skills-root"))?;
     let signals = TerminationSignalGuard::install()?;
     let host = AnulusHost::new(
         config,
@@ -134,28 +134,6 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     drop(host);
     drop(signals);
     result.map_err(|error: Box<dyn Error>| safe(&filter, error.to_string(), false).into())
-}
-
-fn skills_root(exe: &Path, option: Option<String>) -> io::Result<PathBuf> {
-    if let Some(path) = option
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("ANULUS_SKILLS").map(Into::into))
-    {
-        return std::path::absolute(path);
-    }
-    let bin = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("missing executable directory"))?;
-    let candidates = [
-        bin.join("../Resources/workflow/skills"),
-        bin.join("../share/anulus/skills"),
-        PathBuf::from("workflow/skills"),
-    ];
-    candidates
-        .into_iter()
-        .find(|path| path.join("level2-core/SKILL.md").is_file())
-        .ok_or_else(|| io::Error::other("workflow skills were not found, specify --skills-root"))
-        .and_then(|path| path.canonicalize())
 }
 
 fn data_dir() -> io::Result<PathBuf> {

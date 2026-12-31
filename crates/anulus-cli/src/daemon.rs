@@ -9,7 +9,6 @@ use std::{
     env,
     error::Error,
     ffi::OsString,
-    io,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -63,7 +62,7 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
             let data_dir = resolve_data_dir(opts.remove("--data-dir"), &home_dir)?;
             let host_id = opts.remove("--host-id").unwrap_or_else(super::local_host);
             let exe = env::current_exe()?;
-            let skills_root = resolve_skills_root(&exe, opts.remove("--skills-root"))?;
+            let skills_root = super::resolve_skills_root(&exe, opts.remove("--skills-root"))?;
             let path_env = opts.remove("--path-env").map(OsString::from);
             let idle_timeout_ms = opts
                 .remove("--idle-timeout-ms")
@@ -173,26 +172,4 @@ fn resolve_data_dir(explicit: Option<String>, home_dir: &Path) -> Result<PathBuf
         None => resolve_default_data_dir(env_data.as_deref(), xdg_data.as_deref(), home_dir),
     };
     Ok(std::path::absolute(path)?)
-}
-
-fn resolve_skills_root(exe: &Path, option: Option<String>) -> io::Result<PathBuf> {
-    if let Some(path) = option
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("ANULUS_SKILLS").map(Into::into))
-    {
-        return std::path::absolute(path);
-    }
-    let bin = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("missing executable directory"))?;
-    let candidates = [
-        bin.join("../Resources/workflow/skills"),
-        bin.join("../share/anulus/skills"),
-        PathBuf::from("workflow/skills"),
-    ];
-    candidates
-        .into_iter()
-        .find(|path| path.join("level2-core/SKILL.md").is_file())
-        .ok_or_else(|| io::Error::other("workflow skills were not found, specify --skills-root"))
-        .and_then(|path| path.canonicalize())
 }

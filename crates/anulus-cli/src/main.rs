@@ -18,7 +18,7 @@ use std::{
     error::Error,
     ffi::OsString,
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -123,6 +123,64 @@ fn options(
         }
     }
     Ok(options)
+}
+
+fn resolve_skills_root(exe: &Path, explicit: Option<String>) -> io::Result<PathBuf> {
+    if let Some(path) = explicit
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("ANULUS_SKILLS").map(PathBuf::from))
+    {
+        return std::path::absolute(path);
+    }
+    let mut bins = Vec::new();
+    if let Some(dir) = exe
+        .canonicalize()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+    {
+        bins.push(dir);
+    }
+    if let Some(dir) = exe.parent().map(Path::to_path_buf)
+        && !bins.contains(&dir)
+    {
+        bins.push(dir);
+    }
+    let mut candidates = Vec::new();
+    for bin in &bins {
+        candidates.push(bin.join("../Resources/workflow/skills"));
+        candidates.push(bin.join("../share/anulus/skills"));
+        for ancestor in bin.ancestors().take(4) {
+            candidates.push(ancestor.join("workflow/skills"));
+        }
+    }
+    candidates.push(PathBuf::from("workflow/skills"));
+    candidates.push(PathBuf::from("../../workflow/skills"));
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = env::var_os("HOME") {
+            candidates.push(
+                PathBuf::from(home)
+                    .join("Applications/Anulus.app/Contents/Resources/workflow/skills"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            "/Applications/Anulus.app/Contents/Resources/workflow/skills",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        candidates.push(PathBuf::from("/usr/local/share/anulus/skills"));
+        candidates.push(PathBuf::from("/usr/share/anulus/skills"));
+    }
+    candidates
+        .into_iter()
+        .find(|path| path.join("level2-core/SKILL.md").is_file())
+        .ok_or_else(|| {
+            io::Error::other(
+                "workflow skills were not found, set ANULUS_SKILLS or pass --skills-root",
+            )
+        })
+        .and_then(|path| path.canonicalize())
 }
 
 fn local_host() -> String {

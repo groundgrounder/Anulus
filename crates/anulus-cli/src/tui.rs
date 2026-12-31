@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 
-const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--standalone] [--workspace <id>] [--session <id>] [--dump-frame <COLS>x<ROWS>]";
+const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--standalone] [--workspace <id>] [--session <id>] [--skills-root <dir>] [--dump-frame <COLS>x<ROWS>]";
 
 const VALUED_OPTIONS: &[&str] = &[
     "--lang",
@@ -22,6 +22,7 @@ const VALUED_OPTIONS: &[&str] = &[
     "--proto",
     "--workspace",
     "--session",
+    "--skills-root",
     "--dump-frame",
 ];
 const SWITCH_OPTIONS: &[&str] = &["--standalone"];
@@ -65,6 +66,7 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     let standalone_flag = opts.remove("--standalone").is_some();
     let workspace_hint = opts.remove("--workspace");
     let session_hint = opts.remove("--session");
+    let skills_root_option = opts.remove("--skills-root");
     let dump_frame = opts
         .remove("--dump-frame")
         .map(|raw| parse_dimensions(&raw))
@@ -88,7 +90,7 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     let standalone = standalone_flag || env_standalone || !config.host.shared_daemon;
 
     let exe = env::current_exe()?;
-    let skills_root = resolve_skills_root(&exe)?;
+    let skills_root = super::resolve_skills_root(&exe, skills_root_option)?;
     let mut host_options = HostOptions::new(super::local_host(), exe, skills_root);
     host_options = host_options.with_data_dir(data_dir);
     if let Some(path_env) = env::var_os("PATH") {
@@ -203,29 +205,4 @@ fn resolve_data_dir(home_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let xdg_data = env::var_os("XDG_DATA_HOME");
     let path = resolve_default_data_dir(env_data.as_deref(), xdg_data.as_deref(), home_dir);
     Ok(std::path::absolute(path)?)
-}
-
-fn resolve_skills_root(exe: &Path) -> io::Result<PathBuf> {
-    if let Some(path) = env::var_os("ANULUS_SKILLS").map(PathBuf::from) {
-        return std::path::absolute(path);
-    }
-    let bin = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("missing executable directory"))?;
-    let mut candidates = vec![
-        bin.join("../Resources/workflow/skills"),
-        bin.join("../share/anulus/skills"),
-        PathBuf::from("workflow/skills"),
-        PathBuf::from("../../workflow/skills"),
-    ];
-    candidates.extend(
-        bin.ancestors()
-            .take(4)
-            .map(|anchor| anchor.join("workflow/skills")),
-    );
-    candidates
-        .into_iter()
-        .find(|path| path.join("level2-core/SKILL.md").is_file())
-        .ok_or_else(|| io::Error::other("workflow skills were not found, set ANULUS_SKILLS"))
-        .and_then(|path| path.canonicalize())
 }

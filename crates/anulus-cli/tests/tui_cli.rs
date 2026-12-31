@@ -259,6 +259,72 @@ fn dump_frame_discovers_skills_in_target_triple_build_layout() {
     assert!(frame.contains("Workspaces"), "{frame}");
 }
 
+fn output_with_busy_retry(cmd: &mut Command) -> std::process::Output {
+    let mut attempts = 0;
+    loop {
+        match cmd.output() {
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result.unwrap(),
+        }
+    }
+}
+
+#[test]
+fn symlinked_binary_in_local_bin_discovers_app_bundle_and_share_skills() {
+    use std::os::unix::fs::symlink;
+
+    let fixture = CliFixture::new();
+    let layout = fixture.home_dir.join("symlink-layout");
+    let empty_work = layout.join("empty-work");
+    let local_bin = layout.join("local-bin");
+    fs::create_dir_all(&empty_work).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+
+    let bundle_target = layout.join("Fake.app/Contents/Helpers/anulus");
+    fs::create_dir_all(bundle_target.parent().unwrap()).unwrap();
+    fs::copy(BIN, &bundle_target).unwrap();
+    let bundle_skill =
+        layout.join("Fake.app/Contents/Resources/workflow/skills/level2-core/SKILL.md");
+    fs::create_dir_all(bundle_skill.parent().unwrap()).unwrap();
+    fs::write(&bundle_skill, "# skill\n").unwrap();
+
+    let fhs_target = layout.join("pkg/bin/anulus");
+    fs::create_dir_all(fhs_target.parent().unwrap()).unwrap();
+    fs::copy(BIN, &fhs_target).unwrap();
+    let fhs_skill = layout.join("pkg/share/anulus/skills/level2-core/SKILL.md");
+    fs::create_dir_all(fhs_skill.parent().unwrap()).unwrap();
+    fs::write(&fhs_skill, "# skill\n").unwrap();
+
+    for (label, target) in [("app-bundle", &bundle_target), ("fhs-share", &fhs_target)] {
+        let link = local_bin.join("anulus");
+        if link.symlink_metadata().is_ok() {
+            fs::remove_file(&link).unwrap();
+        }
+        symlink(target, &link).unwrap();
+        let mut cmd = Command::new(&link);
+        cmd.current_dir(&empty_work)
+            .env("HOME", &fixture.home_dir)
+            .env("ANULUS_DATA_DIR", &fixture.data_dir)
+            .env_remove("ANULUS_SKILLS")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("ANULUS_CONFIG")
+            .arg("tui")
+            .arg(&fixture.config_path)
+            .args(["--standalone", "--dump-frame", "112x38"]);
+        let out = output_with_busy_retry(&mut cmd);
+        assert!(
+            out.status.success(),
+            "{label} stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let frame = String::from_utf8(out.stdout).unwrap();
+        assert!(frame.contains("Workspaces"), "{label}: {frame}");
+    }
+}
+
 #[test]
 fn pty_smoke_enters_alt_screen_without_1003_and_detaches_cleanly() {
     let fixture = CliFixture::new();
