@@ -25,13 +25,13 @@ Anulus 是一个面向本机 CLI Agent 的原生桌面与终端宿主（支持 m
 
 1. **准备一个 CLI 工具**。 Anulus 本身不内置模型或 API 密钥。请先在终端安装并登录至少一个支持的官方 CLI 工具（例如 Codex、Claude Code / `claude-agent-acp`、OpenCode 或 Gemini CLI）。
 
-2. **安装 Anulus**。 公开版本 `v0.5.0` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
-   - `Anulus-0.5.0-arm64.dmg`
-   - `anulus-cli-0.5.0-arm64.tar.gz`
-   - `anulus-linux_0.5.0_amd64.deb`
-   - `anulus-linux-0.5.0-1.x86_64.rpm`
-   - `anulus-linux-0.5.0-x86_64-linux.tar.gz`
-   - `anulus-cli-0.5.0-x86_64-linux.tar.gz`
+2. **安装 Anulus**。 公开版本 `v0.5.1` 的安装包发布于 [GitHub Releases](https://github.com/groundgrounder/Anulus/releases)，共包含 6 个产物文件：
+   - `Anulus-0.5.1-arm64.dmg`
+   - `anulus-cli-0.5.1-arm64.tar.gz`
+   - `anulus-linux_0.5.1_amd64.deb`
+   - `anulus-linux-0.5.1-1.x86_64.rpm`
+   - `anulus-linux-0.5.1-x86_64-linux.tar.gz`
+   - `anulus-cli-0.5.1-x86_64-linux.tar.gz`
 
    **macOS**（要求 macOS 26.0+ 及 Apple 芯片）发布包采用 ad-hoc 签名；将 `Anulus.app` 拖入 `/Applications` 后，首次启动前执行以下命令放行：
 
@@ -144,7 +144,7 @@ Anulus 接入本机 ACP 工具和原生 Codex `app-server`，内置 13 项主流
 
 | 命令 | 用途 |
 | --- | --- |
-| `anulus tui [config.toml]` | 启动全屏终端工作台，支持 `--lang <en\|zh>`、`--theme <name\|ansi\|path.toml>`、`--keymap <default\|vim>`、`--proto <auto\|kitty_unicode\|ascii>`、`--standalone`、`--workspace <id>`、`--session <id>` 和 `--dump-frame <COLS>x<ROWS>`。 |
+| `anulus tui [config.toml]` | 启动全屏终端工作台，支持 `--lang <en\|zh>`、`--theme <name\|ansi\|path.toml>`、`--keymap <default\|vim>`、`--proto <auto\|kitty_unicode\|ascii>`、`--standalone`、`--workspace <id>`、`--session <id>`、`--skills-root <dir>` 和 `--dump-frame <COLS>x<ROWS>`。 |
 | `anulus daemon <serve\|status\|stop> [config.toml]` | 管理本机单实例共享宿主守护进程：`serve` 负责启动服务（支持 `--data-dir`、`--home-dir`、`--host-id`、`--skills-root`、`--path-env`、`--idle-timeout-ms`），`status` 和 `stop` 负责状态查询和停止（支持 `--data-dir`、`--home-dir`、`--json`）。 |
 | `anulus run <config.toml> --workspace <id>` | 针对已配置的 `level1` 或 `level2` 工作区启动交互式终端会话，支持 `--engine`、`--profile`、`--model`、`--thought`、`--permission`、`--resume`、`--title` 和 `--skills-root`。 |
 | `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` | 在宿主之外手动将任务或验收结果追加到 `runs/<host>.cli.jsonl`，支持模型、耗时、报告、产物版本和 Token 选项。 |
