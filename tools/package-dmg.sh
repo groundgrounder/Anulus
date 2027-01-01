@@ -86,7 +86,7 @@ check_app() {
 }
 
 if (( !skip_build )); then
-  "$root/tools/build-macos-app.sh" --release --output "$app"
+  "$root/tools/build-macos-app.sh" --release --sign-identity - --output "$app"
 fi
 check_app "$app"
 if (( validate_only )); then

@@ -7,10 +7,11 @@ repo_root="${0:A:h:h}"
 
 config="release"
 output_arg=""
+sign_identity="${ANULUS_CODESIGN_IDENTITY:--}"
 
 usage() {
   cat >&2 <<'EOF'
-Usage: build-macos-app.sh [--release | --debug] [--output <path> | <output-path>]
+Usage: build-macos-app.sh [--release | --debug] [--sign-identity <identity>] [--output <path> | <output-path>]
 EOF
 }
 
@@ -22,6 +23,22 @@ while [[ $# -gt 0 ]]; do
       ;;
     --release)
       config="release"
+      shift
+      ;;
+    --sign-identity)
+      if [[ $# -lt 2 || -z "$2" || "$2" == --* ]]; then
+        usage
+        exit 2
+      fi
+      sign_identity="$2"
+      shift 2
+      ;;
+    --sign-identity=*)
+      sign_identity="${1#--sign-identity=}"
+      if [[ -z "$sign_identity" ]]; then
+        usage
+        exit 2
+      fi
       shift
       ;;
     -o|--output)
@@ -164,9 +181,20 @@ cp "$repo_root/apps/macos/Info.plist" "$contents_dir/Info.plist"
 plutil -lint "$contents_dir/Info.plist" >/dev/null
 printf 'APPL????' > "$contents_dir/PkgInfo"
 
-# 4. Ad-hoc sign nested helper and bundle, then verify strictly.
-codesign --force --sign - "$helpers_dir/anulus"
-codesign --force --deep --sign - "$staged_app"
+# 4. Sign nested helper and bundle, then verify strictly.
+if [[ "$sign_identity" == "-" ]]; then
+  codesign --force --sign - "$helpers_dir/anulus"
+  codesign --force --deep --sign - "$staged_app"
+  codesign_summary="ad-hoc verified (--deep --strict)"
+else
+  codesign_args=(--force --sign "$sign_identity")
+  if [[ "$sign_identity" == "Developer ID Application: "* ]]; then
+    codesign_args+=(--options runtime --timestamp)
+  fi
+  codesign "${codesign_args[@]}" "$helpers_dir/anulus"
+  codesign "${codesign_args[@]}" "$staged_app"
+  codesign_summary="signed ($sign_identity, verified --deep --strict)"
+fi
 codesign --verify --deep --strict "$staged_app"
 
 if [[ "$config" == release ]]; then
@@ -246,5 +274,5 @@ Built Anulus.app ($config): $app_dir
   Icons:      $res_dir/Assets.car, $res_dir/Anulus.icns
   L10n:       en.lproj, zh-Hans.lproj
   Skills:     $res_dir/workflow/skills
-  Codesign:   ad-hoc verified (--deep --strict)
+  Codesign:   $codesign_summary
 EOF
