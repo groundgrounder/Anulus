@@ -343,11 +343,13 @@ pub(crate) fn handle_user_input_key(
                         *using_other = true;
                     }
                 }
-                (UserInputFieldKind::MultiSelect, Some(FieldDraft::MultiSelect { selected })) => {
-                    if form.option_cursor < field.options.len()
-                        && !selected.insert(form.option_cursor)
-                    {
+                (UserInputFieldKind::MultiSelect, Some(FieldDraft::MultiSelect { selected }))
+                    if form.option_cursor < field.options.len() =>
+                {
+                    if selected.contains(&form.option_cursor) {
                         selected.remove(&form.option_cursor);
+                    } else {
+                        selected.insert(form.option_cursor);
                     }
                 }
                 (UserInputFieldKind::Boolean, Some(FieldDraft::Boolean { value })) => {
@@ -391,10 +393,8 @@ pub(crate) fn handle_user_input_key(
                 (
                     UserInputFieldKind::Integer | UserInputFieldKind::Number,
                     Some(FieldDraft::Number { value }),
-                ) => {
-                    if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.') {
-                        value.push(ch);
-                    }
+                ) if ch.is_ascii_digit() || matches!(ch, '-' | '+' | '.') => {
+                    value.push(ch);
                 }
                 (
                     UserInputFieldKind::SingleSelect,

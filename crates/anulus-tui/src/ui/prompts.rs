@@ -395,84 +395,80 @@ fn render_user_input_card(
                     y += 1;
                 }
             }
-            (UserInputFieldKind::Boolean, FieldDraft::Boolean { value }) => {
-                if y < fields_bottom {
-                    let yes_mark = if *value == Some(true) { "●" } else { "○" };
-                    let no_mark = if *value == Some(false) { "●" } else { "○" };
-                    let mut cx = area.left() + 4;
-                    let y_start = cx;
-                    let y_txt = format!("{yes_mark} {}", text(lang, Key::YesOptionLabel));
-                    cx = put_text(
-                        buf,
-                        cx,
-                        y,
-                        max_x,
-                        &y_txt,
-                        Style::default()
-                            .fg(if *value == Some(true) {
-                                theme.accent
-                            } else {
-                                theme.fg_secondary
-                            })
-                            .bg(theme.mantle),
-                    );
-                    hits.push(
-                        Rect::new(y_start, y, cx.saturating_sub(y_start), 1),
-                        HitAction::SelectInputOption {
-                            input_id,
-                            field: f_idx,
-                            option: 0,
-                            multi: false,
-                        },
-                    );
-                    cx = cx.saturating_add(3);
-                    let n_start = cx;
-                    let n_txt = format!("{no_mark} {}", text(lang, Key::NoOptionLabel));
-                    cx = put_text(
-                        buf,
-                        cx,
-                        y,
-                        max_x,
-                        &n_txt,
-                        Style::default()
-                            .fg(if *value == Some(false) {
-                                theme.accent
-                            } else {
-                                theme.fg_secondary
-                            })
-                            .bg(theme.mantle),
-                    );
-                    hits.push(
-                        Rect::new(n_start, y, cx.saturating_sub(n_start), 1),
-                        HitAction::SelectInputOption {
-                            input_id,
-                            field: f_idx,
-                            option: 1,
-                            multi: false,
-                        },
-                    );
-                    y += 1;
-                }
+            (UserInputFieldKind::Boolean, FieldDraft::Boolean { value }) if y < fields_bottom => {
+                let yes_mark = if *value == Some(true) { "●" } else { "○" };
+                let no_mark = if *value == Some(false) { "●" } else { "○" };
+                let mut cx = area.left() + 4;
+                let y_start = cx;
+                let y_txt = format!("{yes_mark} {}", text(lang, Key::YesOptionLabel));
+                cx = put_text(
+                    buf,
+                    cx,
+                    y,
+                    max_x,
+                    &y_txt,
+                    Style::default()
+                        .fg(if *value == Some(true) {
+                            theme.accent
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .bg(theme.mantle),
+                );
+                hits.push(
+                    Rect::new(y_start, y, cx.saturating_sub(y_start), 1),
+                    HitAction::SelectInputOption {
+                        input_id,
+                        field: f_idx,
+                        option: 0,
+                        multi: false,
+                    },
+                );
+                cx = cx.saturating_add(3);
+                let n_start = cx;
+                let n_txt = format!("{no_mark} {}", text(lang, Key::NoOptionLabel));
+                cx = put_text(
+                    buf,
+                    cx,
+                    y,
+                    max_x,
+                    &n_txt,
+                    Style::default()
+                        .fg(if *value == Some(false) {
+                            theme.accent
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .bg(theme.mantle),
+                );
+                hits.push(
+                    Rect::new(n_start, y, cx.saturating_sub(n_start), 1),
+                    HitAction::SelectInputOption {
+                        input_id,
+                        field: f_idx,
+                        option: 1,
+                        multi: false,
+                    },
+                );
+                y += 1;
             }
-            (UserInputFieldKind::Text, FieldDraft::Text { value }) => {
-                if y < fields_bottom {
-                    let display = if field.is_secret && !value.is_empty() {
-                        text(lang, Key::UserInputSecretMask).to_owned()
-                    } else if value.is_empty() {
-                        "▏".into()
-                    } else {
-                        format!("{value}▏")
-                    };
-                    put_text(
-                        buf,
-                        area.left() + 4,
-                        y,
-                        max_x,
-                        &truncate_width(&display, inner_w.saturating_sub(2)),
-                        Style::default().fg(theme.fg).bg(theme.surface),
-                    );
-                    y += 1;
-                }
+            (UserInputFieldKind::Text, FieldDraft::Text { value }) if y < fields_bottom => {
+                let display = if field.is_secret && !value.is_empty() {
+                    text(lang, Key::UserInputSecretMask).to_owned()
+                } else if value.is_empty() {
+                    "▏".into()
+                } else {
+                    format!("{value}▏")
+                };
+                put_text(
+                    buf,
+                    area.left() + 4,
+                    y,
+                    max_x,
+                    &truncate_width(&display, inner_w.saturating_sub(2)),
+                    Style::default().fg(theme.fg).bg(theme.surface),
+                );
+                y += 1;
             }
             (
                 UserInputFieldKind::Integer | UserInputFieldKind::Number,
