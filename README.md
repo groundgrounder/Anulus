@@ -25,13 +25,13 @@ Follow these four steps to send your first message:
 
 1. **Prepare a CLI tool.** Anulus does not bundle models or API keys. Install and sign in to at least one supported official CLI in your terminal first (for example Codex, Claude Code / `claude-agent-acp`, OpenCode, or Gemini CLI).
 
-2. **Install Anulus.** Packages for `v0.5.1` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases), including six assets:
-   - `Anulus-0.5.1-arm64.dmg`
-   - `anulus-cli-0.5.1-arm64.tar.gz`
-   - `anulus-linux_0.5.1_amd64.deb`
-   - `anulus-linux-0.5.1-1.x86_64.rpm`
-   - `anulus-linux-0.5.1-x86_64-linux.tar.gz`
-   - `anulus-cli-0.5.1-x86_64-linux.tar.gz`
+2. **Install Anulus.** Packages for `v0.5.2` are published on [GitHub Releases](https://github.com/groundgrounder/Anulus/releases), including six assets:
+   - `Anulus-0.5.2-arm64.dmg`
+   - `anulus-cli-0.5.2-arm64.tar.gz`
+   - `anulus-linux_0.5.2_amd64.deb`
+   - `anulus-linux-0.5.2-1.x86_64.rpm`
+   - `anulus-linux-0.5.2-x86_64-linux.tar.gz`
+   - `anulus-cli-0.5.2-x86_64-linux.tar.gz`
 
    On **macOS** (26.0+, Apple silicon), release builds use ad-hoc signing. After dragging `Anulus.app` into `/Applications`, clear the quarantine attribute before first launch:
 
@@ -144,7 +144,7 @@ The `anulus` binary exposes seven public subcommands, and both `anulus tui` and 
 
 | Command | Purpose |
 | --- | --- |
-| `anulus tui [config.toml]` | Launch the fullscreen terminal workbench (supports `--lang <en\|zh>`, `--theme <name\|ansi\|path.toml>`, `--keymap <default\|vim>`, `--proto <auto\|kitty_unicode\|ascii>`, `--standalone`, `--workspace <id>`, `--session <id>`, `--skills-root <dir>`, `--dump-frame <COLS>x<ROWS>`). |
+| `anulus tui [config.toml]` | Launch the fullscreen terminal workbench (supports `--lang <en\|zh>`, `--theme <name\|ansi\|path.toml>`, `--keymap <default\|vim>`, `--proto <auto\|kitty_unicode\|ascii>`, `--no-mouse`, `--standalone`, `--workspace <id>`, `--session <id>`, `--skills-root <dir>`, `--dump-frame <COLS>x<ROWS>`). |
 | `anulus daemon <serve\|status\|stop> [config.toml]` | Manage the local single-instance shared host daemon (`serve` supports `--data-dir`, `--home-dir`, `--host-id`, `--skills-root`, `--path-env`, `--idle-timeout-ms`; `status` and `stop` support `--data-dir`, `--home-dir`, `--json`). |
 | `anulus run <config.toml> --workspace <id>` | Start an interactive terminal session against a configured `level1` or `level2` workspace (supports `--engine`, `--profile`, `--model`, `--thought`, `--permission`, `--resume`, `--title`, `--skills-root`). |
 | `anulus record <config.toml> --workspace <id> --task <task_id> --event <kind>` | Append a manual task or verification outcome to `runs/<host>.cli.jsonl` outside the host runtime (supports model, duration, report, artifact, and token options). |
