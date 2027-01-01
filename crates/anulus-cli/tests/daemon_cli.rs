@@ -695,3 +695,254 @@ on_ui_close = "auto_stop"
     client.request_session_shutdown();
     drop(client);
 }
+
+#[test]
+fn daemon_pair_clients_revoke_and_bridge_subcommands_work_end_to_end() {
+    use anulus_core::daemon::{DaemonClient, DaemonTransport};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for name in ["root", WORKSPACE, "data", "skills/level2-core"] {
+        fs::create_dir_all(root.join(name)).unwrap();
+    }
+    fs::write(root.join("skills/level2-core/SKILL.md"), "# skill\n").unwrap();
+    let mock = root.join("mock_protocol_engine.py");
+    fs::write(
+        &mock,
+        include_str!("fixtures/mock_protocol_engine.py")
+            .replace("EXAMPLE_ENGINE_VALUE", "EXAMPLE_API_KEY"),
+    )
+    .unwrap();
+    let config_path = root.join("config.toml");
+    let data_dir = root.join("data");
+    let skills_dir = root.join("skills");
+    fs::write(
+        &config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "{WORKSPACE}"
+path = "{WORKSPACE}"
+
+[engines.example]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "desktop", "--ffi"]
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "example" }}]
+
+[host]
+shared_daemon = true
+idle_timeout_sec = 60
+on_ui_close = "detach"
+id = "node-cli"
+
+[host.network]
+enabled = true
+listen = "127.0.0.1:0"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut child = Command::new(BIN)
+        .args(["daemon", "serve"])
+        .arg(&config_path)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .args(["--skills-root"])
+        .arg(&skills_dir)
+        .args(["--idle-timeout-ms", "60000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let status_cmd = || {
+        let out = Command::new(BIN)
+            .args(["daemon", "status"])
+            .arg(&config_path)
+            .arg("--data-dir")
+            .arg(&data_dir)
+            .arg("--home-dir")
+            .arg(&root)
+            .arg("--json")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    wait_until("tls daemon running", Duration::from_secs(5), || {
+        status_cmd()["running"] == true
+    });
+    let st = status_cmd();
+    assert_eq!(st["host_id"], "node-cli");
+    let listen_addr = st["tls_listen_addr"].as_str().unwrap().to_owned();
+    assert!(!listen_addr.ends_with(":0"));
+    let cert_fp = st["tls_cert_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(cert_fp.len(), 64);
+
+    // Pair a client and verify permissions & digest-only storage.
+    let pair_out = Command::new(BIN)
+        .args(["daemon", "pair"])
+        .arg(&config_path)
+        .args(["--label", "laptop"])
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        pair_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let bundle: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    assert_eq!(bundle["host_id"], "node-cli");
+    assert_eq!(bundle["listen"], listen_addr);
+    assert_eq!(bundle["cert_sha256"], cert_fp);
+    let client_id = bundle["client_id"].as_str().unwrap().to_owned();
+    let token = bundle["token"].as_str().unwrap().to_owned();
+    assert_eq!(token.len(), 64);
+    let clients_json_path = data_dir.join("daemon/clients.json");
+    assert_eq!(mode(&clients_json_path), 0o600);
+    assert_eq!(mode(&data_dir.join("daemon/tls-cert.pem")), 0o600);
+    assert_eq!(mode(&data_dir.join("daemon/tls-key.pem")), 0o600);
+    let disk_clients = fs::read_to_string(&clients_json_path).unwrap();
+    assert!(!disk_clients.contains(&token));
+    assert!(disk_clients.contains("token_sha256"));
+
+    // List paired clients (no token or digest exposed).
+    let list_out = Command::new(BIN)
+        .args(["daemon", "clients", "list"])
+        .arg(&config_path)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(list_out.status.success());
+    let list_raw = String::from_utf8(list_out.stdout).unwrap();
+    assert!(!list_raw.contains("token_sha256") && !list_raw.contains(&token));
+    let listed: Vec<Value> = serde_json::from_str(&list_raw).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["client_id"], client_id);
+    assert_eq!(listed[0]["revoked"], false);
+
+    // Real `anulus daemon bridge` subprocess passthrough via DaemonTransport::local_bridge.
+    let bridge = DaemonTransport::local_bridge(
+        PathBuf::from(BIN),
+        vec![
+            "daemon".into(),
+            "bridge".into(),
+            config_path.to_string_lossy().into_owned(),
+            "--data-dir".into(),
+            data_dir.to_string_lossy().into_owned(),
+            "--home-dir".into(),
+            root.to_string_lossy().into_owned(),
+            "--skills-root".into(),
+            skills_dir.to_string_lossy().into_owned(),
+        ],
+    );
+    let bridged_client = DaemonClient::attach_transport(bridge, root.clone(), true).unwrap();
+    let hello = bridged_client.hello().unwrap();
+    assert_eq!(hello.host_id, "node-cli");
+    assert!(hello.capabilities.iter().any(|c| c == "remote_fs_read"));
+    assert!(
+        hello
+            .capabilities
+            .iter()
+            .any(|c| c == "open_l2_interactive")
+    );
+    assert!(hello.capabilities.iter().any(|c| c == "tls_transport"));
+    let session = bridged_client
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            WORKSPACE,
+            "general",
+        ))
+        .unwrap();
+    wait_until("bridged session ready", Duration::from_secs(5), || {
+        bridged_client
+            .session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let (_, rx) = bridged_client
+        .subscribe_session_events_with_wake(&session, None)
+        .unwrap();
+    bridged_client.submit_turn(&session, "PING".into()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut got_finish = false;
+    while Instant::now() < deadline {
+        if let Ok(HostSessionEvent::Agent(AgentEvent::TurnFinished { .. })) =
+            rx.recv_timeout(Duration::from_millis(50))
+        {
+            got_finish = true;
+            break;
+        }
+    }
+    assert!(got_finish, "expected TurnFinished through daemon bridge");
+    bridged_client.kill_session(&session).unwrap();
+    bridged_client.detach();
+
+    // Revoke client and confirm list reflects revocation; unknown ID fails.
+    let revoke_out = Command::new(BIN)
+        .args(["daemon", "clients", "revoke", &client_id])
+        .arg(&config_path)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(revoke_out.status.success());
+    let revoke_missing = Command::new(BIN)
+        .args(["daemon", "clients", "revoke", "cli_nonexistent"])
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(!revoke_missing.status.success());
+
+    let list_after = Command::new(BIN)
+        .args(["daemon", "clients", "list"])
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let listed_after: Vec<Value> = serde_json::from_slice(&list_after.stdout).unwrap();
+    assert_eq!(listed_after[0]["revoked"], true);
+
+    let stop_out = Command::new(BIN)
+        .args(["daemon", "stop"])
+        .arg(&config_path)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--home-dir")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(stop_out.status.success());
+    assert!(child.wait().unwrap().success());
+}

@@ -1302,3 +1302,178 @@ assert result["rc"] == 0, f"rc={result['rc']}"
         String::from_utf8_lossy(&combo_out.stderr)
     );
 }
+
+#[test]
+fn tui_peer_rejects_standalone_and_renders_remote_tls_daemon() {
+    use std::process::Stdio;
+
+    let fixture = CliFixture::new();
+    let conflict = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args(["--peer", "remote", "--standalone", "--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(!conflict.status.success());
+    assert!(
+        String::from_utf8_lossy(&conflict.stderr).contains("--standalone"),
+        "stderr: {}",
+        String::from_utf8_lossy(&conflict.stderr)
+    );
+
+    let remote_root = fixture.home_dir.join("remote-host");
+    let remote_data = remote_root.join("data");
+    let remote_ws = remote_root.join("remote_area");
+    let skills = remote_root.join("skills/level2-core");
+    for dir in [
+        remote_root.join("r_root"),
+        remote_ws,
+        remote_data.clone(),
+        skills.clone(),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(skills.join("SKILL.md"), "# skill\n").unwrap();
+    let remote_cfg = remote_root.join("config.toml");
+    fs::write(
+        &remote_cfg,
+        r#"
+[level1]
+id = "r_root"
+path = "r_root"
+
+[[level2]]
+id = "remote_domain"
+path = "remote_area"
+
+[engines.demo]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "demo" }]
+
+[host]
+shared_daemon = true
+idle_timeout_sec = 60
+id = "remote-node"
+
+[host.network]
+enabled = true
+listen = "127.0.0.1:0"
+"#,
+    )
+    .unwrap();
+
+    let mut daemon = Command::new(BIN)
+        .args(["daemon", "serve"])
+        .arg(&remote_cfg)
+        .arg("--data-dir")
+        .arg(&remote_data)
+        .arg("--home-dir")
+        .arg(&remote_root)
+        .arg("--skills-root")
+        .arg(remote_root.join("skills"))
+        .args(["--idle-timeout-ms", "60000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let out = Command::new(BIN)
+            .args(["daemon", "status"])
+            .arg(&remote_cfg)
+            .arg("--data-dir")
+            .arg(&remote_data)
+            .arg("--home-dir")
+            .arg(&remote_root)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        if val["running"] == true {
+            break val;
+        }
+        assert!(Instant::now() < deadline, "remote daemon did not start");
+        thread::sleep(Duration::from_millis(20));
+    };
+    let listen = status["tls_listen_addr"].as_str().unwrap();
+    let cert_fp = status["tls_cert_sha256"].as_str().unwrap();
+
+    let pair_out = Command::new(BIN)
+        .args(["daemon", "pair"])
+        .arg(&remote_cfg)
+        .args(["--label", "tui-client"])
+        .arg("--data-dir")
+        .arg(&remote_data)
+        .arg("--home-dir")
+        .arg(&remote_root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(pair_out.status.success());
+    let bundle: serde_json::Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    let token = bundle["token"].as_str().unwrap();
+    let token_dir = fixture.data_dir.join("daemon/peer-tokens");
+    fs::create_dir_all(&token_dir).unwrap();
+    fs::write(token_dir.join("remote.token"), token).unwrap();
+
+    let client_cfg = fixture.home_dir.join("client.toml");
+    fs::write(
+        &client_cfg,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[engines.demo]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "demo" }}]
+
+[peers.remote]
+transport = "tls"
+address = "{listen}"
+cert_sha256 = "{cert_fp}"
+token_file = "daemon/peer-tokens/remote.token"
+"#
+        ),
+    )
+    .unwrap();
+
+    let dump = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&client_cfg)
+        .args(["--peer", "remote", "--dump-frame", "120x36"])
+        .output()
+        .unwrap();
+    assert!(
+        dump.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    let frame = String::from_utf8(dump.stdout).unwrap();
+    assert!(
+        frame.contains("remote_domain"),
+        "expected remote workspace in frame:\n{frame}"
+    );
+
+    let _ = Command::new(BIN)
+        .args(["daemon", "stop"])
+        .arg(&remote_cfg)
+        .arg("--data-dir")
+        .arg(&remote_data)
+        .arg("--home-dir")
+        .arg(&remote_root)
+        .output()
+        .unwrap();
+    let _ = daemon.wait();
+}

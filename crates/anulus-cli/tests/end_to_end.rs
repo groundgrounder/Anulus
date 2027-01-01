@@ -918,11 +918,16 @@ fn a8_cli_protocol_configuration_and_deterministic_statistics() {
     assert_eq!(response.len(), 7);
     assert_eq!(response[0]["result"], json!({}));
     let tools = response[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     assert!(
         tools
             .iter()
             .any(|tool| tool["name"] == "anulus_ack_receipt")
+    );
+    assert!(
+        tools
+            .iter()
+            .any(|tool| tool["name"] == "anulus_open_session")
     );
     assert!(
         tools
@@ -1212,6 +1217,12 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
             "acknowledge an undelivered receipt",
             &["receipt_id"],
         ),
+        (
+            "anulus_open_session",
+            &["initial_prompt", "target_host", "auto_submit"],
+            "L2_INTERACTIVE",
+            &["target_workspace", "initial_prompt"],
+        ),
     ];
     assert_eq!(tools.len(), expected.len());
     for (tool, (name, fields, description, required)) in tools.iter().zip(expected) {
@@ -1220,7 +1231,12 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
         assert_eq!(tool["inputSchema"]["required"], json!(required));
         for field in *fields {
             let property = &tool["inputSchema"]["properties"][field];
-            assert_eq!(property["type"], "string");
+            let expected_type = if *field == "auto_submit" {
+                "boolean"
+            } else {
+                "string"
+            };
+            assert_eq!(property["type"], expected_type);
             assert!(!property["description"].as_str().unwrap().is_empty());
         }
     }

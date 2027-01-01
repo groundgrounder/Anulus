@@ -14,13 +14,14 @@ use std::{
     sync::Arc,
 };
 
-const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--no-mouse] [--standalone] [--workspace <id>] [--session <id>] [--skills-root <dir>] [--dump-frame <COLS>x<ROWS>]";
+const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--no-mouse] [--standalone] [--peer <id>] [--workspace <id>] [--session <id>] [--skills-root <dir>] [--dump-frame <COLS>x<ROWS>]";
 
 const VALUED_OPTIONS: &[&str] = &[
     "--lang",
     "--theme",
     "--keymap",
     "--proto",
+    "--peer",
     "--workspace",
     "--session",
     "--skills-root",
@@ -58,6 +59,10 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         .transpose()?;
     let no_mouse = opts.remove("--no-mouse").is_some();
     let standalone_flag = opts.remove("--standalone").is_some();
+    let peer_id = opts.remove("--peer");
+    if peer_id.is_some() && standalone_flag {
+        return Err("--peer cannot be combined with --standalone".into());
+    }
     let workspace_hint = opts.remove("--workspace");
     let session_hint = opts.remove("--session");
     let skills_root_option = opts.remove("--skills-root");
@@ -85,9 +90,13 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         standalone_flag || dump_frame.is_some() || env_standalone || !config.host.shared_daemon;
 
     let exe = env::current_exe()?;
-    let skills_root = super::resolve_skills_root_strict(&exe, skills_root_option)?;
+    let skills_root = if peer_id.is_some() {
+        super::resolve_skills_root(&exe, skills_root_option).unwrap_or_else(|_| home_dir.clone())
+    } else {
+        super::resolve_skills_root_strict(&exe, skills_root_option)?
+    };
     let mut host_options = HostOptions::new(super::local_host(), exe, skills_root);
-    host_options = host_options.with_data_dir(data_dir);
+    host_options = host_options.with_data_dir(data_dir.clone());
     if let Some(path_env) = env::var_os("PATH") {
         host_options = host_options.with_path_env(path_env);
     }
@@ -114,7 +123,9 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         session_hint,
     };
 
-    let host = if standalone {
+    let host = if let Some(peer) = peer_id.as_deref() {
+        Arc::new(AnulusHost::attach_peer(peer, &config, Some(&data_dir))?)
+    } else if standalone {
         Arc::new(AnulusHost::new(config, host_options)?)
     } else {
         Arc::new(AnulusHost::attach_or_spawn(

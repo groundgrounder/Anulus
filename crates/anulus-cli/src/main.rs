@@ -22,7 +22,7 @@ use std::{
     process::ExitCode,
 };
 
-const USAGE: &str = "Usage:\n  anulus mcp\n  anulus check-config <config.toml>\n  anulus stats <config.toml> [--format json|csv|markdown] [--workspace <id>] [--host <name>]\n  anulus record <config.toml> --workspace <id> --task <task_id> --event <kind> [options]\n  anulus run <config.toml> --workspace <id> [options]\n  anulus daemon <serve|status|stop> [config.toml] [options]\n  anulus tui [config.toml] [options]";
+const USAGE: &str = "Usage:\n  anulus mcp\n  anulus check-config <config.toml>\n  anulus stats <config.toml> [--format json|csv|markdown] [--workspace <id>] [--host <name>]\n  anulus record <config.toml> --workspace <id> --task <task_id> --event <kind> [options]\n  anulus run <config.toml> --workspace <id> [options]\n  anulus daemon <serve|status|stop|bridge|pair|clients> [config.toml] [options]\n  anulus tui [config.toml] [options]";
 
 fn main() -> ExitCode {
     if let Err(error) = run() {
