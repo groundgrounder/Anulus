@@ -1444,16 +1444,18 @@ fn source_editor_five_protections_toasts_dirty_guards_and_wq_errors() {
     assert!(state.pending_editor.is_some());
     state.pending_editor = None;
 
-    // :wq on read-only parent dir must surface error toast and remain in Source mode.
+    // :wq on a read-only target file must surface error toast and remain in Source mode.
+    // Target file perms (0o444) are enforced by is_path_writable even when running as
+    // root in a container, unlike a read-only parent dir bypassed by CAP_DAC_OVERRIDE.
     let ro_dir = ws.join("ro_dir");
     fs::create_dir_all(&ro_dir).unwrap();
     let ro_dir_file = ro_dir.join("inside.txt");
     fs::write(&ro_dir_file, "HELLO\n").unwrap();
     state.dirty_confirm = None;
-    state.inspector.open_file_from_tree(ro_dir_file);
+    state.inspector.open_file_from_tree(ro_dir_file.clone());
     assert!(state.inspector.toggle_source_mode());
     state.inspector.editor.as_mut().unwrap().insert_char('!');
-    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&ro_dir_file, fs::Permissions::from_mode(0o444)).unwrap();
     state.keymap_mode = TuiKeymapMode::Vim;
     state.vim.on_keymap_changed(TuiKeymapMode::Vim);
     state.focus = Focus::Files;
@@ -1470,7 +1472,7 @@ fn source_editor_five_protections_toasts_dirty_guards_and_wq_errors() {
         &mut state,
         KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
     );
-    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&ro_dir_file, fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(state.inspector.mode, PreviewMode::Source);
     assert!(
         state
