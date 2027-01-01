@@ -42,11 +42,15 @@ pub fn resolve_protocol_with_env<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if dump_frame || mode.dumb || mode.no_color || configured == TuiGraphicsProtocol::Ascii {
+    if dump_frame || mode.dumb || configured == TuiGraphicsProtocol::Ascii {
         return EffectiveProtocol::Ascii;
     }
     if configured == TuiGraphicsProtocol::KittyUnicode {
         return EffectiveProtocol::KittyUnicode;
+    }
+    let in_tmux = env_get("TMUX").is_some_and(|v| !v.trim().is_empty());
+    if in_tmux {
+        return EffectiveProtocol::Ascii;
     }
 
     let kitty_window = env_get("KITTY_WINDOW_ID").is_some_and(|v| !v.trim().is_empty());
@@ -121,6 +125,11 @@ impl DiagramCache {
         cell_px: (u16, u16),
         theme: &Theme,
     ) -> Option<GraphicsDiagramAsset> {
+        // Under the 16-slot ANSI palette the real terminal background is unknown; avoid
+        // pre-compositing an opaque dark rectangle and let callers fall back to ASCII.
+        if theme.is_ansi {
+            return None;
+        }
         let base_rgb = theme_base_rgb(theme);
         let key = compute_cache_key(source, max_cols, cell_px, theme.is_dark, base_rgb);
         let mut inner = self.inner.lock().unwrap();

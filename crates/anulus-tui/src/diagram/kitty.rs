@@ -3,7 +3,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use ratatui_core::style::Color;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write as _,
 };
 
@@ -104,6 +104,8 @@ pub struct ImageRegistry {
     next_id: u32,
     entries: HashMap<u64, (u32, u16, u16)>,
     order: VecDeque<u64>,
+    frame_active: bool,
+    frame_keys: HashSet<u64>,
     pending_apc: Vec<u8>,
     has_emitted: bool,
 }
@@ -121,8 +123,36 @@ impl ImageRegistry {
             next_id: 1,
             entries: HashMap::new(),
             order: VecDeque::new(),
+            frame_active: false,
+            frame_keys: HashSet::new(),
             pending_apc: Vec::new(),
             has_emitted: false,
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.frame_active = true;
+        self.frame_keys.clear();
+    }
+
+    /// Finish a render frame, evicting only images not visible in the final viewport slice.
+    pub fn end_frame(&mut self, visible_ids: &HashSet<u32>) {
+        self.frame_active = false;
+        self.frame_keys.clear();
+        while self.entries.len() > self.max_images {
+            let Some(pos) = self.order.iter().position(|key| {
+                self.entries
+                    .get(key)
+                    .is_some_and(|(id, _, _)| !visible_ids.contains(id))
+            }) else {
+                break;
+            };
+            if let Some(evicted_key) = self.order.remove(pos)
+                && let Some((evicted_id, _, _)) = self.entries.remove(&evicted_key)
+            {
+                self.pending_apc
+                    .extend_from_slice(&encode_delete_apc(evicted_id));
+            }
         }
     }
 
@@ -146,6 +176,9 @@ impl ImageRegistry {
         rows: u16,
         png_bytes: &[u8],
     ) -> u32 {
+        if self.frame_active {
+            self.frame_keys.insert(cache_key);
+        }
         if let Some(&(id, prev_c, prev_r)) = self.entries.get(&cache_key)
             && prev_c == cols
             && prev_r == rows
@@ -163,12 +196,23 @@ impl ImageRegistry {
             self.pending_apc
                 .extend_from_slice(&encode_delete_apc(old_id));
         }
-        while self.entries.len() >= self.max_images
-            && let Some(oldest_key) = self.order.pop_front()
-            && let Some((evicted_id, _, _)) = self.entries.remove(&oldest_key)
-        {
-            self.pending_apc
-                .extend_from_slice(&encode_delete_apc(evicted_id));
+        while self.entries.len() >= self.max_images {
+            let candidate_pos = if self.frame_active {
+                self.order
+                    .iter()
+                    .position(|key| !self.frame_keys.contains(key))
+            } else {
+                (!self.order.is_empty()).then_some(0)
+            };
+            let Some(pos) = candidate_pos else {
+                break;
+            };
+            if let Some(oldest_key) = self.order.remove(pos)
+                && let Some((evicted_id, _, _)) = self.entries.remove(&oldest_key)
+            {
+                self.pending_apc
+                    .extend_from_slice(&encode_delete_apc(evicted_id));
+            }
         }
         let id = self.next_id;
         self.next_id = if self.next_id >= 0x00FF_FFFE {
@@ -193,6 +237,9 @@ impl ImageRegistry {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
+        self.frame_active = false;
+        self.frame_keys.clear();
         self.pending_apc.clear();
+        self.next_id = 1;
     }
 }

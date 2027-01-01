@@ -142,6 +142,7 @@ dependencies = [
  "tempfile",
  "tiny-skia",
  "toml",
+ "toml_edit",
  "unicode-segmentation",
  "unicode-width",
 ]

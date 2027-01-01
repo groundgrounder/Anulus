@@ -3,6 +3,7 @@
 //! Strictly avoids all 4-sided box-drawing characters (`│┌┐└┘├┤┬┴┼`).
 
 use anulus_diagram::{Diagram, EdgeLine, SequenceRow, Tree, parse_diagram_at};
+use std::collections::HashSet;
 
 const MAX_FALLBACK_LINES: usize = 40;
 
@@ -15,37 +16,33 @@ pub fn render_ascii_diagram(source: &str) -> Option<Vec<String>> {
             if let Some(title) = &graph.title {
                 lines.push(format!("▍ {title}"));
             }
-            if !graph.edges.is_empty() {
-                for edge in &graph.edges {
-                    let from = graph
-                        .nodes
-                        .get(edge.from)
-                        .map(|n| clean_label(&n.label, &n.id))
-                        .unwrap_or_else(|| "?".into());
-                    let to = graph
-                        .nodes
-                        .get(edge.to)
-                        .map(|n| clean_label(&n.label, &n.id))
-                        .unwrap_or_else(|| "?".into());
-                    let arrow = match edge.connector.line {
-                        EdgeLine::Dotted => "-->",
-                        EdgeLine::Solid | EdgeLine::Thick => "──>",
-                    };
-                    if let Some(lbl) = edge.label.as_deref().filter(|s| !s.trim().is_empty()) {
-                        lines.push(format!("▍ {from} {arrow} [{lbl}] {arrow} {to}"));
-                    } else {
-                        lines.push(format!("▍ {from} {arrow} {to}"));
-                    }
-                    if lines.len() >= MAX_FALLBACK_LINES {
-                        break;
-                    }
+            let mut connected = HashSet::new();
+            for edge in &graph.edges {
+                connected.insert(edge.from);
+                connected.insert(edge.to);
+                let from = graph
+                    .nodes
+                    .get(edge.from)
+                    .map(|n| clean_label(&n.label, &n.id))
+                    .unwrap_or_else(|| "?".into());
+                let to = graph
+                    .nodes
+                    .get(edge.to)
+                    .map(|n| clean_label(&n.label, &n.id))
+                    .unwrap_or_else(|| "?".into());
+                let arrow = match edge.connector.line {
+                    EdgeLine::Dotted => "-->",
+                    EdgeLine::Solid | EdgeLine::Thick => "──>",
+                };
+                if let Some(lbl) = edge.label.as_deref().filter(|s| !s.trim().is_empty()) {
+                    lines.push(format!("▍ {from} {arrow} [{lbl}] {arrow} {to}"));
+                } else {
+                    lines.push(format!("▍ {from} {arrow} {to}"));
                 }
-            } else {
-                for node in &graph.nodes {
+            }
+            for (idx, node) in graph.nodes.iter().enumerate() {
+                if !connected.contains(&idx) {
                     lines.push(format!("▸ {}", clean_label(&node.label, &node.id)));
-                    if lines.len() >= MAX_FALLBACK_LINES {
-                        break;
-                    }
                 }
             }
         }
@@ -103,22 +100,26 @@ pub fn render_ascii_diagram(source: &str) -> Option<Vec<String>> {
                     | SequenceRow::Activate { .. }
                     | SequenceRow::Deactivate { .. } => {}
                 }
-                if lines.len() >= MAX_FALLBACK_LINES {
-                    break;
-                }
             }
         }
         Diagram::Tree(tree) => {
             if let Some(title) = &tree.title {
                 lines.push(format!("▍ {title}"));
             }
-            render_tree_node(&tree, tree.root, 0, &mut lines);
+            let mut omitted_depth = 0usize;
+            render_tree_node(&tree, tree.root, 0, &mut lines, &mut omitted_depth);
+            if omitted_depth > 0 {
+                lines.push(format!("… (+{omitted_depth})"));
+            }
         }
         Diagram::State(st) => {
             if let Some(title) = &st.title {
                 lines.push(format!("▍ {title}"));
             }
-            for tr in st.root.transitions.iter().take(MAX_FALLBACK_LINES) {
+            let mut connected = HashSet::new();
+            for tr in &st.root.transitions {
+                connected.insert(tr.from);
+                connected.insert(tr.to);
                 let from = st
                     .root
                     .nodes
@@ -137,12 +138,17 @@ pub fn render_ascii_diagram(source: &str) -> Option<Vec<String>> {
                     lines.push(format!("▍ {from} ──> {to}"));
                 }
             }
+            for (idx, node) in st.root.nodes.iter().enumerate() {
+                if !connected.contains(&idx) {
+                    lines.push(format!("▸ {}", clean_label(&node.label, &node.id)));
+                }
+            }
         }
         Diagram::Pie(pie) => {
             if let Some(title) = &pie.title {
                 lines.push(format!("▍ {title}"));
             }
-            for slice in pie.slices.iter().take(MAX_FALLBACK_LINES) {
+            for slice in &pie.slices {
                 lines.push(format!("▸ {}: {}", slice.label, slice.value));
             }
         }
@@ -159,9 +165,6 @@ pub fn render_ascii_diagram(source: &str) -> Option<Vec<String>> {
                     for ev in &period.events {
                         lines.push(format!("    ──> {}", ev.text));
                     }
-                    if lines.len() >= MAX_FALLBACK_LINES {
-                        break;
-                    }
                 }
             }
         }
@@ -169,18 +172,14 @@ pub fn render_ascii_diagram(source: &str) -> Option<Vec<String>> {
             if let Some(title) = &gantt.title {
                 lines.push(format!("▍ {title}"));
             }
-            for task in gantt.tasks.iter().take(MAX_FALLBACK_LINES) {
+            for task in &gantt.tasks {
                 lines.push(format!("  ──> {}", task.label));
             }
         }
         other => {
             let label = diagram_kind_name(&other);
             lines.push(format!("▍ {label}"));
-            for raw in source
-                .lines()
-                .skip(1)
-                .take(MAX_FALLBACK_LINES.saturating_sub(2))
-            {
+            for raw in source.lines().skip(1) {
                 let trimmed = raw.trim();
                 if !trimmed.is_empty() {
                     lines.push(format!("  ▸ {trimmed}"));
@@ -191,11 +190,23 @@ pub fn render_ascii_diagram(source: &str) -> Option<Vec<String>> {
     if lines.is_empty() {
         return None;
     }
+    if lines.len() > MAX_FALLBACK_LINES {
+        let omitted = lines.len() - (MAX_FALLBACK_LINES - 1);
+        lines.truncate(MAX_FALLBACK_LINES - 1);
+        lines.push(format!("… (+{omitted})"));
+    }
     Some(lines)
 }
 
-fn render_tree_node(tree: &Tree, idx: usize, depth: usize, lines: &mut Vec<String>) {
-    if lines.len() >= MAX_FALLBACK_LINES || depth > 12 {
+fn render_tree_node(
+    tree: &Tree,
+    idx: usize,
+    depth: usize,
+    lines: &mut Vec<String>,
+    omitted: &mut usize,
+) {
+    if depth > 12 {
+        *omitted += 1;
         return;
     }
     let Some(node) = tree.nodes.get(idx) else {
@@ -209,7 +220,7 @@ fn render_tree_node(tree: &Tree, idx: usize, depth: usize, lines: &mut Vec<Strin
         lines.push(format!("{indent}▸ {label}"));
     }
     for &child in &node.children {
-        render_tree_node(tree, child, depth + 1, lines);
+        render_tree_node(tree, child, depth + 1, lines, omitted);
     }
 }
 

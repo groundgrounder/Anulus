@@ -1,12 +1,17 @@
 //! Theme tokens, WCAG contrast helpers, and Helix-style TOML theme loader.
 
+mod helix;
 mod presets;
 
+pub use helix::parse_theme_toml;
 pub use presets::{PRESET_NAMES, ansi, catppuccin_mocha, preset_by_name};
 
 use ratatui_core::style::Color;
-use serde::Deserialize;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Theme {
@@ -47,18 +52,104 @@ pub struct ThemeLoadResult {
     pub warning: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct ThemeFile {
-    #[serde(default)]
-    inherits: Option<String>,
-    #[serde(default)]
-    palette: BTreeMap<String, String>,
+/// Discover all selectable themes: 10 built-in presets, `ansi`, and `<themes>/*.toml`.
+///
+/// When `config_path` is a symlink, the canonical target's parent `themes/` directory is also
+/// scanned. `custom` appears only when a `custom.toml` file actually exists.
+pub fn discover_theme_options(
+    config_dir: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Vec<String> {
+    let mut options: Vec<String> = PRESET_NAMES.iter().map(|s| (*s).to_owned()).collect();
+    options.push("ansi".into());
+
+    let builtin: BTreeSet<String> = options.iter().cloned().collect();
+    let mut custom_names = BTreeSet::new();
+
+    for themes_dir in candidate_themes_dirs(config_dir, config_path) {
+        let Ok(entries) = fs::read_dir(&themes_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && !stem.is_empty()
+                && !builtin.contains(stem)
+            {
+                custom_names.insert(stem.to_owned());
+            }
+        }
+    }
+
+    options.extend(custom_names);
+    options
+}
+
+fn candidate_themes_dirs(config_dir: Option<&Path>, config_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(dir) = config_dir {
+        dirs.push(dir.join("themes"));
+    }
+    if let Some(cfg) = config_path {
+        if let Some(parent) = cfg.parent() {
+            let p = parent.join("themes");
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+        if let Ok(canon) = cfg.canonicalize()
+            && let Some(parent) = canon.parent()
+        {
+            let p = parent.join("themes");
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+    }
+    dirs
+}
+
+/// Resolve an existing `custom.toml` or default target path inside `config_dir` (or canonical target).
+pub fn resolve_custom_theme_path(
+    config_dir: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Option<PathBuf> {
+    for dir in candidate_themes_dirs(config_dir, config_path) {
+        let candidate = dir.join("custom.toml");
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    config_dir
+        .map(|d| d.join("themes").join("custom.toml"))
+        .or_else(|| {
+            config_path
+                .and_then(|p| p.canonicalize().ok())
+                .and_then(|c| c.parent().map(|p| p.join("themes").join("custom.toml")))
+        })
 }
 
 /// Load a built-in theme preset, `ansi`, `<config_dir>/themes/<name>.toml`, or an explicit `.toml` path.
 ///
-/// Any missing file, invalid TOML, or bad hex color emits a readable warning and falls back to `catppuccin_mocha`.
+/// Relative paths (such as `themes/noctalia.toml`) are resolved relative to `config_dir` first,
+/// then fall back to the current working directory. Any missing file, invalid TOML, or bad hex
+/// color emits a readable warning and falls back to `catppuccin_mocha`.
 pub fn load_theme(spec: &str, config_dir: Option<&Path>) -> ThemeLoadResult {
+    load_theme_with_config_path(spec, config_dir, None)
+}
+
+/// Like [`load_theme`], additionally probing the canonical parent directory when `config_path` is a symlink.
+pub fn load_theme_with_config_path(
+    spec: &str,
+    config_dir: Option<&Path>,
+    config_path: Option<&Path>,
+) -> ThemeLoadResult {
     let trimmed = spec.trim();
     if trimmed.is_empty() {
         return ThemeLoadResult {
@@ -73,11 +164,47 @@ pub fn load_theme(spec: &str, config_dir: Option<&Path>) -> ThemeLoadResult {
         };
     }
     let candidate = if trimmed.ends_with(".toml") || trimmed.contains(['/', '\\']) {
-        Path::new(trimmed).to_path_buf()
-    } else if let Some(dir) = config_dir {
-        dir.join("themes").join(format!("{trimmed}.toml"))
+        let raw_path = Path::new(trimmed);
+        if raw_path.is_absolute() {
+            raw_path.to_path_buf()
+        } else {
+            let mut found = None;
+            if let Some(dir) = config_dir {
+                let p = dir.join(raw_path);
+                if p.is_file() {
+                    found = Some(p);
+                }
+            }
+            if found.is_none()
+                && let Some(cfg) = config_path
+                && let Ok(canon) = cfg.canonicalize()
+                && let Some(parent) = canon.parent()
+            {
+                let p = parent.join(raw_path);
+                if p.is_file() {
+                    found = Some(p);
+                }
+            }
+            if let Some(p) = found {
+                p
+            } else if raw_path.is_file() {
+                raw_path.to_path_buf()
+            } else {
+                config_dir
+                    .map(|dir| dir.join(raw_path))
+                    .unwrap_or_else(|| raw_path.to_path_buf())
+            }
+        }
     } else {
-        return fallback(format!("unknown theme '{trimmed}'"));
+        let dirs = candidate_themes_dirs(config_dir, config_path);
+        if dirs.is_empty() {
+            return fallback(format!("unknown theme '{trimmed}'"));
+        }
+        let file_name = format!("{trimmed}.toml");
+        dirs.iter()
+            .map(|d| d.join(&file_name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| dirs[0].join(&file_name))
     };
     let source = match fs::read_to_string(&candidate) {
         Ok(source) => source,
@@ -89,63 +216,6 @@ pub fn load_theme(spec: &str, config_dir: Option<&Path>) -> ThemeLoadResult {
         }
     };
     parse_theme_toml(trimmed, &source)
-}
-
-/// Parse Helix-style TOML theme text (`inherits` + `[palette]`).
-pub fn parse_theme_toml(name: &str, source: &str) -> ThemeLoadResult {
-    let parsed: ThemeFile = match toml::from_str(source) {
-        Ok(file) => file,
-        Err(error) => return fallback(format!("invalid theme TOML '{name}': {error}")),
-    };
-    let mut theme = match parsed.inherits.as_deref() {
-        Some(base_name) => match preset_by_name(base_name) {
-            Some(base) => base,
-            None => {
-                return fallback(format!(
-                    "theme '{name}' inherits unknown preset '{base_name}'"
-                ));
-            }
-        },
-        None => catppuccin_mocha(),
-    };
-    theme.name = name.to_owned();
-    let mut warning = None;
-    for (key, value) in &parsed.palette {
-        let Some(color) = parse_hex_color(value) else {
-            return fallback(format!(
-                "theme '{name}' has invalid color '{value}' for '{key}'"
-            ));
-        };
-        match key.as_str() {
-            "bg" | "base" => theme.base = color,
-            "mantle" => theme.mantle = color,
-            "crust" => theme.crust = color,
-            "surface" => theme.surface = color,
-            "row_active" => theme.row_active = color,
-            "fg" => theme.fg = color,
-            "fg_secondary" => theme.fg_secondary = color,
-            "muted" => {
-                theme.muted = color;
-                theme.syn_comment = color;
-            }
-            "accent" => theme.accent = color,
-            "heading" => theme.heading = color,
-            "link" => theme.link = color,
-            "warning" | "warn" => theme.warn = color,
-            "success" | "ok" => theme.ok = color,
-            "error" | "err" => theme.err = color,
-            "rule" => theme.rule = color,
-            "rule_strong" => theme.rule_strong = color,
-            other => {
-                warning = Some(format!("theme '{name}' ignored unknown key '{other}'"));
-            }
-        }
-    }
-    if let (Color::Rgb(r, g, b), _) = (theme.base, ()) {
-        theme.is_dark = relative_luminance(r, g, b) < 0.35;
-    }
-    theme.is_ansi = false;
-    ThemeLoadResult { theme, warning }
 }
 
 fn fallback(reason: String) -> ThemeLoadResult {
