@@ -50,6 +50,15 @@ fn assert_no_box_chars(text: &str, label: &str) {
     }
 }
 
+fn press(
+    sync: &mut HostSync,
+    state: &mut AppState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+) -> bool {
+    input::handle_key(sync, state, KeyEvent::new(code, modifiers))
+}
+
 struct TestHostEnv {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -1079,7 +1088,7 @@ fn source_editor_five_protections_toasts_dirty_guards_and_wq_errors() {
     );
     assert!(state.toast.is_some());
 
-    // 7. Dirty guards on quit (q / Ctrl+D / :q), switch file, Ctrl+G, reload (r), and :wq error.
+    // 7. Dirty guards on quit (q) and Ctrl+G; remaining guards are covered by the dedicated test below.
     let editable = ws.join("notes.md");
     state.inspector.open_file_from_tree(editable.clone());
     assert!(state.inspector.toggle_source_mode());
@@ -1174,6 +1183,370 @@ fn source_editor_five_protections_toasts_dirty_guards_and_wq_errors() {
             .tree_rows
             .iter()
             .any(|r| r.name == "live_added.txt")
+    );
+}
+
+#[test]
+fn binary_file_source_toggle_toasts_and_keeps_reading_mode() {
+    let env = TestHostEnv::new("");
+    let mut state = env.make_state();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let binary = env.ws_dir().join("binary.dat");
+
+    state.inspector.open_file_from_tree(binary.clone());
+    assert!(state.inspector.preview_binary);
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert_eq!(state.inspector.tab, InspectorTab::Preview);
+    assert!(state.inspector.editor.is_none());
+
+    state.focus = Focus::Files;
+    state.toast = None;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('e'),
+        KeyModifiers::NONE,
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Binary file cannot be edited")),
+        "expected binary Source toast on e, got {:?}",
+        state.toast
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert_eq!(
+        state.inspector.selected_file.as_deref(),
+        Some(binary.as_path())
+    );
+    assert!(state.inspector.editor.is_none());
+
+    state.focus = Focus::Composer;
+    state.toast = None;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('e'),
+        KeyModifiers::CONTROL,
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Binary file cannot be edited")),
+        "expected binary Source toast on Ctrl+E, got {:?}",
+        state.toast
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(state.inspector.editor.is_none());
+}
+
+#[test]
+fn dirty_edit_guards_cover_ctrl_d_ex_commands_switches_and_reload() {
+    let env = TestHostEnv::new("");
+    let ws = env.ws_dir();
+    let notes = ws.join("notes.md");
+    let first_target = ws.join("first_target.txt");
+    let second_target = ws.join("second_target.txt");
+    fs::write(&first_target, "FIRST\n").unwrap();
+    fs::write(&second_target, "SECOND\n").unwrap();
+    let mut state = env.make_state();
+    let mut sync = HostSync::new(env.host.clone(), None);
+
+    state.inspector.open_file_from_tree(notes.clone());
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('!');
+    assert!(state.inspector.editor_dirty());
+
+    // Ctrl+D detach: first press intercepts, second press exits.
+    state.focus = Focus::Composer;
+    state.keymap_mode = TuiKeymapMode::Default;
+    state.vim.on_keymap_changed(TuiKeymapMode::Default);
+    state.dirty_confirm = None;
+    state.should_quit = false;
+    state.toast = None;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL,
+    );
+    assert!(!state.should_quit);
+    assert!(state.inspector.editor_dirty());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unsaved edits")),
+        "expected Ctrl+D guard toast, got {:?}",
+        state.toast
+    );
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL,
+    );
+    assert!(state.should_quit);
+    state.should_quit = false;
+    state.dirty_confirm = None;
+
+    // Vim `:q` intercepts dirty edits; `:q!` forces quit without saving.
+    state.keymap_mode = TuiKeymapMode::Vim;
+    state.vim.on_keymap_changed(TuiKeymapMode::Vim);
+    state.focus = Focus::Composer;
+    state.toast = None;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char(':'),
+        KeyModifiers::NONE,
+    );
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('q'),
+        KeyModifiers::NONE,
+    );
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(!state.should_quit);
+    assert!(state.inspector.editor_dirty());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unsaved edits")),
+        "expected Vim :q guard toast, got {:?}",
+        state.toast
+    );
+    for code in [KeyCode::Char(':'), KeyCode::Char('q'), KeyCode::Char('!')] {
+        press(&mut sync, &mut state, code, KeyModifiers::NONE);
+    }
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(state.should_quit);
+    assert!(state.inspector.editor_dirty());
+    state.should_quit = false;
+    state.dirty_confirm = None;
+    state.keymap_mode = TuiKeymapMode::Default;
+    state.vim.on_keymap_changed(TuiKeymapMode::Default);
+
+    // Dirty file switch via tree Enter: first press intercepts, second confirms.
+    state.inspector.tab = InspectorTab::Files;
+    state.inspector.rebuild_tree();
+    let target_idx = state
+        .inspector
+        .tree_rows
+        .iter()
+        .position(|row| row.path == first_target)
+        .expect("first_target tree row");
+    state.inspector.tree_cursor = target_idx;
+    state.focus = Focus::Files;
+    state.toast = None;
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        state.inspector.selected_file.as_deref(),
+        Some(notes.as_path())
+    );
+    assert!(state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_some());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unsaved edits")),
+        "expected tree switch guard toast, got {:?}",
+        state.toast
+    );
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        state.inspector.selected_file.as_deref(),
+        Some(first_target.as_path())
+    );
+    assert!(!state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_none());
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+
+    // Dirty file switch via settings_actions::open_inspector_path: same two-step guard.
+    state.inspector.open_file_from_tree(notes.clone());
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('?');
+    assert!(state.inspector.editor_dirty());
+    state.dirty_confirm = None;
+    state.toast = None;
+    settings_actions::open_inspector_path(&mut state, second_target.clone(), None);
+    assert_eq!(
+        state.inspector.selected_file.as_deref(),
+        Some(notes.as_path())
+    );
+    assert!(state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_some());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unsaved edits")),
+        "expected open_inspector_path guard toast, got {:?}",
+        state.toast
+    );
+    settings_actions::open_inspector_path(&mut state, second_target.clone(), None);
+    assert_eq!(
+        state.inspector.selected_file.as_deref(),
+        Some(second_target.as_path())
+    );
+    assert!(!state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_none());
+
+    // Preview `r`/`F5`: clean state reloads disk content immediately.
+    state.inspector.open_file_from_tree(notes.clone());
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    state.focus = Focus::Files;
+    state.dirty_confirm = None;
+
+    fs::write(&notes, "DISK_RELOAD_ONE\n").unwrap();
+    state.toast = None;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('r'),
+        KeyModifiers::NONE,
+    );
+    assert!(
+        state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|line| line.contains("DISK_RELOAD_ONE")),
+        "clean r reload must read new disk content: {:?}",
+        state.inspector.preview_lines
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("File reloaded")),
+        "expected reloaded toast after clean r, got {:?}",
+        state.toast
+    );
+
+    fs::write(&notes, "DISK_RELOAD_F5\n").unwrap();
+    state.toast = None;
+    press(&mut sync, &mut state, KeyCode::F(5), KeyModifiers::NONE);
+    assert!(
+        state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|line| line.contains("DISK_RELOAD_F5")),
+        "clean F5 reload must read new disk content: {:?}",
+        state.inspector.preview_lines
+    );
+    assert!(!state.inspector.editor_dirty());
+
+    // Dirty Preview reload via `r`: first press intercepts, second confirms and discards edits.
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('!');
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(
+        state.inspector.try_toggle_source_mode(),
+        Ok(PreviewMode::Reading)
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(state.inspector.editor_dirty());
+    fs::write(&notes, "DISK_AFTER_DIRTY_R\n").unwrap();
+    state.toast = None;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('r'),
+        KeyModifiers::NONE,
+    );
+    assert!(state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_some());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unsaved edits")),
+        "expected dirty r guard toast, got {:?}",
+        state.toast
+    );
+    assert!(
+        !state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|line| line.contains("DISK_AFTER_DIRTY_R")),
+        "dirty r must not reload before confirmation"
+    );
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('r'),
+        KeyModifiers::NONE,
+    );
+    assert!(!state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_none());
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(
+        state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|line| line.contains("DISK_AFTER_DIRTY_R")),
+        "confirmed dirty r must reload disk content"
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("File reloaded")),
+        "expected reloaded toast after confirmed r, got {:?}",
+        state.toast
+    );
+
+    // Dirty Preview reload via F5: first press intercepts, second confirms and discards edits.
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('!');
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(
+        state.inspector.try_toggle_source_mode(),
+        Ok(PreviewMode::Reading)
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(state.inspector.editor_dirty());
+    fs::write(&notes, "DISK_AFTER_DIRTY_F5\n").unwrap();
+    state.toast = None;
+    press(&mut sync, &mut state, KeyCode::F(5), KeyModifiers::NONE);
+    assert!(state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_some());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unsaved edits")),
+        "expected dirty F5 guard toast, got {:?}",
+        state.toast
+    );
+    assert!(
+        !state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|line| line.contains("DISK_AFTER_DIRTY_F5")),
+        "dirty F5 must not reload before confirmation"
+    );
+    press(&mut sync, &mut state, KeyCode::F(5), KeyModifiers::NONE);
+    assert!(!state.inspector.editor_dirty());
+    assert!(state.dirty_confirm.is_none());
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(
+        state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|line| line.contains("DISK_AFTER_DIRTY_F5")),
+        "confirmed dirty F5 must reload disk content"
     );
 }
 

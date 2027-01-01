@@ -152,6 +152,12 @@ fn clear_terminal_images(app_state: &state::AppState) {
     }
 }
 
+/// Report a deferred editor request with no resolvable editor without touching terminal images.
+fn process_pending_editor_missing(app_state: &mut state::AppState, out: &mut impl Write) {
+    app_state.set_toast(text(app_state.lang, Key::StatusEditorMissing), false);
+    let _ = out.flush();
+}
+
 /// Render a single offscreen plain-text frame at `(cols, rows)` without touching TTY modes.
 pub fn dump_frame(
     host: Arc<AnulusHost>,
@@ -295,7 +301,8 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                     }
                 }
             } else {
-                app_state.set_toast(text(app_state.lang, Key::StatusEditorMissing), false);
+                let mut stdout = io::stdout().lock();
+                process_pending_editor_missing(&mut app_state, &mut stdout);
             }
             let (next_stop, next_reader) = spawn_input_reader(tx.clone())?;
             stop_reader = next_stop;
@@ -368,4 +375,45 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
     clear_terminal_images(&app_state);
     guard.restore()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{i18n::TuiLanguage, theme::catppuccin_mocha};
+    use anulus_core::TuiGraphicsProtocol;
+
+    #[test]
+    fn missing_editor_toast_preserves_uploaded_images_and_emits_no_clear_sequence() {
+        let mut app_state = state::AppState::new(
+            TuiLanguage::En,
+            catppuccin_mocha(),
+            TuiGraphicsProtocol::Ascii,
+            false,
+            None,
+            None,
+        );
+        {
+            let mut registry = app_state.image_registry.lock().unwrap();
+            registry.ensure_uploaded(1, 10, 5, b"png");
+            let _ = registry.take_pending_apc();
+            assert!(registry.has_emitted());
+            assert!(!registry.is_empty());
+        }
+
+        let mut out = Vec::new();
+        process_pending_editor_missing(&mut app_state, &mut out);
+
+        assert!(
+            out.is_empty(),
+            "missing editor must not clear terminal images"
+        );
+        assert_eq!(
+            app_state.toast.as_ref().map(|(msg, _)| msg.as_str()),
+            Some(text(TuiLanguage::En, Key::StatusEditorMissing))
+        );
+        let registry = app_state.image_registry.lock().unwrap();
+        assert_eq!(registry.len(), 1);
+        assert!(registry.has_emitted());
+    }
 }

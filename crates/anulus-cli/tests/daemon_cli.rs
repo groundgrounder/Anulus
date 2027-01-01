@@ -7,7 +7,7 @@ use anulus_core::{
 use serde_json::Value;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Barrier},
@@ -250,6 +250,94 @@ fn concurrent_attach_or_spawn_creates_one_daemon_and_auto_exits_when_idle() {
 }
 
 #[test]
+fn shared_daemon_bus_and_attach_work_under_long_tmpdir() {
+    let fixture = CliDaemonFixture::new(false, 60, "detach");
+    let long_tmp = fixture.root.join(
+        "long-tmpdir-segment-one-0123456789/long-tmpdir-segment-two-0123456789/long-tmpdir-segment-three-0123456789",
+    );
+    fs::create_dir_all(&long_tmp).unwrap();
+    assert!(long_tmp.as_os_str().as_encoded_bytes().len() > 100);
+
+    let mut child = Command::new(BIN)
+        .env("TMPDIR", &long_tmp)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["daemon", "serve"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.root)
+        .args(["--host-id", "cli-test", "--skills-root"])
+        .arg(&fixture.skills_dir)
+        .args(["--idle-timeout-ms", "60000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until("long TMPDIR daemon ready", Duration::from_secs(5), || {
+        fixture.status_json()["running"] == true
+    });
+    let pid_before = fixture.status_json()["pid"].as_u64().unwrap();
+
+    let client = AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        fixture.options(),
+    )
+    .unwrap();
+    assert!(client.is_remote());
+    let status = fixture.status_json();
+    assert_eq!(status["running"], true);
+    assert_eq!(status["pid"].as_u64(), Some(pid_before));
+
+    let bus_address = client.bus_address();
+    let bus_path = PathBuf::from(
+        bus_address
+            .strip_prefix("unix://")
+            .expect("bus address must use unix:// scheme"),
+    );
+    assert!(
+        bus_path.as_os_str().as_encoded_bytes().len() <= 96,
+        "bus socket path exceeds sanity limit: {}",
+        bus_path.display()
+    );
+    assert!(!bus_path.starts_with(&long_tmp));
+    assert!(
+        bus_path.exists(),
+        "bus socket missing: {}",
+        bus_path.display()
+    );
+    UnixStream::connect(&bus_path).expect("bus listener must accept connections");
+
+    let stop = Command::new(BIN)
+        .env("TMPDIR", &long_tmp)
+        .env_remove("XDG_RUNTIME_DIR")
+        .args(["daemon", "stop"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.root)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert!(
+        stop.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stop.stderr)
+    );
+    let stopped: Value = serde_json::from_slice(&stop.stdout).unwrap();
+    assert_eq!(stopped["status"], "stopped");
+    assert_eq!(stopped["was_running"], true);
+    let exited = child.wait().unwrap();
+    assert!(exited.success(), "unexpected daemon exit: {exited}");
+    assert_eq!(fixture.status_json()["running"], false);
+    drop(client);
+}
+
+#[test]
 fn daemon_serve_idle_timeout_ms_and_stop_subcommand_work_end_to_end() {
     let fixture = CliDaemonFixture::new(false, 30, "detach");
 
@@ -409,6 +497,12 @@ fn sigkill_stale_socket_recovers_fast_cleans_temp_dir_and_reaps_zombie() {
     let old_dir = old_socket.parent().unwrap().to_path_buf();
     assert!(old_socket.exists());
     assert!(old_dir.exists());
+    assert!(
+        old_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("anulus-d-"))
+    );
 
     child.kill().unwrap();
     let _ = child.wait();
@@ -452,6 +546,68 @@ fn sigkill_stale_socket_recovers_fast_cleans_temp_dir_and_reaps_zombie() {
         }
     }
     let _ = pid;
+    drop(client);
+
+    // Second SIGKILL cycle: direct attach_or_spawn must clean stale socket/dir without status_json.
+    let mut child = Command::new(BIN)
+        .args(["daemon", "serve"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.root)
+        .args(["--host-id", "cli-test", "--skills-root"])
+        .arg(&fixture.skills_dir)
+        .args(["--idle-timeout-ms", "60000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(
+        "second daemon ready before sigkill",
+        Duration::from_secs(5),
+        || fixture.status_json()["running"] == true,
+    );
+    let status = fixture.status_json();
+    let killed_socket = PathBuf::from(status["socket_path"].as_str().unwrap());
+    let killed_dir = killed_socket.parent().unwrap().to_path_buf();
+    assert!(killed_socket.exists());
+    assert!(
+        killed_dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("anulus-d-")),
+        "expected fallback anulus-d-* dir, got {}",
+        killed_dir.display()
+    );
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let started = Instant::now();
+    let client = AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        fixture.options(),
+    )
+    .unwrap();
+    let recover_elapsed = started.elapsed();
+    assert_eq!(fixture.status_json()["running"], true);
+    assert!(
+        recover_elapsed < Duration::from_millis(1500),
+        "direct reattach after SIGKILL took {recover_elapsed:?}"
+    );
+    assert!(
+        !killed_socket.exists(),
+        "stale socket remained after reattach"
+    );
+    assert!(
+        !killed_dir.exists(),
+        "stale anulus-d-* dir remained after reattach"
+    );
+    let stopped = fixture.stop_json();
+    assert_eq!(stopped["was_running"], true);
     drop(client);
 }
 
