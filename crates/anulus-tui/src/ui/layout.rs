@@ -121,7 +121,7 @@ impl WorkbenchAreas {
                         status,
                     }
                 } else if left_visible && body.width >= 52 {
-                    let left_w = (body.width / 4).clamp(24, 30);
+                    let left_w = (body.width / 4).clamp(26, 30);
                     let left = Rect::new(body.x, body.y, left_w, body.height);
                     let center = Rect::new(
                         body.x + left_w,
@@ -211,6 +211,10 @@ pub enum HitAction {
         input_id: UserInputId,
         field: usize,
     },
+    FocusInputField {
+        input_id: UserInputId,
+        field: usize,
+    },
     SubmitUserInput(UserInputId),
     SkipUserInput(UserInputId),
     WithdrawQueued(u64),
@@ -245,9 +249,15 @@ pub enum HitAction {
     SettingsOpenCustomTheme,
     SettingsSaveCustomTheme,
     SettingsCancelCustomTheme,
+    SettingsSelectCustomField(usize),
     SettingsToggleSharedDaemon,
     SettingsToggleClosePolicy,
+    SettingsStepIdleTimeout(bool),
     SettingsProbeTool(String),
+    SettingsSelectCandidate {
+        profile_idx: usize,
+        candidate_idx: usize,
+    },
     SettingsPromoteProfile {
         profile_idx: usize,
         candidate_idx: usize,
@@ -306,7 +316,7 @@ impl HitMap {
     }
 
     pub fn pane_at(&self, col: u16, row: u16) -> Option<HitPane> {
-        self.regions.iter().find_map(|(rect, action)| {
+        self.regions.iter().rev().find_map(|(rect, action)| {
             let inside_x = col >= rect.x && col < rect.x.saturating_add(rect.width);
             let inside_y = row >= rect.y && row < rect.y.saturating_add(rect.height);
             if !(inside_x && inside_y) {

@@ -6,9 +6,9 @@ pub use super::{
     external_editor::PendingEditorLaunch,
     inspector_state::{InspectorState, InspectorTab, PreviewMode, SourceModeToggleError, TreeRow},
     overlays::{
-        CustomThemeEditor, OverlayState, ProbeStatus, QuickJumpItem, QuickJumpKind, QuickJumpState,
-        QuickJumpTarget, SettingsState, SettingsTab, StatsExportFormat, StatsState, StatsTab,
-        StatsWindow, ToolRow,
+        CustomThemeEditor, OverlayState, ProbeStatus, QuickJumpCommand, QuickJumpItem,
+        QuickJumpKind, QuickJumpState, QuickJumpTarget, SettingsState, SettingsTab,
+        StatsExportFormat, StatsState, StatsTab, StatsWindow, ToolRow,
     },
     settings_actions::ProbeOutcomeMessage,
     transcript::{
@@ -214,6 +214,7 @@ pub struct AppState {
     pub overview: HostOverview,
     pub overview_revision: Option<u64>,
     pub configured_engines: Vec<String>,
+    pub tool_probes: BTreeMap<String, ProbeStatus>,
     pub history_entries: Vec<SessionHistoryEntry>,
     pub selected_workspace: Option<String>,
     pub active_session_id: Option<String>,
@@ -291,6 +292,7 @@ impl AppState {
             },
             overview_revision: None,
             configured_engines: Vec::new(),
+            tool_probes: BTreeMap::new(),
             history_entries: Vec::new(),
             selected_workspace: workspace_hint,
             active_session_id: None,
@@ -397,8 +399,12 @@ impl AppState {
         self.transcripts.get_mut(id)
     }
 
+    pub fn has_read_only_preview(&self) -> bool {
+        self.history_preview.is_some()
+    }
+
     pub fn is_composer_disabled(&self) -> bool {
-        if self.history_preview.is_some() {
+        if self.has_read_only_preview() {
             return true;
         }
         let Some(session) = self.active_session() else {

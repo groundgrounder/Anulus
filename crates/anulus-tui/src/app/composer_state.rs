@@ -9,6 +9,7 @@ pub struct PastedBlock {
     pub id: u64,
     pub line_count: usize,
     pub content: String,
+    pub anchor: usize,
 }
 
 const MAX_COMPOSER_UNDO: usize = 64;
@@ -19,7 +20,7 @@ pub struct ComposerState {
     pub cursor: usize,
     pub pasted_blocks: Vec<PastedBlock>,
     next_paste_id: u64,
-    undo_stack: Vec<(String, usize)>,
+    undo_stack: Vec<(String, usize, Vec<PastedBlock>)>,
 }
 
 impl ComposerState {
@@ -38,22 +39,44 @@ impl ComposerState {
         if self.undo_stack.len() >= MAX_COMPOSER_UNDO {
             self.undo_stack.remove(0);
         }
-        self.undo_stack.push((self.text.clone(), self.cursor));
+        self.undo_stack
+            .push((self.text.clone(), self.cursor, self.pasted_blocks.clone()));
     }
 
     pub fn undo(&mut self) -> bool {
-        let Some((prev_text, prev_cursor)) = self.undo_stack.pop() else {
+        let Some((prev_text, prev_cursor, prev_blocks)) = self.undo_stack.pop() else {
             return false;
         };
         self.text = prev_text;
         self.cursor = prev_cursor.min(self.text.len());
+        self.pasted_blocks = prev_blocks;
         true
+    }
+
+    fn shift_anchors_insert(&mut self, at: usize, len: usize) {
+        for block in &mut self.pasted_blocks {
+            if block.anchor > at {
+                block.anchor = block.anchor.saturating_add(len);
+            }
+        }
+    }
+
+    fn shift_anchors_remove(&mut self, start: usize, end: usize) {
+        let removed = end.saturating_sub(start);
+        for block in &mut self.pasted_blocks {
+            if block.anchor >= end {
+                block.anchor = block.anchor.saturating_sub(removed);
+            } else if block.anchor > start {
+                block.anchor = start;
+            }
+        }
     }
 
     pub fn insert_char(&mut self, ch: char) {
         self.push_undo();
         let idx = self.cursor.min(self.text.len());
         self.text.insert(idx, ch);
+        self.shift_anchors_insert(idx, ch.len_utf8());
         self.cursor = idx + ch.len_utf8();
     }
 
@@ -61,6 +84,7 @@ impl ComposerState {
         self.push_undo();
         let idx = self.cursor.min(self.text.len());
         self.text.insert_str(idx, value);
+        self.shift_anchors_insert(idx, value.len());
         self.cursor = idx + value.len();
     }
 
@@ -70,14 +94,17 @@ impl ComposerState {
 
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
-            if self.text.is_empty() {
+            if self.text.is_empty() && !self.pasted_blocks.is_empty() {
+                self.push_undo();
                 self.pasted_blocks.pop();
             }
             return;
         }
         self.push_undo();
         let prev = prev_grapheme_boundary(&self.text, self.cursor);
-        self.text.drain(prev..self.cursor);
+        let cur = self.cursor;
+        self.text.drain(prev..cur);
+        self.shift_anchors_remove(prev, cur);
         self.cursor = prev;
     }
 
@@ -87,7 +114,9 @@ impl ComposerState {
         }
         self.push_undo();
         let next = next_grapheme_boundary(&self.text, self.cursor);
-        self.text.drain(self.cursor..next);
+        let cur = self.cursor;
+        self.text.drain(cur..next);
+        self.shift_anchors_remove(cur, next);
     }
 
     pub fn delete_line(&mut self) {
@@ -102,6 +131,7 @@ impl ComposerState {
             end += 1;
         }
         self.text.drain(start..end);
+        self.shift_anchors_remove(start, end);
         self.cursor = start.min(self.text.len());
     }
 
@@ -192,18 +222,21 @@ impl ComposerState {
             .map_or(self.text.len(), |off| self.cursor + off);
     }
 
-    /// Normalize line endings; fold pastes with >= 4 lines into a collapsible chip.
+    /// Normalize line endings; fold pastes with >= 4 lines into a collapsible chip anchored at cursor.
     /// Returns `true` when folded into a chip.
     pub fn handle_paste(&mut self, raw: &str) -> bool {
         let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
         let line_count = normalized.split('\n').count();
         if line_count >= 4 {
+            self.push_undo();
             let id = self.next_paste_id;
             self.next_paste_id = self.next_paste_id.wrapping_add(1);
+            let anchor = self.cursor.min(self.text.len());
             self.pasted_blocks.push(PastedBlock {
                 id,
                 line_count,
                 content: normalized,
+                anchor,
             });
             true
         } else {
@@ -213,19 +246,36 @@ impl ComposerState {
     }
 
     pub fn remove_paste(&mut self, id: u64) {
+        self.push_undo();
         self.pasted_blocks.retain(|block| block.id != id);
     }
 
-    /// Expand all folded paste chips and typed text into the verbatim submission payload.
+    /// Expand folded paste chips and typed text in insertion order into the submission payload.
     pub fn take_payload(&mut self) -> String {
-        let mut parts = Vec::with_capacity(self.pasted_blocks.len() + 1);
-        for block in self.pasted_blocks.drain(..) {
+        let mut blocks: Vec<PastedBlock> = self.pasted_blocks.drain(..).collect();
+        blocks.sort_by_key(|b| (b.anchor, b.id));
+        let text = std::mem::take(&mut self.text);
+        self.cursor = 0;
+
+        let mut parts = Vec::with_capacity(blocks.len() * 2 + 1);
+        let mut pos = 0usize;
+        for block in blocks {
+            let mut anchor = block.anchor.min(text.len());
+            while anchor > pos && !text.is_char_boundary(anchor) {
+                anchor -= 1;
+            }
+            if anchor > pos {
+                let slice = &text[pos..anchor];
+                if !slice.is_empty() {
+                    parts.push(slice.to_owned());
+                }
+                pos = anchor;
+            }
             parts.push(block.content);
         }
-        if !self.text.is_empty() {
-            parts.push(std::mem::take(&mut self.text));
+        if pos < text.len() {
+            parts.push(text[pos..].to_owned());
         }
-        self.cursor = 0;
         parts.join("\n")
     }
 }

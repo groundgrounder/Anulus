@@ -52,11 +52,29 @@ fn item_section(state: &AppState, item: &SidebarItem) -> SidebarSection {
     }
 }
 
-fn item_height(item: &SidebarItem, max_h: usize) -> usize {
+fn exited_wraps(state: &AppState, area_w: u16, indent: u16) -> bool {
+    let retry_w = super::layout::display_width(text(state.lang, Key::RetryConnectBtn)) as u16;
+    let remove_w = super::layout::display_width(text(state.lang, Key::RemoveFromListBtn)) as u16;
+    let avail = area_w.saturating_sub(indent + 2);
+    retry_w.saturating_add(2).saturating_add(remove_w) > avail
+}
+
+fn item_height(state: &AppState, item: &SidebarItem, max_h: usize, area_w: u16) -> usize {
     match item {
         SidebarItem::PendingDispatch { .. } | SidebarItem::UndeliveredReceipt { .. } => 2,
         SidebarItem::Workspace { .. } => 1,
-        SidebarItem::Session { exited: true, .. } => 2,
+        SidebarItem::Session {
+            exited: true,
+            parent_session_id,
+            ..
+        } => {
+            let indent = if parent_session_id.is_some() { 3 } else { 2 };
+            if exited_wraps(state, area_w, indent) {
+                3
+            } else {
+                2
+            }
+        }
         SidebarItem::Session { exited: false, .. } => 1,
         SidebarItem::History { .. } => {
             if max_h >= 2 {
@@ -74,6 +92,7 @@ fn rows_for_range(
     start: usize,
     end: usize,
     h: usize,
+    area_w: u16,
 ) -> usize {
     let mut rows = 0usize;
     let mut prev_sec: Option<SidebarSection> = None;
@@ -88,12 +107,12 @@ fn rows_for_range(
             }
             prev_sec = Some(sec);
         }
-        rows += item_height(item, h);
+        rows += item_height(state, item, h, area_w);
     }
     rows
 }
 
-fn effective_scroll(state: &AppState, items: &[SidebarItem], view_h: usize) -> usize {
+fn effective_scroll(state: &AppState, items: &[SidebarItem], view_h: usize, area_w: u16) -> usize {
     if items.is_empty() || view_h == 0 {
         return 0;
     }
@@ -105,7 +124,7 @@ fn effective_scroll(state: &AppState, items: &[SidebarItem], view_h: usize) -> u
     if sel < scroll {
         scroll = sel;
     }
-    while scroll < sel && rows_for_range(state, items, scroll, sel, view_h) > view_h {
+    while scroll < sel && rows_for_range(state, items, scroll, sel, view_h, area_w) > view_h {
         scroll += 1;
     }
     scroll
@@ -120,22 +139,33 @@ pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     }
 
     // Header tab row: optional `▍ ` focus marker + `Workspaces`  `History`   `+ New`
+    // Automatically tightens spacing so `+ New` fits cleanly in 25-26 col Dual English sidebars.
     let y = area.top();
-    let max_x = area.right().saturating_sub(1);
+    let max_x = area.right();
+    let ws_label = text(state.lang, Key::WorkspacesTab);
+    let hist_label = text(state.lang, Key::HistoryTab);
+    let new_label = text(state.lang, Key::NewSessionBtn);
+    let ws_w = super::layout::display_width(ws_label) as u16;
+    let hist_w = super::layout::display_width(hist_label) as u16;
+    let new_w = super::layout::display_width(new_label) as u16;
+    let wide_header = 2 + ws_w + 2 + hist_w + 2 + new_w <= area.width;
+    let gap = if wide_header { 2u16 } else { 1u16 };
     let mut cx = if state.focus == Focus::Sidebar {
+        let mark = if wide_header { "▍ " } else { "▍" };
         put_text(
             buf,
             area.left(),
             y,
             max_x,
-            "▍ ",
+            mark,
             Style::default().fg(theme.accent).bg(theme.mantle),
         )
-    } else {
+    } else if wide_header {
         area.left().saturating_add(1)
+    } else {
+        area.left()
     };
 
-    let ws_label = text(state.lang, Key::WorkspacesTab);
     let ws_style = if state.left_tab == LeftTab::Workspaces {
         Style::default()
             .fg(theme.accent)
@@ -149,9 +179,8 @@ pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         Rect::new(cx, y, ws_end.saturating_sub(cx), 1),
         HitAction::SelectLeftTab(LeftTab::Workspaces),
     );
-    cx = ws_end.saturating_add(2);
+    cx = ws_end.saturating_add(gap);
 
-    let hist_label = text(state.lang, Key::HistoryTab);
     let hist_style = if state.left_tab == LeftTab::History {
         Style::default()
             .fg(theme.accent)
@@ -166,10 +195,9 @@ pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         HitAction::SelectLeftTab(LeftTab::History),
     );
 
-    let new_label = text(state.lang, Key::NewSessionBtn);
-    let new_w = super::layout::display_width(new_label) as u16;
-    if max_x > hist_end.saturating_add(new_w + 1) {
-        let nx = max_x.saturating_sub(new_w);
+    if max_x >= hist_end.saturating_add(new_w + 1) {
+        let right_pad = u16::from(max_x > hist_end.saturating_add(new_w + 1));
+        let nx = max_x.saturating_sub(new_w + right_pad);
         let end = put_text(
             buf,
             nx,
@@ -239,7 +267,7 @@ fn render_workspaces(
     let max_x = area.right().saturating_sub(1);
     let focused = state.focus == Focus::Sidebar;
     let selected = state.sidebar_selected.min(items.len().saturating_sub(1));
-    let scroll = effective_scroll(state, items, area.height as usize);
+    let scroll = effective_scroll(state, items, area.height as usize, area.width);
     let mut prev_section: Option<SidebarSection> = None;
 
     for (idx, item) in items.iter().enumerate().skip(scroll) {
@@ -321,6 +349,18 @@ fn render_workspaces(
                                 allow: false,
                             },
                         );
+                        let hint_x = d_end.saturating_add(2);
+                        let hint_txt = text(state.lang, Key::SidebarDispatchKeys);
+                        if max_x > hint_x + super::layout::display_width(hint_txt) as u16 {
+                            put_text(
+                                buf,
+                                hint_x,
+                                y,
+                                max_x,
+                                hint_txt,
+                                Style::default().fg(theme.muted).bg(bg),
+                            );
+                        }
                         y += 1;
                     }
                 }
@@ -360,6 +400,18 @@ fn render_workspaces(
                             Rect::new(bx, y, b_end.saturating_sub(bx), 1),
                             HitAction::DismissReceipt(receipt.receipt_id.clone()),
                         );
+                        let hint_x = b_end.saturating_add(2);
+                        let hint_txt = text(state.lang, Key::SidebarReceiptKeys);
+                        if max_x > hint_x + super::layout::display_width(hint_txt) as u16 {
+                            put_text(
+                                buf,
+                                hint_x,
+                                y,
+                                max_x,
+                                hint_txt,
+                                Style::default().fg(theme.muted).bg(bg),
+                            );
+                        }
                         y += 1;
                     }
                 }
@@ -522,6 +574,7 @@ fn render_session_row(
         let retry_txt = text(state.lang, Key::RetryConnectBtn);
         let remove_txt = text(state.lang, Key::RemoveFromListBtn);
         let rx = area.left() + indent + 1;
+        let wraps = exited_wraps(state, area.width, indent);
         let r_end = put_text(
             buf,
             rx,
@@ -534,22 +587,41 @@ fn render_session_row(
             Rect::new(rx, y, r_end.saturating_sub(rx), 1),
             HitAction::RetryExited(session.session_id.clone()),
         );
-        let dx = r_end.saturating_add(2);
-        if dx < max_x {
-            let d_end = put_text(
-                buf,
-                dx,
-                y,
-                max_x,
-                remove_txt,
-                Style::default().fg(theme.err).bg(theme.mantle),
-            );
-            hits.push(
-                Rect::new(dx, y, d_end.saturating_sub(dx), 1),
-                HitAction::DismissExited(session.session_id.clone()),
-            );
+        if wraps {
+            y += 1;
+            if y < bottom {
+                let d_end = put_text(
+                    buf,
+                    rx,
+                    y,
+                    max_x,
+                    remove_txt,
+                    Style::default().fg(theme.err).bg(theme.mantle),
+                );
+                hits.push(
+                    Rect::new(rx, y, d_end.saturating_sub(rx), 1),
+                    HitAction::DismissExited(session.session_id.clone()),
+                );
+                y += 1;
+            }
+        } else {
+            let dx = r_end.saturating_add(2);
+            if dx < max_x {
+                let d_end = put_text(
+                    buf,
+                    dx,
+                    y,
+                    max_x,
+                    remove_txt,
+                    Style::default().fg(theme.err).bg(theme.mantle),
+                );
+                hits.push(
+                    Rect::new(dx, y, d_end.saturating_sub(dx), 1),
+                    HitAction::DismissExited(session.session_id.clone()),
+                );
+            }
+            y += 1;
         }
-        y += 1;
     }
 
     y
@@ -582,7 +654,7 @@ fn render_history(
 
     let focused = state.focus == Focus::Sidebar;
     let selected = state.sidebar_selected.min(items.len().saturating_sub(1));
-    let scroll = effective_scroll(state, items, area.height as usize);
+    let scroll = effective_scroll(state, items, area.height as usize, area.width);
 
     for (idx, item) in items.iter().enumerate().skip(scroll) {
         if y >= bottom {

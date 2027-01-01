@@ -92,6 +92,16 @@ pub fn sidebar_items(state: &AppState) -> Vec<SidebarItem> {
     items
 }
 
+pub(crate) fn selected_sidebar_item(state: &AppState) -> Option<SidebarItem> {
+    let items = sidebar_items(state);
+    if items.is_empty() {
+        return None;
+    }
+    items
+        .get(state.sidebar_selected.min(items.len() - 1))
+        .cloned()
+}
+
 pub fn clamp_sidebar_selection(state: &mut AppState) {
     let len = sidebar_items(state).len();
     if len == 0 {
@@ -458,10 +468,12 @@ pub(crate) fn handle_stream_key(sync: &mut HostSync, state: &mut AppState, key: 
             if len == 0 {
                 state.stream_target_idx = None;
             } else {
-                state.stream_target_idx = Some(match state.stream_target_idx {
+                let next = match state.stream_target_idx {
                     Some(i) => (i + 1) % len,
                     None => 0,
-                });
+                };
+                state.stream_target_idx = Some(next);
+                crate::ui::stream::ensure_stream_target_visible(state, next);
             }
         }
         KeyCode::Char('[') | KeyCode::Char('p') => {
@@ -469,10 +481,12 @@ pub(crate) fn handle_stream_key(sync: &mut HostSync, state: &mut AppState, key: 
             if len == 0 {
                 state.stream_target_idx = None;
             } else {
-                state.stream_target_idx = Some(match state.stream_target_idx {
+                let next = match state.stream_target_idx {
                     Some(i) => (i + len - 1) % len,
                     None => len - 1,
-                });
+                };
+                state.stream_target_idx = Some(next);
+                crate::ui::stream::ensure_stream_target_visible(state, next);
             }
         }
         KeyCode::Char('y') => {

@@ -48,7 +48,7 @@ fn render_quick_jump(
     let bottom = rect.bottom();
 
     // Header
-    put_text(
+    let title_end = put_text(
         buf,
         inner_x,
         y,
@@ -61,7 +61,7 @@ fn render_quick_jump(
     );
     let close_hint = text(state.lang, Key::CloseHintLabel);
     let cw = display_width(close_hint) as u16;
-    if max_x > inner_x + cw + 12 {
+    if max_x > title_end.saturating_add(cw + 2) {
         let cx = max_x.saturating_sub(cw);
         let end = put_text(
             buf,
@@ -75,6 +75,21 @@ fn render_quick_jump(
             Rect::new(cx, y, end.saturating_sub(cx), 1),
             HitAction::CloseOverlay,
         );
+    }
+    if !qj.filtered.is_empty() {
+        let counter = format!("{}/{}", qj.selected + 1, qj.filtered.len());
+        let cnt_w = display_width(&counter) as u16;
+        let cnt_x = title_end.saturating_add(2);
+        if max_x > cnt_x.saturating_add(cnt_w + cw + 2) {
+            put_text(
+                buf,
+                cnt_x,
+                y,
+                max_x,
+                &counter,
+                Style::default().fg(theme.muted).bg(theme.mantle),
+            );
+        }
     }
     y += 1;
 
@@ -171,6 +186,7 @@ fn render_quick_jump(
             theme.fg,
         );
         let kind_key = match item.kind {
+            QuickJumpKind::Command => Key::QuickJumpKindCommand,
             QuickJumpKind::Session => Key::QuickJumpKindSession,
             QuickJumpKind::History => Key::QuickJumpKindHistory,
             QuickJumpKind::File => Key::QuickJumpKindFile,

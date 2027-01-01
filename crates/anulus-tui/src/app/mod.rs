@@ -1,6 +1,7 @@
 //! Interactive event loop and offscreen frame snapshot entry points.
 
 pub mod actions;
+mod actions_history;
 mod composer_state;
 pub mod editor_state;
 pub mod external_editor;
@@ -8,6 +9,7 @@ pub mod input;
 mod input_modes;
 pub mod input_prompts;
 pub mod input_rails;
+mod input_settings;
 mod input_vim;
 mod inspector_state;
 pub mod overlays;
@@ -22,7 +24,7 @@ use crate::{
     TuiLaunchOptions,
     diagram::{cell_pixel_size, kitty::CLEAR_ALL_IMAGES_SEQ, resolve_protocol},
     i18n::{Key, fmt1, resolve_language, text},
-    theme::load_theme,
+    theme::load_theme_with_config_path,
     tty::{FrameWriter, TerminalGuard, TerminalMode, render_buffer_plain},
     ui,
 };
@@ -86,7 +88,11 @@ fn build_initial_state(
     dump_frame_mode: bool,
 ) -> state::AppState {
     let lang = resolve_language(options.lang_override, options.config_language);
-    let loaded = load_theme(&options.theme_spec, options.config_dir.as_deref());
+    let loaded = load_theme_with_config_path(
+        &options.theme_spec,
+        options.config_dir.as_deref(),
+        options.config_path.as_deref(),
+    );
     let keymap = options.keymap_override.unwrap_or(options.config_keymap);
     let mut app_state = state::AppState::new(
         lang,

@@ -1,55 +1,67 @@
 //! Host mutations and user-initiated workbench actions.
 
+pub use super::actions_history::{activate_history_entry, decode_preview_transcript};
+
 use super::{
     external_editor::PendingEditorLaunch,
     settings_actions,
     state::{
-        AppState, CompactPane, DirtyConfirmKind, Focus, HistoryPreview, LeftTab, NewSessionStep,
-        PickerState, PreviewMode, SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt,
-        TurnBlock, workspace_role_for,
+        AppState, CompactPane, DirtyConfirmKind, Focus, LeftTab, NewSessionStep, PickerState,
+        PreviewMode, SettingsTab, SlashCommand, SubmitAttempt, TurnBlock, workspace_role_for,
     },
     sync::HostSync,
 };
 use crate::i18n::{Key, fmt1, text};
 use anulus_core::{
-    ProtocolPermissionMode, Role, SessionHistoryEntry, StackCandidate, TurnOrigin,
-    agent::{
-        AgentEvent, ApprovalDecision, ApprovalId, ItemId, PermissionMode, TurnId, TurnStatus,
-        UserInputId, UserInputResponse,
-    },
+    ProtocolPermissionMode, Role, StackCandidate,
+    agent::{ApprovalDecision, ApprovalId, PermissionMode, UserInputId, UserInputResponse},
     orchestrator::SessionRequest,
 };
-use serde_json::Value;
+
+fn guard_read_only_preview(state: &mut AppState) -> bool {
+    if state.has_read_only_preview() {
+        state.set_toast(text(state.lang, Key::StatusReadOnlyPreviewBlocked), false);
+        return true;
+    }
+    false
+}
 
 pub fn submit_composer(sync: &mut HostSync, state: &mut AppState) {
     let raw = state.composer.text.trim().to_owned();
-    if state.composer.pasted_blocks.is_empty()
-        && raw.starts_with('/')
-        && execute_slash_line(sync, state, &raw)
-    {
-        state.composer.clear();
-        state.picker = None;
+    if state.composer.pasted_blocks.is_empty() && raw.starts_with('/') {
+        if execute_slash_line(sync, state, &raw) {
+            state.composer.clear();
+            state.picker = None;
+        } else {
+            let cmd = raw.split_whitespace().next().unwrap_or(&raw);
+            state.set_toast(fmt1(state.lang, Key::StatusUnknownCommand, cmd), false);
+        }
         return;
     }
 
     if state.is_composer_disabled() {
+        if state.has_read_only_preview() {
+            state.set_toast(text(state.lang, Key::StatusReadOnlyPreviewBlocked), false);
+        }
         return;
     }
 
+    let saved_composer = state.composer.clone();
     let payload = state.composer.take_payload();
     if payload.trim().is_empty() {
+        state.composer = saved_composer;
         return;
     }
 
     let Some(session_id) = state.active_session_id.clone() else {
+        state.composer = saved_composer;
         state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
 
-    if let Err(error) = sync.host().submit_turn(&session_id, payload.clone()) {
-        // Restore draft text on send failure so user work is not lost.
-        state.composer.text = payload;
-        state.composer.cursor = state.composer.text.len();
+    if let Err(error) = sync.host().submit_turn(&session_id, payload) {
+        // Restore full composer state on send failure so pasted chips stay intact.
+        state.composer = saved_composer;
         state.set_toast(
             fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
             false,
@@ -171,9 +183,7 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
         SlashCommand::Mouse => toggle_mouse(state),
         SlashCommand::Cancel => cancel_turn(sync, state),
         SlashCommand::Withdraw => withdraw_latest_queued_turn(sync, state),
-        SlashCommand::Detach => {
-            request_quit(state);
-        }
+        SlashCommand::Detach => request_quit(state),
         SlashCommand::Help => state.set_toast(text(state.lang, Key::HelpToast), false),
     }
 }
@@ -267,8 +277,12 @@ pub fn request_edit_config(state: &mut AppState) {
 }
 
 pub fn cancel_turn(sync: &HostSync, state: &mut AppState) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     state.cancel_armed_until = None;
     let Some(session_id) = state.active_session_id.as_deref() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     match sync.host().cancel_turn(session_id) {
@@ -300,7 +314,11 @@ pub fn decide_approval(
     approval_id: ApprovalId,
     decision: ApprovalDecision,
 ) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session_id) = state.active_session_id.clone() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     if let Err(error) = sync
@@ -318,7 +336,11 @@ pub fn decide_approval(
 }
 
 pub fn submit_user_input(sync: &mut HostSync, state: &mut AppState, input_id: UserInputId) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session_id) = state.active_session_id.clone() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     let attempt = {
@@ -350,7 +372,11 @@ pub fn submit_user_input(sync: &mut HostSync, state: &mut AppState, input_id: Us
 }
 
 pub fn skip_user_input(sync: &mut HostSync, state: &mut AppState, input_id: UserInputId) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session_id) = state.active_session_id.clone() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     if let Err(error) =
@@ -367,6 +393,9 @@ pub fn skip_user_input(sync: &mut HostSync, state: &mut AppState, input_id: User
 }
 
 pub fn withdraw_latest_queued_turn(sync: &mut HostSync, state: &mut AppState) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(queued_id) = state
         .active_transcript()
         .and_then(|t| t.queued_turns.last().map(|q| q.id))
@@ -378,7 +407,11 @@ pub fn withdraw_latest_queued_turn(sync: &mut HostSync, state: &mut AppState) {
 }
 
 pub fn withdraw_queued_turn(sync: &mut HostSync, state: &mut AppState, queued_id: u64) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session_id) = state.active_session_id.clone() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     match sync.host().cancel_queued_turn(&session_id, queued_id) {
@@ -397,6 +430,9 @@ pub fn withdraw_queued_turn(sync: &mut HostSync, state: &mut AppState, queued_id
 }
 
 pub fn set_model(sync: &HostSync, state: &mut AppState, model_id: String) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session_id) = state.active_session_id.as_deref() else {
         state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
@@ -411,6 +447,9 @@ pub fn set_model(sync: &HostSync, state: &mut AppState, model_id: String) {
 }
 
 pub fn set_thought_level(sync: &HostSync, state: &mut AppState, level_id: String) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session_id) = state.active_session_id.as_deref() else {
         state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
@@ -425,11 +464,16 @@ pub fn set_thought_level(sync: &HostSync, state: &mut AppState, level_id: String
 }
 
 pub fn cycle_thought_level(sync: &HostSync, state: &mut AppState) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(transcript) = state.active_transcript() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     let levels = &transcript.controls.thought_levels;
     if levels.is_empty() {
+        state.set_toast(text(state.lang, Key::ThoughtEmptyLabel), false);
         return;
     }
     let current = transcript.controls.current_thought_level_id.as_deref();
@@ -441,6 +485,9 @@ pub fn cycle_thought_level(sync: &HostSync, state: &mut AppState) {
 }
 
 pub fn set_permission_mode(sync: &HostSync, state: &mut AppState, mode: ProtocolPermissionMode) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(session) = state.active_session() else {
         state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
@@ -468,7 +515,11 @@ pub fn set_permission_mode(sync: &HostSync, state: &mut AppState, mode: Protocol
 }
 
 pub fn open_model_picker(state: &mut AppState) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(transcript) = state.active_transcript() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     let items: Vec<(String, String)> = transcript
@@ -484,6 +535,10 @@ pub fn open_model_picker(state: &mut AppState) {
             (m.id.clone(), label)
         })
         .collect();
+    if items.is_empty() {
+        state.set_toast(text(state.lang, Key::ModelEmptyLabel), false);
+        return;
+    }
     let current = transcript.controls.current_model_id.as_deref();
     let selected = current
         .and_then(|id| items.iter().position(|(item_id, _)| item_id == id))
@@ -492,7 +547,11 @@ pub fn open_model_picker(state: &mut AppState) {
 }
 
 pub fn open_thought_picker(state: &mut AppState) {
+    if guard_read_only_preview(state) {
+        return;
+    }
     let Some(transcript) = state.active_transcript() else {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
         return;
     };
     let items: Vec<(String, String)> = transcript
@@ -508,6 +567,10 @@ pub fn open_thought_picker(state: &mut AppState) {
             (l.id.clone(), label)
         })
         .collect();
+    if items.is_empty() {
+        state.set_toast(text(state.lang, Key::ThoughtEmptyLabel), false);
+        return;
+    }
     let current = transcript.controls.current_thought_level_id.as_deref();
     let selected = current
         .and_then(|id| items.iter().position(|(item_id, _)| item_id == id))
@@ -516,6 +579,13 @@ pub fn open_thought_picker(state: &mut AppState) {
 }
 
 pub fn open_permission_picker(state: &mut AppState) {
+    if guard_read_only_preview(state) {
+        return;
+    }
+    if state.active_session().is_none() {
+        state.set_toast(text(state.lang, Key::StatusNoActiveSession), false);
+        return;
+    }
     let selected = match state.current_permission_mode() {
         ProtocolPermissionMode::Interactive => 0,
         ProtocolPermissionMode::AutoApprove => 1,
@@ -640,202 +710,4 @@ pub fn dismiss_receipt(sync: &mut HostSync, state: &mut AppState, receipt_id: St
             false,
         ),
     }
-}
-
-/// Activate a history entry: interactive entries resume live; dispatched child jobs open read-only preview.
-pub fn activate_history_entry(
-    sync: &mut HostSync,
-    state: &mut AppState,
-    entry: &SessionHistoryEntry,
-) {
-    match entry.role {
-        Role::L1 | Role::L2Interactive => {
-            let mut req = SessionRequest::new(entry.role, entry.workspace.clone(), "general");
-            req.stack_override.push(StackCandidate {
-                engine: entry.engine.clone(),
-                model: entry.model.clone(),
-                model_family: None,
-                thought_level: None,
-            });
-            match sync.host().resume_history_session(&entry.session_id, req) {
-                Ok(id) => {
-                    state.history_preview = None;
-                    state.left_tab = LeftTab::Workspaces;
-                    state.set_toast(text(state.lang, Key::StatusSessionResumed), false);
-                    sync.poll(state);
-                    state.select_session(id);
-                }
-                Err(error) => state.set_toast(
-                    fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
-                    false,
-                ),
-            }
-        }
-        Role::L3 | Role::Verify | Role::L2Handoff => {
-            match sync.host().load_session_transcript(&entry.session_id) {
-                Ok(Some(raw)) => {
-                    let (transcript, truncated) = decode_preview_transcript(&raw);
-                    state.history_preview = Some(HistoryPreview {
-                        session_id: entry.session_id.clone(),
-                        workspace: entry.workspace.clone(),
-                        role: entry.role,
-                        title: if entry.title.trim().is_empty() {
-                            entry.session_id.clone()
-                        } else {
-                            entry.title.clone()
-                        },
-                        engine: entry.engine.clone(),
-                        model: entry.model.clone(),
-                        transcript,
-                        truncated,
-                    });
-                    state.compact_pane = CompactPane::Session;
-                    state.set_toast(text(state.lang, Key::StatusPreviewLoaded), false);
-                }
-                Ok(None) => {
-                    state.history_preview = Some(HistoryPreview {
-                        session_id: entry.session_id.clone(),
-                        workspace: entry.workspace.clone(),
-                        role: entry.role,
-                        title: entry.title.clone(),
-                        engine: entry.engine.clone(),
-                        model: entry.model.clone(),
-                        transcript: SessionTranscript::default(),
-                        truncated: false,
-                    });
-                    state.compact_pane = CompactPane::Session;
-                    state.set_toast(text(state.lang, Key::StatusPreviewEmpty), false);
-                }
-                Err(error) => state.set_toast(
-                    fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
-                    false,
-                ),
-            }
-        }
-    }
-}
-
-/// Decode a persisted v1 transcript JSON payload into a read-only `SessionTranscript`.
-pub fn decode_preview_transcript(raw: &str) -> (SessionTranscript, bool) {
-    let mut transcript = SessionTranscript::default();
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return (transcript, false);
-    };
-    let truncated = value
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let Some(entries) = value.get("entries").and_then(Value::as_array) else {
-        return (transcript, truncated);
-    };
-    let mut turn_serial: u64 = 0;
-    let mut item_serial: u64 = 0;
-    for entry in entries {
-        match entry.get("kind").and_then(Value::as_str) {
-            Some("user") => {
-                if let Some(body) = entry.get("text").and_then(Value::as_str) {
-                    turn_serial += 1;
-                    transcript.apply_event(anulus_core::HostSessionEvent::TurnSubmitted {
-                        turn: TurnId(turn_serial),
-                        text: body.to_owned(),
-                        origin: TurnOrigin::User,
-                    });
-                }
-            }
-            Some("governance") => {
-                if let Some(body) = entry.get("text").and_then(Value::as_str) {
-                    turn_serial += 1;
-                    let origin = match entry.get("origin").and_then(Value::as_str) {
-                        Some("dispatch") => TurnOrigin::Dispatch,
-                        Some("receipt") => TurnOrigin::Receipt,
-                        Some("reply") => TurnOrigin::Reply,
-                        _ => TurnOrigin::User,
-                    };
-                    transcript.apply_event(anulus_core::HostSessionEvent::TurnSubmitted {
-                        turn: TurnId(turn_serial),
-                        text: body.to_owned(),
-                        origin,
-                    });
-                }
-            }
-            Some("assistant") => {
-                if turn_serial == 0 {
-                    turn_serial = 1;
-                }
-                let turn = TurnId(turn_serial);
-                transcript.apply_event(anulus_core::HostSessionEvent::Agent(
-                    AgentEvent::TurnStarted { turn },
-                ));
-                if let Some(thoughts) = entry.get("thoughts").and_then(Value::as_array) {
-                    for thought in thoughts.iter().filter_map(Value::as_str) {
-                        item_serial += 1;
-                        transcript.apply_event(anulus_core::HostSessionEvent::Agent(
-                            AgentEvent::ThoughtDelta {
-                                turn,
-                                item: ItemId(item_serial),
-                                text: thought.to_owned(),
-                            },
-                        ));
-                    }
-                }
-                if let Some(tools) = entry.get("tools").and_then(Value::as_array) {
-                    for tool in tools {
-                        item_serial += 1;
-                        let content = tool
-                            .get("output")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(|s| vec![s.to_owned()])
-                            .unwrap_or_default();
-                        transcript.apply_event(anulus_core::HostSessionEvent::Agent(
-                            AgentEvent::ToolUpdated(anulus_core::agent::ToolUpdate {
-                                turn,
-                                item: ItemId(item_serial),
-                                kind: tool.get("kind").and_then(Value::as_str).map(str::to_owned),
-                                title: tool.get("title").and_then(Value::as_str).map(str::to_owned),
-                                status: tool
-                                    .get("status")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                structured_content: Vec::new(),
-                                content,
-                                subagent: None,
-                            }),
-                        ));
-                    }
-                }
-                if let Some(body) = entry.get("text").and_then(Value::as_str)
-                    && !body.is_empty()
-                {
-                    item_serial += 1;
-                    transcript.apply_event(anulus_core::HostSessionEvent::Agent(
-                        AgentEvent::TextDelta {
-                            turn,
-                            item: ItemId(item_serial),
-                            text: body.to_owned(),
-                        },
-                    ));
-                }
-                let status = match entry.get("status").and_then(Value::as_str) {
-                    Some("cancelled") => TurnStatus::Cancelled,
-                    Some("failed") => TurnStatus::Failed,
-                    _ => TurnStatus::Completed,
-                };
-                let resolved_model = entry
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(|m| anulus_core::agent::ModelId(m.to_owned()));
-                transcript.apply_event(anulus_core::HostSessionEvent::Agent(
-                    AgentEvent::TurnFinished {
-                        turn,
-                        status,
-                        usage: None,
-                        resolved_model,
-                    },
-                ));
-            }
-            _ => {}
-        }
-    }
-    (transcript, truncated)
 }

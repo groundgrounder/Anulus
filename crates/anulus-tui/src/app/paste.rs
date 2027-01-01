@@ -61,30 +61,7 @@ pub fn handle_paste(state: &mut AppState, raw: &str) -> bool {
                 let Some(editor) = s.custom_theme_editor.as_mut() else {
                     return false;
                 };
-                if editor.selected == 0 {
-                    return false;
-                }
-                let filtered: String = raw
-                    .chars()
-                    .filter(|ch| *ch == '#' || ch.is_ascii_hexdigit())
-                    .collect();
-                if filtered.is_empty() {
-                    return false;
-                }
-                let Some((_, val)) = editor.fields.get_mut(editor.selected - 1) else {
-                    return false;
-                };
-                editor.editing = true;
-                if filtered.starts_with('#') {
-                    val.clear();
-                }
-                for ch in filtered.chars() {
-                    if val.len() >= 7 {
-                        break;
-                    }
-                    val.push(ch);
-                }
-                true
+                editor.paste_hex(raw)
             }
             OverlayState::Stats(_) => false,
         };
@@ -182,6 +159,7 @@ fn paste_into_user_input(state: &mut AppState, raw: &str) -> bool {
         _ => false,
     };
     if changed {
+        form.sync_cursor_to_end(field_idx);
         form.clear_confirm();
     }
     changed

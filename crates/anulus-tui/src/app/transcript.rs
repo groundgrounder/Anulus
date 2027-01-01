@@ -92,6 +92,10 @@ pub struct UserInputFormState {
     pub request: UserInputRequest,
     pub field_cursor: usize,
     pub option_cursor: usize,
+    pub field_scroll: usize,
+    pub option_scroll: usize,
+    pub text_cursors: Vec<usize>,
+    pub other_cursors: Vec<usize>,
     pub drafts: Vec<FieldDraft>,
     pub error: Option<String>,
     pub confirm_blank_optional: bool,
@@ -99,15 +103,77 @@ pub struct UserInputFormState {
 
 impl UserInputFormState {
     pub fn new(request: UserInputRequest) -> Self {
-        let drafts = request.fields.iter().map(initial_draft).collect();
+        let drafts: Vec<FieldDraft> = request.fields.iter().map(initial_draft).collect();
+        let text_cursors = drafts
+            .iter()
+            .map(|d| match d {
+                FieldDraft::Text { value } | FieldDraft::Number { value } => value.chars().count(),
+                _ => 0,
+            })
+            .collect();
+        let other_cursors = drafts
+            .iter()
+            .map(|d| match d {
+                FieldDraft::SingleSelect { other_text, .. } => other_text.chars().count(),
+                _ => 0,
+            })
+            .collect();
         Self {
             request,
             field_cursor: 0,
             option_cursor: 0,
+            field_scroll: 0,
+            option_scroll: 0,
+            text_cursors,
+            other_cursors,
             drafts,
             error: None,
             confirm_blank_optional: false,
         }
+    }
+
+    pub fn focus_field(&mut self, idx: usize) {
+        let len = self.focus_count();
+        self.field_cursor = idx.min(len.saturating_sub(1));
+        self.option_cursor = 0;
+        self.option_scroll = 0;
+        self.sync_cursor_to_end(self.field_cursor);
+    }
+
+    pub fn sync_cursor_to_end(&mut self, idx: usize) {
+        if let Some(draft) = self.drafts.get(idx) {
+            match draft {
+                FieldDraft::Text { value } | FieldDraft::Number { value } => {
+                    if let Some(c) = self.text_cursors.get_mut(idx) {
+                        *c = value.chars().count();
+                    }
+                }
+                FieldDraft::SingleSelect { other_text, .. } => {
+                    if let Some(c) = self.other_cursors.get_mut(idx) {
+                        *c = other_text.chars().count();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn text_cursor(&self, idx: usize) -> usize {
+        let len = match self.drafts.get(idx) {
+            Some(FieldDraft::Text { value }) | Some(FieldDraft::Number { value }) => {
+                value.chars().count()
+            }
+            _ => 0,
+        };
+        self.text_cursors.get(idx).copied().unwrap_or(len).min(len)
+    }
+
+    pub fn other_cursor(&self, idx: usize) -> usize {
+        let len = match self.drafts.get(idx) {
+            Some(FieldDraft::SingleSelect { other_text, .. }) => other_text.chars().count(),
+            _ => 0,
+        };
+        self.other_cursors.get(idx).copied().unwrap_or(len).min(len)
     }
 
     pub fn clear_confirm(&mut self) {
@@ -135,12 +201,14 @@ impl UserInputFormState {
         let len = self.focus_count();
         self.field_cursor = (self.field_cursor + 1) % len;
         self.option_cursor = 0;
+        self.option_scroll = 0;
     }
 
     pub fn prev_field(&mut self) {
         let len = self.focus_count();
         self.field_cursor = (self.field_cursor + len - 1) % len;
         self.option_cursor = 0;
+        self.option_scroll = 0;
     }
 
     pub fn is_blank_optional(&self, idx: usize) -> bool {
@@ -278,7 +346,7 @@ fn build_answer(
                 if other_text.len() > MAX_USER_INPUT_TEXT_BYTES {
                     return Err(text(lang, Key::UserInputErrTextLimit).into());
                 }
-                if field.required && !field.is_secret && other_text.trim().is_empty() {
+                if field.required && other_text.trim().is_empty() {
                     return Err(text(lang, Key::UserInputErrOtherBlank).into());
                 }
                 answer.values.push(other_text.clone());
@@ -298,6 +366,9 @@ fn build_answer(
             let count = selected.len();
             if count == 0 && !field.required && field.min_items.unwrap_or(0) == 0 {
                 return Ok(None);
+            }
+            if count == 0 && field.required && field.min_items.unwrap_or(0) == 0 {
+                return Err(text(lang, Key::UserInputErrRequired).into());
             }
             if let Some(min) = field.min_items
                 && count < min

@@ -80,8 +80,13 @@ pub fn render_center(
         let banner_rect = Rect::new(area.left(), y, area.width, 1);
         fill_rect(buf, banner_rect, theme.accent_wash, theme.fg);
         let max_x = banner_rect.right().saturating_sub(1);
+        let trunc_suffix = if preview.truncated {
+            format!(" · {}", text(state.lang, Key::HistoryTruncatedTag))
+        } else {
+            String::new()
+        };
         let label = format!(
-            "{} · {} ({})",
+            "{} · {} ({}){trunc_suffix}",
             text(state.lang, Key::HistoryReadOnlyBanner),
             preview.title,
             role_badge(preview.role)
@@ -236,40 +241,32 @@ fn render_header(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitM
     );
 
     let mut rx = max_x;
-    if right_exited {
-        let lbl = text(state.lang, Key::RetryConnectBtn);
-        let w = display_width(lbl) as u16;
-        rx = rx.saturating_sub(w);
-        let end = put_text(
-            buf,
-            rx,
-            y,
-            max_x,
-            lbl,
-            Style::default().fg(theme.accent).bg(theme.mantle),
-        );
-        hits.push(
-            Rect::new(rx, y, end.saturating_sub(rx), 1),
+    for (label_opt, color, action) in [
+        (
+            right_exited.then(|| text(state.lang, Key::RetryConnectBtn)),
+            theme.accent,
             HitAction::RetryExited(session.session_id.clone()),
-        );
-        rx = rx.saturating_sub(2);
-    }
-    if let Some(parent_id) = right_parent {
-        let lbl = text(state.lang, Key::ReturnParentBtn);
-        let w = display_width(lbl) as u16;
-        rx = rx.saturating_sub(w);
-        let end = put_text(
-            buf,
-            rx,
-            y,
-            max_x,
-            lbl,
-            Style::default().fg(theme.link).bg(theme.mantle),
-        );
-        hits.push(
-            Rect::new(rx, y, end.saturating_sub(rx), 1),
-            HitAction::SelectSession(parent_id.to_owned()),
-        );
+        ),
+        (
+            right_parent.map(|_| text(state.lang, Key::ReturnParentBtn)),
+            theme.link,
+            HitAction::SelectSession(right_parent.unwrap_or_default().to_owned()),
+        ),
+    ] {
+        if let Some(lbl) = label_opt {
+            let w = display_width(lbl) as u16;
+            rx = rx.saturating_sub(w);
+            let end = put_text(
+                buf,
+                rx,
+                y,
+                max_x,
+                lbl,
+                Style::default().fg(color).bg(theme.mantle),
+            );
+            hits.push(Rect::new(rx, y, end.saturating_sub(rx), 1), action);
+            rx = rx.saturating_sub(2);
+        }
     }
 }
 
@@ -308,6 +305,10 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     let focused_target = (state.focus == Focus::Stream)
         .then_some(state.stream_target_idx)
         .flatten();
+    let frame_images = md_ctx.protocol == crate::diagram::EffectiveProtocol::KittyUnicode;
+    if frame_images && let Ok(mut reg) = state.image_registry.lock() {
+        reg.begin_frame();
+    }
     let mut rows: Vec<StreamRow> = Vec::new();
     build_all_rows(
         transcript,
@@ -325,6 +326,16 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     let scroll = transcript.scroll_from_bottom.min(max_scroll);
     let end = total.saturating_sub(scroll);
     let start = end.saturating_sub(view_h);
+
+    if frame_images {
+        let visible_ids: std::collections::HashSet<u32> = rows[start..end]
+            .iter()
+            .filter_map(|r| r.rendered.kitty_row.as_ref().map(|k| k.image_id))
+            .collect();
+        if let Ok(mut reg) = state.image_registry.lock() {
+            reg.end_frame(&visible_ids);
+        }
+    }
 
     for (offset, row) in rows[start..end].iter().enumerate() {
         let ry = area.top() + offset as u16;
@@ -397,10 +408,9 @@ fn build_all_rows(
     }
 }
 
-/// Find rendered row indices matching `query` across messages, thoughts, and tool traces.
-pub(crate) fn stream_match_rows(state: &AppState, query: &str) -> (Vec<usize>, usize, usize) {
+fn stream_layout_rows(state: &AppState, focused_target: Option<usize>) -> (Vec<StreamRow>, usize) {
     let Some(transcript) = state.active_transcript() else {
-        return (Vec::new(), 0, 0);
+        return (Vec::new(), 1);
     };
     let areas = super::layout::WorkbenchAreas::compute_responsive(
         Rect::new(
@@ -435,9 +445,47 @@ pub(crate) fn stream_match_rows(state: &AppState, query: &str) -> (Vec<usize>, u
         &state.theme,
         state.lang,
         &md_ctx,
-        None,
+        focused_target,
         &mut rows,
     );
+    let banner_h = u16::from(state.history_preview.is_some());
+    let view_h = areas
+        .center
+        .map_or(state.viewport_rows.saturating_sub(6), |r| {
+            r.height
+                .saturating_sub(composer_height(state, r.height) + 1 + banner_h)
+        })
+        .max(1) as usize;
+    (rows, view_h)
+}
+
+/// Scroll the active transcript so keyboard-focused stream target `target_idx` enters view.
+pub(crate) fn ensure_stream_target_visible(state: &mut AppState, target_idx: usize) {
+    let (rows, view_h) = stream_layout_rows(state, Some(target_idx));
+    let surf = Some(state.theme.surface);
+    let Some(target_row) = rows.iter().position(|r| {
+        r.rendered.fill_bg == surf || r.rendered.segments.iter().any(|s| s.style.bg == surf)
+    }) else {
+        return;
+    };
+    let total = rows.len();
+    let max_scroll = total.saturating_sub(view_h);
+    let Some(tr) = state.active_transcript_mut() else {
+        return;
+    };
+    let cur = tr.scroll_from_bottom.min(max_scroll);
+    let end = total.saturating_sub(cur);
+    let start = end.saturating_sub(view_h);
+    if target_row < start {
+        tr.scroll_from_bottom = total.saturating_sub(target_row + view_h).min(max_scroll);
+    } else if target_row >= end {
+        tr.scroll_from_bottom = total.saturating_sub(target_row + 1).min(max_scroll);
+    }
+}
+
+/// Find rendered row indices matching `query` across messages, thoughts, and tool traces.
+pub(crate) fn stream_match_rows(state: &AppState, query: &str) -> (Vec<usize>, usize, usize) {
+    let (rows, view_h) = stream_layout_rows(state, None);
     let needle = query.to_lowercase();
     let matches = rows
         .iter()
@@ -452,13 +500,6 @@ pub(crate) fn stream_match_rows(state: &AppState, query: &str) -> (Vec<usize>, u
             s.to_lowercase().contains(&needle).then_some(idx)
         })
         .collect();
-    let view_h = areas
-        .center
-        .map_or(state.viewport_rows.saturating_sub(6), |r| {
-            r.height
-                .saturating_sub(composer_height(state, r.height) + 1)
-        })
-        .max(1) as usize;
     (matches, rows.len(), view_h)
 }
 
@@ -474,6 +515,17 @@ fn build_turn_rows(
     focused_target: Option<usize>,
     rows: &mut Vec<StreamRow>,
 ) {
+    let push_bar =
+        |rows: &mut Vec<StreamRow>, bar: &'static str, bar_c, text_s: String, text_st| {
+            rows.push(StreamRow::from_rendered(RenderedLine {
+                segments: vec![
+                    StyledSegment::plain(bar, Style::default().fg(bar_c).bg(theme.base)),
+                    StyledSegment::plain(text_s, text_st),
+                ],
+                fill_bg: None,
+                kitty_row: None,
+            }));
+        };
     match block {
         TurnBlock::User { origin, text: body } => {
             let label = match origin {
@@ -550,24 +602,12 @@ fn build_turn_rows(
                     }),
                 );
                 if thought.expanded {
+                    let st = Style::default()
+                        .fg(theme.muted)
+                        .bg(theme.base)
+                        .add_modifier(Modifier::ITALIC);
                     for line in wrap_text(&thought.text, width.saturating_sub(2)) {
-                        rows.push(StreamRow::from_rendered(RenderedLine {
-                            segments: vec![
-                                StyledSegment::plain(
-                                    "▏ ",
-                                    Style::default().fg(theme.rule_strong).bg(theme.base),
-                                ),
-                                StyledSegment::plain(
-                                    line,
-                                    Style::default()
-                                        .fg(theme.muted)
-                                        .bg(theme.base)
-                                        .add_modifier(Modifier::ITALIC),
-                                ),
-                            ],
-                            fill_bg: None,
-                            kitty_row: None,
-                        }));
+                        push_bar(rows, "▏ ", theme.rule_strong, line, st);
                     }
                 }
             }
@@ -596,17 +636,13 @@ fn build_turn_rows(
                 } else {
                     format!("{kind_label}: {name} · {st_raw}")
                 };
-                rows.push(StreamRow::from_rendered(RenderedLine {
-                    segments: vec![
-                        StyledSegment::plain("▍ ", Style::default().fg(bar_color).bg(theme.base)),
-                        StyledSegment::plain(
-                            truncate_width(&summary, width.saturating_sub(2)),
-                            Style::default().fg(theme.fg_secondary).bg(theme.base),
-                        ),
-                    ],
-                    fill_bg: None,
-                    kitty_row: None,
-                }));
+                push_bar(
+                    rows,
+                    "▍ ",
+                    bar_color,
+                    truncate_width(&summary, width.saturating_sub(2)),
+                    Style::default().fg(theme.fg_secondary).bg(theme.base),
+                );
                 if let Some(output) = &tool.output {
                     let home = md_ctx.home_dir.unwrap_or_else(|| Path::new("."));
                     let cwd = md_ctx.cwd.unwrap_or_else(|| Path::new("."));
@@ -725,17 +761,13 @@ fn build_turn_rows(
                 } else {
                     format!("{} · {}", text(lang, key), record.title)
                 };
-                rows.push(StreamRow::from_rendered(RenderedLine {
-                    segments: vec![
-                        StyledSegment::plain("▍ ", Style::default().fg(color).bg(theme.base)),
-                        StyledSegment::plain(
-                            truncate_width(&label, width.saturating_sub(2)),
-                            Style::default().fg(color).bg(theme.base),
-                        ),
-                    ],
-                    fill_bg: None,
-                    kitty_row: None,
-                }));
+                push_bar(
+                    rows,
+                    "▍ ",
+                    color,
+                    truncate_width(&label, width.saturating_sub(2)),
+                    Style::default().fg(color).bg(theme.base),
+                );
             }
 
             if let Some(st) = status {
@@ -755,15 +787,9 @@ fn build_turn_rows(
             is_error,
         } => {
             let color = if *is_error { theme.err } else { theme.warn };
+            let st = Style::default().fg(color).bg(theme.base);
             for line in wrap_text(body, width.saturating_sub(2)) {
-                rows.push(StreamRow::from_rendered(RenderedLine {
-                    segments: vec![
-                        StyledSegment::plain("▍ ", Style::default().fg(color).bg(theme.base)),
-                        StyledSegment::plain(line, Style::default().fg(color).bg(theme.base)),
-                    ],
-                    fill_bg: None,
-                    kitty_row: None,
-                }));
+                push_bar(rows, "▍ ", color, line, st);
             }
         }
     }

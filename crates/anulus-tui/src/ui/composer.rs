@@ -5,12 +5,13 @@ use super::{
         Breakpoint, HitAction, HitMap, display_width, fill_rect, put_rule, put_text,
         slice_from_display_col, truncate_width,
     },
+    picker::{picker_item_count, render_picker},
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
     app::{
         input_rails::count_stream_turn_targets,
-        state::{AppState, CompactPane, Focus, NewSessionStep, PickerState, SlashCommand, VimMode},
+        state::{AppState, CompactPane, Focus, VimMode},
     },
     i18n::{Key, fmt1, role_badge, text},
 };
@@ -44,23 +45,6 @@ pub fn composer_height(state: &AppState, max_height: u16) -> u16 {
     let text_lines = state.composer.text.split('\n').count().clamp(1, 5) as u16;
     rows = rows.saturating_add(text_lines.saturating_sub(1));
     rows.min(max_height.saturating_sub(3).max(3))
-}
-
-fn picker_item_count(picker: &PickerState) -> usize {
-    match picker {
-        PickerState::Model { items, .. } | PickerState::Thought { items, .. } => items.len(),
-        PickerState::Permission { .. } => 2,
-        PickerState::Slash { filter, .. } => SlashCommand::filtered(filter).len(),
-        PickerState::NewSession {
-            step,
-            workspaces,
-            engines,
-            ..
-        } => match step {
-            NewSessionStep::Workspace => workspaces.len(),
-            NewSessionStep::Tool => engines.len(),
-        },
-    }
 }
 
 /// Render the bottom composer zone and return the terminal cursor coordinates when editable.
@@ -348,9 +332,20 @@ pub fn render_composer(
         }
     }
 
-    // Meta row (model · thought · mode · hints)
+    // Meta row (model · thought · mode · hints). Disabled/preview renders static muted text.
     if meta_y < bottom {
         let mut cx = area.left() + 2;
+        let interactive_meta = !disabled && state.active_session().is_some();
+        let meta_fg = if interactive_meta {
+            theme.fg_secondary
+        } else {
+            theme.muted
+        };
+        let perm_fg = if interactive_meta {
+            theme.accent
+        } else {
+            theme.muted
+        };
         let model_name = state
             .active_transcript()
             .and_then(|t| t.controls.current_model_id.as_deref())
@@ -364,16 +359,19 @@ pub fn render_composer(
             meta_y,
             max_x,
             &truncate_width(&model_txt, 28),
-            Style::default().fg(theme.fg_secondary).bg(theme.base),
+            Style::default().fg(meta_fg).bg(theme.base),
         );
-        hits.push(
-            Rect::new(ms, meta_y, cx.saturating_sub(ms), 1),
-            HitAction::OpenModelPicker,
-        );
+        if interactive_meta {
+            hits.push(
+                Rect::new(ms, meta_y, cx.saturating_sub(ms), 1),
+                HitAction::OpenModelPicker,
+            );
+        }
 
         if let Some(thought) = state
             .active_transcript()
             .and_then(|t| t.controls.current_thought_level_id.as_deref())
+            && max_x > cx.saturating_add(4)
         {
             cx = put_text(
                 buf,
@@ -390,39 +388,45 @@ pub fn render_composer(
                 meta_y,
                 max_x,
                 thought,
-                Style::default().fg(theme.fg_secondary).bg(theme.base),
+                Style::default().fg(meta_fg).bg(theme.base),
             );
-            hits.push(
-                Rect::new(ts, meta_y, cx.saturating_sub(ts), 1),
-                HitAction::OpenThoughtPicker,
-            );
+            if interactive_meta {
+                hits.push(
+                    Rect::new(ts, meta_y, cx.saturating_sub(ts), 1),
+                    HitAction::OpenThoughtPicker,
+                );
+            }
         }
 
-        cx = put_text(
-            buf,
-            cx,
-            meta_y,
-            max_x,
-            " · ",
-            Style::default().fg(theme.muted).bg(theme.base),
-        );
         let perm_label = match state.current_permission_mode() {
             ProtocolPermissionMode::Interactive => text(state.lang, Key::PermissionAskLabel),
             ProtocolPermissionMode::AutoApprove => text(state.lang, Key::PermissionAutoLabel),
         };
-        let ps = cx;
-        cx = put_text(
-            buf,
-            cx,
-            meta_y,
-            max_x,
-            perm_label,
-            Style::default().fg(theme.accent).bg(theme.base),
-        );
-        hits.push(
-            Rect::new(ps, meta_y, cx.saturating_sub(ps), 1),
-            HitAction::OpenPermissionPicker,
-        );
+        if max_x > cx.saturating_add(display_width(perm_label) as u16 + 3) {
+            cx = put_text(
+                buf,
+                cx,
+                meta_y,
+                max_x,
+                " · ",
+                Style::default().fg(theme.muted).bg(theme.base),
+            );
+            let ps = cx;
+            cx = put_text(
+                buf,
+                cx,
+                meta_y,
+                max_x,
+                perm_label,
+                Style::default().fg(perm_fg).bg(theme.base),
+            );
+            if interactive_meta {
+                hits.push(
+                    Rect::new(ps, meta_y, cx.saturating_sub(ps), 1),
+                    HitAction::OpenPermissionPicker,
+                );
+            }
+        }
 
         let hint = text(state.lang, Key::ComposerHint);
         let hw = display_width(hint) as u16;
@@ -439,158 +443,6 @@ pub fn render_composer(
     }
 
     cursor_pos
-}
-
-fn render_picker(
-    state: &AppState,
-    picker: &PickerState,
-    area: Rect,
-    mut y: u16,
-    limit_y: u16,
-    buf: &mut Buffer,
-    hits: &mut HitMap,
-) -> u16 {
-    let theme = &state.theme;
-    let max_x = area.right().saturating_sub(1);
-    let inner_w = area.width.saturating_sub(4) as usize;
-
-    let heading = match picker {
-        PickerState::Model { .. } => text(state.lang, Key::ModelPickerTitle),
-        PickerState::Thought { .. } => text(state.lang, Key::ThoughtLevelTitle),
-        PickerState::Permission { .. } => text(state.lang, Key::PermissionTitle),
-        PickerState::Slash { .. } => text(state.lang, Key::SlashPickerTitle),
-        PickerState::NewSession { step, .. } => match step {
-            NewSessionStep::Workspace => text(state.lang, Key::NewSessionSelectWorkspace),
-            NewSessionStep::Tool => text(state.lang, Key::NewSessionSelectTool),
-        },
-    };
-
-    fill_rect(
-        buf,
-        Rect::new(area.left(), y, area.width, 1),
-        theme.mantle,
-        theme.muted,
-    );
-    put_text(
-        buf,
-        area.left() + 2,
-        y,
-        max_x,
-        heading,
-        Style::default()
-            .fg(theme.accent)
-            .bg(theme.mantle)
-            .add_modifier(Modifier::BOLD),
-    );
-    y += 1;
-
-    let rows: Vec<(String, String)> = match picker {
-        PickerState::Model { items, .. } => {
-            if items.is_empty() {
-                vec![(text(state.lang, Key::ModelEmptyLabel).into(), String::new())]
-            } else {
-                items
-                    .iter()
-                    .map(|(id, name)| (name.clone(), id.clone()))
-                    .collect()
-            }
-        }
-        PickerState::Thought { items, .. } => {
-            if items.is_empty() {
-                vec![(
-                    text(state.lang, Key::ThoughtEmptyLabel).into(),
-                    String::new(),
-                )]
-            } else {
-                items
-                    .iter()
-                    .map(|(id, name)| (name.clone(), id.clone()))
-                    .collect()
-            }
-        }
-        PickerState::Permission { .. } => vec![
-            (
-                text(state.lang, Key::PermissionAskLabel).into(),
-                String::new(),
-            ),
-            (
-                text(state.lang, Key::PermissionAutoLabel).into(),
-                String::new(),
-            ),
-        ],
-        PickerState::Slash { filter, .. } => SlashCommand::filtered(filter)
-            .into_iter()
-            .map(|cmd| (cmd.name().into(), text(state.lang, cmd.desc_key()).into()))
-            .collect(),
-        PickerState::NewSession {
-            step,
-            workspaces,
-            engines,
-            ..
-        } => match step {
-            NewSessionStep::Workspace => workspaces
-                .iter()
-                .map(|(id, role)| (id.clone(), role_badge(*role).into()))
-                .collect(),
-            NewSessionStep::Tool => {
-                if engines.is_empty() {
-                    vec![(
-                        text(state.lang, Key::NewSessionNoTools).into(),
-                        String::new(),
-                    )]
-                } else {
-                    engines.iter().map(|e| (e.clone(), String::new())).collect()
-                }
-            }
-        },
-    };
-
-    let selected = match picker {
-        PickerState::Model { selected, .. }
-        | PickerState::Thought { selected, .. }
-        | PickerState::Permission { selected }
-        | PickerState::Slash { selected, .. }
-        | PickerState::NewSession { selected, .. } => *selected,
-    };
-
-    for (idx, (label, meta)) in rows.into_iter().take(8).enumerate() {
-        if y >= limit_y {
-            break;
-        }
-        let is_sel = idx == selected;
-        let bg = if is_sel {
-            theme.row_active
-        } else {
-            theme.mantle
-        };
-        let fg = if is_sel {
-            theme.accent
-        } else {
-            theme.fg_secondary
-        };
-        fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, fg);
-        let mark = if is_sel { "› " } else { "  " };
-        let line = if meta.is_empty() || meta == label {
-            format!("{mark}{label}")
-        } else {
-            format!("{mark}{label}  {meta}")
-        };
-        put_text(
-            buf,
-            area.left() + 2,
-            y,
-            max_x,
-            &truncate_width(&line, inner_w),
-            Style::default().fg(fg).bg(bg),
-        );
-        hits.push(
-            Rect::new(area.left(), y, area.width, 1),
-            HitAction::PickItem(idx),
-        );
-        y += 1;
-    }
-
-    y
 }
 
 /// Render the flat single-row `crust` statusline with interactive overlay shortcuts.
@@ -741,7 +593,8 @@ pub fn render_statusline(
         );
     }
 
-    // Right side buttons: Quick Jump · Statistics · Settings · shared · theme
+    // Right side buttons (priority order): Settings, Stats, Quick Jump, then tail host · theme.
+    // Never emit a dangling `·` separator when the adjacent segment does not fit.
     let host_mode = if state.is_remote_host {
         text(state.lang, Key::HostModeShared)
     } else {
@@ -749,6 +602,7 @@ pub fn render_statusline(
     };
     let tail_meta = format!("{host_mode} · {}", theme.name);
     let mut rx = max_x;
+    let mut has_right = false;
     let tw = display_width(&tail_meta) as u16;
     if rx > cx.saturating_add(tw + 2) {
         rx = rx.saturating_sub(tw);
@@ -760,6 +614,7 @@ pub fn render_statusline(
             &tail_meta,
             Style::default().fg(theme.muted).bg(theme.crust),
         );
+        has_right = true;
     }
     for (label_key, action) in [
         (Key::SettingsBtn, HitAction::OpenSettings),
@@ -768,16 +623,19 @@ pub fn render_statusline(
     ] {
         let lbl = text(state.lang, label_key);
         let lw = display_width(lbl) as u16;
-        if rx > cx.saturating_add(lw + 4) {
-            rx = rx.saturating_sub(3);
-            put_text(
-                buf,
-                rx,
-                y,
-                max_x,
-                " · ",
-                Style::default().fg(theme.rule_strong).bg(theme.crust),
-            );
+        let sep_w = if has_right { 3u16 } else { 0u16 };
+        if rx > cx.saturating_add(lw + sep_w + 1) {
+            if has_right {
+                rx = rx.saturating_sub(3);
+                put_text(
+                    buf,
+                    rx,
+                    y,
+                    max_x,
+                    " · ",
+                    Style::default().fg(theme.rule_strong).bg(theme.crust),
+                );
+            }
             rx = rx.saturating_sub(lw);
             let end = put_text(
                 buf,
@@ -788,6 +646,7 @@ pub fn render_statusline(
                 Style::default().fg(theme.fg_secondary).bg(theme.crust),
             );
             hits.push(Rect::new(rx, y, end.saturating_sub(rx), 1), action);
+            has_right = true;
         }
     }
 

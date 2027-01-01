@@ -5,8 +5,10 @@ pub mod inspector;
 pub mod layout;
 pub mod markdown;
 pub mod overlays;
+pub mod picker;
 pub mod prompts;
 pub mod settings;
+pub mod settings_editor;
 pub mod sidebar;
 pub mod stats;
 pub mod stream;
@@ -83,9 +85,10 @@ fn render_compact_nav(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     fill_rect(buf, area, theme.crust, theme.muted);
     let y = area.top();
     let max_x = area.right().saturating_sub(1);
-    let mut cx = area.left() + 1;
+    let mut cx = area.left().saturating_add(1);
+    let avail = max_x.saturating_sub(cx) as usize;
 
-    for (idx, (pane, label_key, key_hint)) in [
+    let items = [
         (
             crate::app::state::CompactPane::Workspaces,
             Key::WorkspacesTab,
@@ -97,17 +100,34 @@ fn render_compact_nav(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
             " 2",
         ),
         (crate::app::state::CompactPane::Files, Key::FilesTab, " 3"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+
+    let full_w: usize = items
+        .iter()
+        .map(|(_, k, h)| layout::display_width(text(state.lang, *k)) + layout::display_width(h))
+        .sum::<usize>()
+        + 3 * (items.len() - 1);
+    let show_hints = full_w <= avail;
+    let sep = if show_hints { " · " } else { " " };
+    let compact_w: usize = items
+        .iter()
+        .map(|(_, k, _)| layout::display_width(text(state.lang, *k)))
+        .sum::<usize>()
+        + (items.len() - 1);
+    let sep = if !show_hints && compact_w + 4 <= avail {
+        " · "
+    } else {
+        sep
+    };
+
+    for (idx, (pane, label_key, key_hint)) in items.into_iter().enumerate() {
         if idx > 0 {
             cx = put_text(
                 buf,
                 cx,
                 y,
                 max_x,
-                " · ",
+                sep,
                 Style::default().fg(theme.rule_strong).bg(theme.crust),
             );
         }
@@ -122,14 +142,16 @@ fn render_compact_nav(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         };
         let start = cx;
         cx = put_text(buf, cx, y, max_x, text(state.lang, label_key), label_style);
-        cx = put_text(
-            buf,
-            cx,
-            y,
-            max_x,
-            key_hint,
-            Style::default().fg(theme.muted).bg(theme.crust),
-        );
+        if show_hints {
+            cx = put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                key_hint,
+                Style::default().fg(theme.muted).bg(theme.crust),
+            );
+        }
         hits.push(
             Rect::new(start, y, cx.saturating_sub(start), 1),
             HitAction::SelectCompactPane(pane),

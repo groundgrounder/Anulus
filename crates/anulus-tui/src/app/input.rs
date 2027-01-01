@@ -1,7 +1,7 @@
 //! Top-level keyboard, bracketed-paste, and mouse dispatch with strict pane focus isolation.
 
 use super::{
-    actions, input_modes, input_prompts, input_rails, input_vim, settings_actions,
+    actions, input_modes, input_prompts, input_rails, input_settings, input_vim, settings_actions,
     state::{
         AppState, CompactPane, Focus, InspectorTab, OverlayState, PreviewMode, SettingsTab, VimMode,
     },
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 const ESC_CANCEL_ARM_WINDOW: Duration = Duration::from_millis(1500);
 
 fn is_turn_running(state: &AppState) -> bool {
+    if state.has_read_only_preview() {
+        return false;
+    }
     state
         .active_transcript()
         .is_some_and(|t| t.active_turn.is_some())
@@ -76,14 +79,11 @@ fn cycle_focus(state: &mut AppState, forward: bool) {
 }
 
 fn close_overlay_layer(state: &mut AppState) {
-    if let Some(OverlayState::Settings(s)) = &mut state.overlay
-        && let Some(editor) = &mut s.custom_theme_editor
-    {
-        if editor.editing {
-            editor.editing = false;
-        } else {
-            s.custom_theme_editor = None;
-        }
+    if matches!(
+        &state.overlay,
+        Some(OverlayState::Settings(s)) if s.custom_theme_editor.is_some()
+    ) {
+        input_settings::request_close_custom_theme_editor(state);
         return;
     }
     state.overlay = None;
@@ -98,6 +98,8 @@ fn handle_ctrl_c(sync: &mut HostSync, state: &mut AppState) -> bool {
         state.vim.search_input = None;
     } else if state.picker.is_some() {
         state.picker = None;
+    } else if state.has_read_only_preview() {
+        state.history_preview = None;
     } else if is_turn_running(state) {
         actions::cancel_turn(sync, state);
     } else if state.focus == Focus::Composer && !state.composer.is_empty() {
@@ -510,6 +512,21 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         return true;
     }
 
+    // Pending approval quick keys work across panes (except Source editor and Sidebar dispatch row).
+    let on_pending_dispatch = state.focus == Focus::Sidebar
+        && matches!(
+            input_rails::selected_sidebar_item(state),
+            Some(input_rails::SidebarItem::PendingDispatch { .. })
+        );
+    let allow_global_approval = !(in_source_edit || on_pending_dispatch);
+    if allow_global_approval
+        && state.focus != Focus::Composer
+        && !matches!(key.code, KeyCode::Left | KeyCode::Right | KeyCode::Enter)
+        && input_prompts::handle_approval_key(sync, state, key)
+    {
+        return true;
+    }
+
     // Strict focus dispatch: non-Composer panes always consume every key (zero leak).
     match state.focus {
         Focus::Sidebar => return input_rails::handle_sidebar_key(sync, state, key),
@@ -575,6 +592,11 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     }
 
     // Composer editing & submission.
+    if pure_ctrl && matches!(key.code, KeyCode::Char('z' | 'Z')) {
+        state.composer.undo();
+        input_prompts::sync_slash_picker(state);
+        return true;
+    }
     if ctrl && !alt && matches!(key.code, KeyCode::Char('j' | 'J')) {
         state.composer.insert_newline();
         return true;
@@ -644,6 +666,9 @@ pub fn handle_mouse(
     match mouse.kind {
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
             let up = mouse.kind == MouseEventKind::ScrollUp;
+            if state.overlay.is_some() {
+                return input_settings::handle_overlay_wheel(state, up);
+            }
             match hits.pane_at(mouse.column, mouse.row) {
                 Some(HitPane::Sidebar) => {
                     input_rails::scroll_sidebar(state, if up { -1 } else { 1 });

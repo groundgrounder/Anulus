@@ -1,11 +1,14 @@
 //! Frameless four-tab settings overlay (`Appearance`, `Host Sync`, `Tools`, `Routing`).
 
-use super::layout::{
-    HitAction, HitMap, centered_overlay_rect, display_width, fill_rect, put_rule, put_text,
-    truncate_width,
+use super::{
+    layout::{
+        HitAction, HitMap, centered_overlay_rect, display_width, fill_rect, put_rule, put_text,
+        truncate_width,
+    },
+    settings_editor::render_custom_theme_editor,
 };
 use crate::{
-    app::state::{AppState, CustomThemeEditor, ProbeStatus, SettingsState, SettingsTab},
+    app::state::{AppState, ProbeStatus, SettingsState, SettingsTab},
     i18n::{Key, fmt1, text},
 };
 use anulus_core::{HostUiClosePolicy, TuiGraphicsProtocol, TuiKeymapMode, TuiLanguage};
@@ -43,7 +46,12 @@ pub fn render_settings_overlay(
             .bg(theme.mantle)
             .add_modifier(Modifier::BOLD),
     );
-    let close_hint = text(state.lang, Key::CloseHintLabel);
+    let close_key = if cfg.custom_theme_editor.is_some() {
+        Key::CloseHintCustomEditor
+    } else {
+        Key::CloseHintLabel
+    };
+    let close_hint = text(state.lang, close_key);
     let cw = display_width(close_hint) as u16;
     if max_x > inner_x + cw + 12 {
         let cx = max_x.saturating_sub(cw);
@@ -57,20 +65,49 @@ pub fn render_settings_overlay(
         );
         hits.push(
             Rect::new(cx, y, end.saturating_sub(cx), 1),
-            HitAction::CloseOverlay,
+            if cfg.custom_theme_editor.is_some() {
+                HitAction::SettingsCancelCustomTheme
+            } else {
+                HitAction::CloseOverlay
+            },
         );
     }
     y += 1;
 
-    // Tab strip
+    // Adaptive tab strip so all 4 tabs stay visible and clickable even at 40x14.
     if y < bottom {
-        let mut tx = inner_x;
-        for (tab, key) in [
+        let full_tabs = [
             (SettingsTab::Appearance, Key::SettingsTabAppearance),
             (SettingsTab::HostSync, Key::SettingsTabHostSync),
             (SettingsTab::Tools, Key::SettingsTabTools),
             (SettingsTab::Routing, Key::SettingsTabRouting),
-        ] {
+        ];
+        let short_tabs = [
+            (SettingsTab::Appearance, Key::SettingsTabAppearanceShort),
+            (SettingsTab::HostSync, Key::SettingsTabHostSyncShort),
+            (SettingsTab::Tools, Key::SettingsTabToolsShort),
+            (SettingsTab::Routing, Key::SettingsTabRoutingShort),
+        ];
+        let full_needed: usize = full_tabs
+            .iter()
+            .map(|(_, k)| display_width(text(state.lang, *k)))
+            .sum::<usize>()
+            + 3 * 3;
+        let full_tight: usize = full_tabs
+            .iter()
+            .map(|(_, k)| display_width(text(state.lang, *k)))
+            .sum::<usize>()
+            + 3;
+        let (tabs, gap) = if full_needed <= inner_w {
+            (full_tabs, 3u16)
+        } else if full_tight <= inner_w {
+            (full_tabs, 1u16)
+        } else {
+            (short_tabs, 1u16)
+        };
+
+        let mut tx = inner_x;
+        for (tab, key) in tabs {
             let active = cfg.tab == tab;
             let style = if active {
                 Style::default()
@@ -86,7 +123,7 @@ pub fn render_settings_overlay(
                 Rect::new(start, y, tx.saturating_sub(start), 1),
                 HitAction::SelectSettingsTab(tab),
             );
-            tx = tx.saturating_add(3);
+            tx = tx.saturating_add(gap);
         }
         y += 1;
     }
@@ -151,19 +188,6 @@ pub fn render_settings_overlay(
             Rect::new(inner_x, footer_y, end.saturating_sub(inner_x), 1),
             HitAction::SettingsEditConfig,
         );
-        if let Some(notice) = &cfg.notice {
-            let nx = end.saturating_add(3);
-            if nx < max_x {
-                put_text(
-                    buf,
-                    nx,
-                    footer_y,
-                    max_x,
-                    &truncate_width(notice, inner_w.saturating_sub(display_width(btn) + 3)),
-                    Style::default().fg(theme.muted).bg(theme.mantle),
-                );
-            }
-        }
     }
 
     cursor
@@ -196,12 +220,16 @@ fn render_setting_row(state: &AppState, row: SettingRow<'_>, buf: &mut Buffer, h
     fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
     let max_x = area.right();
     let mark = if selected { "› " } else { "  " };
-    let left = format!("{mark}{label}");
+    let val_max = (area.width as usize / 2).max(6);
+    let shown_val = truncate_width(value, val_max);
+    let vw = display_width(&shown_val) as u16;
+    let label_budget = area.width.saturating_sub(vw + 3) as usize;
+    let left = truncate_width(&format!("{mark}{label}"), label_budget.max(4));
     put_text(
         buf,
         area.left(),
         y,
-        max_x,
+        max_x.saturating_sub(vw + 1),
         &left,
         Style::default()
             .fg(if selected {
@@ -211,14 +239,14 @@ fn render_setting_row(state: &AppState, row: SettingRow<'_>, buf: &mut Buffer, h
             })
             .bg(bg),
     );
-    let vw = display_width(value) as u16;
-    if max_x > area.left() + vw + 12 {
+    let val_x = max_x.saturating_sub(vw + 1);
+    if val_x > area.left() {
         put_text(
             buf,
-            max_x.saturating_sub(vw + 1),
+            val_x,
             y,
             max_x,
-            value,
+            &shown_val,
             Style::default()
                 .fg(theme.accent)
                 .bg(bg)
@@ -276,8 +304,24 @@ fn render_appearance(
             HitAction::SettingsOpenCustomTheme,
         ),
     ];
-    for (idx, (label, val, action)) in rows.into_iter().enumerate() {
-        let ry = area.top() + (idx as u16) * 2;
+
+    let step = if area.height >= 10 { 2u16 } else { 1u16 };
+    let vis_count = ((area.height as usize) / step as usize).max(1);
+    let sel = cfg.selected.min(rows.len() - 1);
+    let start = if sel >= vis_count {
+        (sel + 1 - vis_count).min(rows.len().saturating_sub(vis_count))
+    } else {
+        0
+    };
+
+    for (offset, (idx, (label, val, action))) in rows
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(vis_count)
+        .enumerate()
+    {
+        let ry = area.top() + (offset as u16) * step;
         if ry >= area.bottom() {
             break;
         }
@@ -286,7 +330,7 @@ fn render_appearance(
             SettingRow {
                 area,
                 y: ry,
-                selected: cfg.selected == idx,
+                selected: sel == idx,
                 label,
                 value: val,
                 action,
@@ -295,124 +339,6 @@ fn render_appearance(
             hits,
         );
     }
-}
-
-fn render_custom_theme_editor(
-    state: &AppState,
-    custom: &CustomThemeEditor,
-    area: Rect,
-    buf: &mut Buffer,
-    hits: &mut HitMap,
-) -> Option<(u16, u16)> {
-    let theme = &state.theme;
-    let mut y = area.top();
-    let bottom = area.bottom();
-    let max_x = area.right();
-    let mut cursor = None;
-
-    if y < bottom {
-        let bg = if custom.selected == 0 {
-            theme.row_active
-        } else {
-            theme.mantle
-        };
-        fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
-        let line = format!(
-            "{}  {}",
-            text(state.lang, Key::SettingsCustomInheritsLabel),
-            custom.inherits
-        );
-        put_text(
-            buf,
-            area.left(),
-            y,
-            max_x,
-            &line,
-            Style::default().fg(theme.accent).bg(bg),
-        );
-        y += 1;
-    }
-
-    let action_y = bottom.saturating_sub(1);
-    let err_h = u16::from(custom.error.is_some());
-    let list_end = action_y.saturating_sub(err_h);
-
-    for (idx, (key, value)) in custom.fields.iter().enumerate() {
-        if y >= list_end {
-            break;
-        }
-        let is_sel = custom.selected == idx + 1;
-        let bg = if is_sel { theme.surface } else { theme.mantle };
-        fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
-        let prefix = if is_sel { "› " } else { "  " };
-        let key_end = put_text(
-            buf,
-            area.left(),
-            y,
-            max_x,
-            &format!("{prefix}{key:<10} "),
-            Style::default().fg(theme.fg_secondary).bg(bg),
-        );
-        let val_end = put_text(
-            buf,
-            key_end,
-            y,
-            max_x,
-            value,
-            Style::default().fg(theme.fg).bg(bg),
-        );
-        if is_sel {
-            cursor = Some((val_end.min(max_x.saturating_sub(1)), y));
-        }
-        y += 1;
-    }
-
-    if let Some(err) = &custom.error
-        && list_end < action_y
-    {
-        put_text(
-            buf,
-            area.left(),
-            list_end,
-            max_x,
-            &truncate_width(err, area.width as usize),
-            Style::default().fg(theme.err).bg(theme.mantle),
-        );
-    }
-
-    if action_y < bottom {
-        let save = text(state.lang, Key::SettingsCustomSaveBtn);
-        let se = put_text(
-            buf,
-            area.left(),
-            action_y,
-            max_x,
-            save,
-            Style::default()
-                .fg(theme.ok)
-                .bg(theme.mantle)
-                .add_modifier(Modifier::BOLD),
-        );
-        hits.push(
-            Rect::new(area.left(), action_y, se.saturating_sub(area.left()), 1),
-            HitAction::SettingsSaveCustomTheme,
-        );
-        let cx = se.saturating_add(3);
-        let ce = put_text(
-            buf,
-            cx,
-            action_y,
-            max_x,
-            text(state.lang, Key::SettingsCustomCancelBtn),
-            Style::default().fg(theme.muted).bg(theme.mantle),
-        );
-        hits.push(
-            Rect::new(cx, action_y, ce.saturating_sub(cx), 1),
-            HitAction::SettingsCancelCustomTheme,
-        );
-    }
-
-    cursor
 }
 
 fn render_host_sync(
@@ -428,6 +354,7 @@ fn render_host_sync(
     } else {
         text(state.lang, Key::HostModeLocal)
     };
+    let step = if area.height >= 10 { 2u16 } else { 1u16 };
     let mut y = area.top();
     if y < area.bottom() {
         let line = format!(
@@ -439,49 +366,87 @@ fn render_host_sync(
             area.left(),
             y,
             area.right(),
-            &line,
+            &truncate_width(&line, area.width as usize),
             Style::default().fg(theme.fg_secondary).bg(theme.mantle),
         );
-        y += 2;
+        y += step;
     }
-    if y < area.bottom() {
-        let shared = if cfg.host_draft.shared_daemon {
-            text(state.lang, Key::SettingsEnabledOn)
-        } else {
-            text(state.lang, Key::SettingsEnabledOff)
-        };
+
+    let shared = if cfg.host_draft.shared_daemon {
+        text(state.lang, Key::SettingsEnabledOn)
+    } else {
+        text(state.lang, Key::SettingsEnabledOff)
+    };
+    let policy = match cfg.host_draft.on_ui_close {
+        HostUiClosePolicy::Detach => text(state.lang, Key::SettingsPolicyDetach),
+        HostUiClosePolicy::AutoStop => text(state.lang, Key::SettingsPolicyAutoStop),
+    };
+    let idle_val = format!("{}s", cfg.host_draft.idle_timeout_sec);
+    let rows = [
+        (
+            text(state.lang, Key::SettingsSharedDaemonLabel),
+            shared,
+            HitAction::SettingsToggleSharedDaemon,
+        ),
+        (
+            text(state.lang, Key::SettingsClosePolicyLabel),
+            policy,
+            HitAction::SettingsToggleClosePolicy,
+        ),
+        (
+            text(state.lang, Key::SettingsIdleTimeoutLabel),
+            idle_val.as_str(),
+            HitAction::SettingsStepIdleTimeout(true),
+        ),
+    ];
+
+    let row_count = rows.len();
+    let vis = (area.bottom().saturating_sub(y) as usize / step as usize).max(1);
+    let sel = cfg.selected.min(row_count - 1);
+    let start = if sel >= vis {
+        (sel + 1 - vis).min(row_count.saturating_sub(vis))
+    } else {
+        0
+    };
+    for (offset, (idx, (label, val, action))) in rows
+        .into_iter()
+        .enumerate()
+        .skip(start)
+        .take(vis)
+        .enumerate()
+    {
+        let ry = y + (offset as u16) * step;
+        if ry >= area.bottom() {
+            break;
+        }
         render_setting_row(
             state,
             SettingRow {
                 area,
-                y,
-                selected: cfg.selected == 0,
-                label: text(state.lang, Key::SettingsSharedDaemonLabel),
-                value: shared,
-                action: HitAction::SettingsToggleSharedDaemon,
+                y: ry,
+                selected: sel == idx,
+                label,
+                value: val,
+                action,
             },
             buf,
             hits,
         );
-        y += 2;
     }
-    if y < area.bottom() {
-        let policy = match cfg.host_draft.on_ui_close {
-            HostUiClosePolicy::Detach => text(state.lang, Key::SettingsPolicyDetach),
-            HostUiClosePolicy::AutoStop => text(state.lang, Key::SettingsPolicyAutoStop),
-        };
-        render_setting_row(
-            state,
-            SettingRow {
-                area,
-                y,
-                selected: cfg.selected == 1,
-                label: text(state.lang, Key::SettingsClosePolicyLabel),
-                value: policy,
-                action: HitAction::SettingsToggleClosePolicy,
-            },
+
+    let note_y = area.bottom().saturating_sub(1);
+    let used_end = y + (vis.min(row_count) as u16) * step;
+    if note_y >= used_end && note_y < area.bottom() {
+        put_text(
             buf,
-            hits,
+            area.left(),
+            note_y,
+            area.right(),
+            &truncate_width(
+                text(state.lang, Key::SettingsSavedRestartHint),
+                area.width as usize,
+            ),
+            Style::default().fg(theme.muted).bg(theme.mantle),
         );
     }
 }
@@ -505,11 +470,52 @@ fn render_tools(
         );
         return;
     }
-    for (y, (idx, tool)) in (area.top()..).zip(cfg.tools.iter().enumerate()) {
-        if y >= area.bottom() {
+
+    let sel = cfg.selected.min(cfg.tools.len() - 1);
+    let detail_text = match cfg.tools.get(sel).map(|r| &r.probe) {
+        Some(ProbeStatus::Failed(err)) => Some((
+            format!("{} · {err}", text(state.lang, Key::SettingsProbeFailed)),
+            theme.err,
+        )),
+        Some(ProbeStatus::Ok {
+            server,
+            model_count,
+        }) => Some((
+            format!(
+                "{} · {server} · {}",
+                text(state.lang, Key::SettingsProbeOk),
+                fmt1(
+                    state.lang,
+                    Key::SettingsProbeModels,
+                    &model_count.to_string()
+                )
+            ),
+            theme.ok,
+        )),
+        _ => None,
+    };
+    let detail_h = u16::from(detail_text.is_some() && area.height >= 3);
+    let list_bottom = area.bottom().saturating_sub(detail_h);
+    let vis = list_bottom.saturating_sub(area.top()) as usize;
+    let start = if vis > 0 && sel >= vis {
+        (sel + 1 - vis).min(cfg.tools.len().saturating_sub(vis))
+    } else {
+        0
+    };
+
+    for (offset, (idx, tool)) in cfg
+        .tools
+        .iter()
+        .enumerate()
+        .skip(start)
+        .take(vis)
+        .enumerate()
+    {
+        let y = area.top() + offset as u16;
+        if y >= list_bottom {
             break;
         }
-        let selected = cfg.selected == idx;
+        let selected = sel == idx;
         let bg = if selected {
             theme.row_active
         } else {
@@ -582,6 +588,32 @@ fn render_tools(
             );
         }
     }
+
+    if detail_h == 1
+        && let Some((msg, color)) = detail_text
+    {
+        put_text(
+            buf,
+            area.left(),
+            list_bottom,
+            area.right(),
+            &truncate_width(&msg, area.width as usize),
+            Style::default().fg(color).bg(theme.mantle),
+        );
+    }
+}
+
+enum RoutingLine {
+    Header {
+        p_idx: usize,
+        text: String,
+    },
+    Candidate {
+        p_idx: usize,
+        c_idx: usize,
+        text: String,
+    },
+    Gap,
 }
 
 fn render_routing(
@@ -604,12 +636,10 @@ fn render_routing(
         );
         return;
     }
-    let mut y = area.top();
+
+    let mut lines = Vec::new();
+    let mut focus_idx = 0usize;
     for (p_idx, name) in keys.iter().enumerate() {
-        if y >= area.bottom() {
-            break;
-        }
-        let is_active_profile = p_idx == cfg.routing_profile_idx;
         let desc = cfg
             .profile_descriptions
             .get(name)
@@ -620,41 +650,80 @@ fn render_routing(
         } else {
             format!("{name}  {desc}")
         };
-        put_text(
-            buf,
-            area.left(),
-            y,
-            area.right(),
-            &truncate_width(&heading, area.width as usize),
-            Style::default()
-                .fg(if is_active_profile {
-                    theme.heading
-                } else {
-                    theme.muted
-                })
-                .bg(theme.mantle)
-                .add_modifier(Modifier::BOLD),
-        );
-        y += 1;
+        if p_idx == cfg.routing_profile_idx && cfg.routing_candidate_idx == 0 {
+            focus_idx = lines.len();
+        }
+        lines.push(RoutingLine::Header {
+            p_idx,
+            text: heading,
+        });
         if let Some(chain) = cfg.profiles.get(name) {
             for (c_idx, cand) in chain.iter().enumerate() {
-                if y >= area.bottom() {
-                    break;
+                let model = cand
+                    .model
+                    .as_deref()
+                    .unwrap_or_else(|| text(state.lang, Key::ModelDefaultLabel));
+                let label = format!("  {}. {} · {model}", c_idx + 1, cand.engine);
+                if p_idx == cfg.routing_profile_idx && c_idx == cfg.routing_candidate_idx {
+                    focus_idx = lines.len();
                 }
-                let is_sel = is_active_profile && c_idx == cfg.routing_candidate_idx;
+                lines.push(RoutingLine::Candidate {
+                    p_idx,
+                    c_idx,
+                    text: label,
+                });
+            }
+        }
+        lines.push(RoutingLine::Gap);
+    }
+
+    let vis = area.height as usize;
+    let start = if vis > 0 && focus_idx >= vis {
+        (focus_idx + 1 - vis).min(lines.len().saturating_sub(vis))
+    } else {
+        0
+    };
+
+    for (offset, item) in lines.iter().skip(start).take(vis).enumerate() {
+        let y = area.top() + offset as u16;
+        if y >= area.bottom() {
+            break;
+        }
+        match item {
+            RoutingLine::Gap => {}
+            RoutingLine::Header { p_idx, text: head } => {
+                let is_active_profile = *p_idx == cfg.routing_profile_idx;
+                put_text(
+                    buf,
+                    area.left(),
+                    y,
+                    area.right(),
+                    &truncate_width(head, area.width as usize),
+                    Style::default()
+                        .fg(if is_active_profile {
+                            theme.heading
+                        } else {
+                            theme.muted
+                        })
+                        .bg(theme.mantle)
+                        .add_modifier(Modifier::BOLD),
+                );
+            }
+            RoutingLine::Candidate {
+                p_idx,
+                c_idx,
+                text: label,
+            } => {
+                let is_sel =
+                    *p_idx == cfg.routing_profile_idx && *c_idx == cfg.routing_candidate_idx;
                 let bg = if is_sel {
                     theme.row_active
                 } else {
                     theme.mantle
                 };
                 fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
-                let model = cand
-                    .model
-                    .as_deref()
-                    .unwrap_or_else(|| text(state.lang, Key::ModelDefaultLabel));
-                let label = format!("  {}. {} · {model}", c_idx + 1, cand.engine);
                 let btn = text(state.lang, Key::SettingsPromoteBtn);
-                let bw = if c_idx > 0 {
+                let bw = if *c_idx > 0 {
                     display_width(btn) as u16 + 1
                 } else {
                     0
@@ -664,16 +733,23 @@ fn render_routing(
                     area.left(),
                     y,
                     area.right().saturating_sub(bw),
-                    &truncate_width(&label, area.width.saturating_sub(bw) as usize),
+                    &truncate_width(label, area.width.saturating_sub(bw) as usize),
                     Style::default()
-                        .fg(if c_idx == 0 {
+                        .fg(if *c_idx == 0 {
                             theme.ok
                         } else {
                             theme.fg_secondary
                         })
                         .bg(bg),
                 );
-                if c_idx > 0 {
+                hits.push(
+                    Rect::new(area.left(), y, area.width.saturating_sub(bw), 1),
+                    HitAction::SettingsSelectCandidate {
+                        profile_idx: *p_idx,
+                        candidate_idx: *c_idx,
+                    },
+                );
+                if *c_idx > 0 {
                     let bx = area.right().saturating_sub(bw);
                     let end = put_text(
                         buf,
@@ -686,14 +762,12 @@ fn render_routing(
                     hits.push(
                         Rect::new(bx, y, end.saturating_sub(bx), 1),
                         HitAction::SettingsPromoteProfile {
-                            profile_idx: p_idx,
-                            candidate_idx: c_idx,
+                            profile_idx: *p_idx,
+                            candidate_idx: *c_idx,
                         },
                     );
                 }
-                y += 1;
             }
         }
-        y = y.saturating_add(1);
     }
 }
