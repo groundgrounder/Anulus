@@ -430,7 +430,7 @@ fn render_host_sync(
     y = super::render_host_sync_federation(state, area, y, buf, hits);
     let note_y = area.bottom().saturating_sub(1);
     if note_y >= y && note_y < area.bottom() {
-        let hint = if state.is_remote_host {
+        let hint = if state.is_remote_peer {
             Key::SettingsSavedRestartHint
         } else {
             Key::SettingsHostSyncHint

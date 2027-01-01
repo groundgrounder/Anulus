@@ -105,7 +105,7 @@ pub fn open_settings(sync: &HostSync, state: &mut AppState, tab: SettingsTab) {
         }
     };
     state.last_pairing = None;
-    state.paired_clients = if state.is_remote_host {
+    state.paired_clients = if state.is_remote_peer {
         Vec::new()
     } else {
         super::input_settings::resolve_settings_data_dir(state)

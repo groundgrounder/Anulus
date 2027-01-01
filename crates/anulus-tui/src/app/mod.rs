@@ -114,6 +114,7 @@ fn build_initial_state(
     app_state.config_dir = options.config_dir.clone();
     app_state.config_path = options.config_path.clone();
     app_state.home_dir = options.home_dir.clone();
+    app_state.is_remote_peer = host.is_remote_peer();
     app_state.remote_peer_id = options
         .peer_id
         .clone()

@@ -393,10 +393,10 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
             KeyCode::Char('l') | KeyCode::Char(' ') if plain => {
                 adjust_host_row(sync, state, true);
             }
-            KeyCode::Char('p' | 'P') if plain && !state.is_remote_host => {
+            KeyCode::Char('p' | 'P') if plain && !state.is_remote_peer => {
                 pair_new_client(state);
             }
-            KeyCode::Char('x' | 'd') if plain && !state.is_remote_host => {
+            KeyCode::Char('x' | 'd') if plain && !state.is_remote_peer => {
                 let target = state
                     .paired_clients
                     .iter()
@@ -671,7 +671,7 @@ pub(super) fn resolve_settings_data_dir(state: &AppState) -> Option<std::path::P
 }
 
 pub fn pair_new_client(state: &mut AppState) {
-    if state.is_remote_host {
+    if state.is_remote_peer {
         return;
     }
     let (Some(cfg_path), Some(data_dir)) =
@@ -702,7 +702,7 @@ pub fn pair_new_client(state: &mut AppState) {
 }
 
 pub fn revoke_client(state: &mut AppState, client_id: String) {
-    if state.is_remote_host {
+    if state.is_remote_peer {
         return;
     }
     let Some(data_dir) = resolve_settings_data_dir(state) else {

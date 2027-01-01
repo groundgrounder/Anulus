@@ -664,6 +664,7 @@ token_file = "daemon/peer-tokens/node.token"
     state.config_path = Some(peer_cfg_path.clone());
     state.home_dir = Some(env.home_dir.clone());
     state.data_dir = Some(env.data_dir.clone());
+    state.is_remote_peer = true;
     state.remote_peer_id = Some("nixos".into());
     state.inspector.configure_remote_host(peer_host.clone());
     sync.bootstrap(&mut state);
@@ -784,6 +785,22 @@ token_file = "daemon/peer-tokens/node.token"
         "remote mode must hide local Pair Client button:\n{srendered}"
     );
 
+    // Remote peer shortcuts must not pair or revoke local clients.
+    state.paired_clients = anulus_core::daemon::list_paired_clients(&env.data_dir).unwrap();
+    assert_eq!(state.paired_clients.len(), 1);
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+    );
+    assert!(state.last_pairing.is_none());
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    );
+    assert!(!state.paired_clients[0].revoked);
+
     drop(sync);
     drop(peer_host);
     drop(local_client);
@@ -894,6 +911,77 @@ fn local_host_sync_pairs_and_revokes_clients_without_persisting_plaintext_token(
     );
     assert!(state.overlay.is_none());
     assert!(state.last_pairing.is_none());
+
+    stop_daemon(&env.config_path, &env.data_dir, Duration::from_secs(5)).unwrap();
+    if let Some(handle) = env.daemon_thread.take() {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn local_shared_daemon_host_sync_pairs_and_revokes_clients() {
+    use anulus_tui::app::{overlays::SettingsTab, settings_actions};
+
+    let mut env = SharedFixture::new();
+    let cfg_raw = fs::read_to_string(&env.config_path)
+        .unwrap()
+        .replace("[host]\n", "[host]\nid = \"tui-local-node\"\n")
+        + "\n[host.network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n";
+    fs::write(&env.config_path, cfg_raw).unwrap();
+    env.start_daemon();
+
+    let host = env.attach();
+    assert!(host.is_remote());
+    assert!(!host.is_remote_peer());
+    let is_remote_peer = host.is_remote_peer();
+    let mut sync = HostSync::new(host, None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        true,
+        None,
+        None,
+    );
+    state.is_remote_peer = is_remote_peer;
+    state.config_path = Some(env.config_path.clone());
+    state.home_dir = Some(env.home_dir.clone());
+    state.data_dir = Some(env.data_dir.clone());
+
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::HostSync);
+    let mut buf = Buffer::empty(Rect::new(0, 0, 120, 32));
+    ui::render(&state, &mut buf);
+    let plain = render_buffer_plain(&buf);
+    assert!(
+        plain.contains("Paired Clients"),
+        "shared daemon HostSync should show Paired Clients:\n{plain}"
+    );
+    assert!(
+        plain.contains("Pair Client"),
+        "shared daemon HostSync should show Pair Client button:\n{plain}"
+    );
+
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+    );
+    let bundle = state
+        .last_pairing
+        .clone()
+        .expect("pairing bundle must be generated");
+    assert_eq!(state.paired_clients.len(), 1);
+    let clients_raw = fs::read_to_string(env.data_dir.join("daemon/clients.json")).unwrap();
+    assert!(!clients_raw.contains(&bundle.token));
+    assert!(!format!("{bundle:?}").contains(&bundle.token));
+
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    );
+    assert!(state.last_pairing.is_none());
+    assert!(state.paired_clients[0].revoked);
 
     stop_daemon(&env.config_path, &env.data_dir, Duration::from_secs(5)).unwrap();
     if let Some(handle) = env.daemon_thread.take() {

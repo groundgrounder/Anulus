@@ -211,7 +211,7 @@ pub(super) fn render_host_sync_federation(
             y += 1;
         }
     }
-    if !state.is_remote_host && y + 1 < area.bottom() {
+    if !state.is_remote_peer && y + 1 < area.bottom() {
         y += 1;
         let sec = text(state.lang, Key::SettingsPairedClientsSection);
         let btn = text(state.lang, Key::SettingsPairClientBtn);
