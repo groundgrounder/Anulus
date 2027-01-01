@@ -59,13 +59,14 @@ pub enum Tool {
     AnulusReportOutcome,
     AnulusStatus,
     AnulusAckReceipt,
+    AnulusOpenSession,
 }
 
 pub fn check_permission(role: Role, tool: Tool) -> Result<(), GuardrailError> {
     use Tool::*;
     let allowed = match role {
-        Role::L1 => matches!(tool, AnulusStatus),
-        Role::L2Interactive => !matches!(tool, AnulusReportOutcome),
+        Role::L1 => matches!(tool, AnulusStatus | AnulusOpenSession),
+        Role::L2Interactive => !matches!(tool, AnulusReportOutcome | AnulusOpenSession),
         Role::L2Handoff => matches!(
             tool,
             AnulusDispatch | AnulusReply | AnulusRecordEvent | AnulusReportOutcome | AnulusStatus

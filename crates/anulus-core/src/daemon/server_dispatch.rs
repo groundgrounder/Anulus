@@ -14,11 +14,28 @@ pub(super) fn dispatch_request(shared: &SharedDaemon, request: RpcRequest) -> Rp
         error: WireError::from(&error),
     };
     let result = match request {
+        RpcRequest::Hello => host
+            .local_hello(shared.tls_enabled())
+            .map(|value| RpcResponse::Hello { value }),
         RpcRequest::Status => {
             return RpcResponse::Status {
                 value: shared.status(),
             };
         }
+        RpcRequest::ListSessionDir {
+            session_id,
+            rel_path,
+            max_entries,
+        } => host
+            .list_session_dir(&session_id, &rel_path, max_entries)
+            .map(|value| RpcResponse::RemoteDir { value }),
+        RpcRequest::ReadSessionFile {
+            session_id,
+            rel_path,
+            max_bytes,
+        } => host
+            .read_session_file(&session_id, &rel_path, max_bytes)
+            .map(|value| RpcResponse::RemoteFile { value }),
         RpcRequest::Unsubscribe { sub_id } => {
             if let Some(sub) = shared.inner.lock().unwrap().subscriptions.remove(&sub_id) {
                 sub.close();

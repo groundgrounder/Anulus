@@ -23,6 +23,12 @@ pub struct EndpointInfo {
     pub pid: u32,
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_sha256: Option<String>,
 }
 
 impl std::fmt::Debug for EndpointInfo {
@@ -35,6 +41,9 @@ impl std::fmt::Debug for EndpointInfo {
             .field("pid", &self.pid)
             .field("config_path", &self.config_path)
             .field("data_dir", &self.data_dir)
+            .field("host_id", &self.host_id)
+            .field("tls_listen_addr", &self.tls_listen_addr)
+            .field("tls_cert_sha256", &self.tls_cert_sha256)
             .finish()
     }
 }
@@ -49,6 +58,25 @@ pub struct DaemonStatus {
     pub socket_path: Option<PathBuf>,
     pub config_path: PathBuf,
     pub data_dir: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_listen_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_cert_sha256: Option<String>,
+}
+
+/// Capability handshake payload returned by `RpcRequest::Hello`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct HostHello {
+    pub protocol_version: u32,
+    pub app_version: String,
+    pub host_id: String,
+    pub os: String,
+    pub arch: String,
+    pub capabilities: Vec<String>,
+    pub workspaces: Vec<String>,
+    pub repos: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

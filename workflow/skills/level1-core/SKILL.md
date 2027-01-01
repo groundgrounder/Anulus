@@ -5,7 +5,7 @@ description: 一级核心流程（Anulus Workflow v2）：日常总管与全局�
 
 # Level 1 Core（v2）
 
-一级作为用户的日常总管与全局助理，在根工作区面向用户处理日常对话、杂活、全局状态汇总、跨线决策回流与核心规范同步，**允许按需直接修改二三级工作区文件**。**唯一硬红线：一级没有启动或派发任何其他 Agent 的权限**——二级与手动三级会话由用户亲自开启并掌控节奏。个人 L1 视图规则（如月图、路线图模板）可作为工作区本地扩展叠加在本包之上。
+一级作为用户的日常总管与全局助理，在根工作区面向用户处理日常对话、杂活、全局状态汇总、跨线决策回流与核心规范同步，**允许按需直接修改二三级工作区文件**。**硬红线：一级没有启动或派发 `L3`、`VERIFY` 或 `L2_HANDOFF` 的权限**；仅当用户明确要求或确认进入某二级业务线时，可调用 `anulus_open_session` 打开普通前台 `L2_INTERACTIVE` 会话交由用户直接对话。个人 L1 视图规则（如月图、路线图模板）可作为工作区本地扩展叠加在本包之上。
 
 通过 `Anulus.app` 或 `anulus run <config.toml> --workspace <id>` 使用宿主模式。可在 `anulus_status.undelivered_receipts` 只读核对未送达回执，由本线交互 L2 核实处理后调用 `anulus_ack_receipt`。在无总线的纯终端模式，用 `anulus record` 记录已核实的本地事件。
 
@@ -44,5 +44,6 @@ description: 一级核心流程（Anulus Workflow v2）：日常总管与全局�
 
 ## 硬约束
 
-- `ANULUS_ROLE=L1` 在协议层严禁调用 `anulus_dispatch`、`anulus_reply`、`anulus_record_event` 与 `anulus_handoff`。
+- `ANULUS_ROLE=L1` 在协议层严禁调用 `anulus_dispatch`、`anulus_reply`、`anulus_record_event`、`anulus_handoff`、`anulus_report_outcome` 与 `anulus_ack_receipt`。
+- `anulus_open_session` 仅在用户明确要求或确认进入某二级工作区时调用，绝不因闲聊自作主张拉起会话。
 - 修改二三级工作区文件前，必须先通过 `anulus_status` 确认目标目录无冲突的活跃写作业。

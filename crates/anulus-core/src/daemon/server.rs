@@ -1,14 +1,15 @@
 //! Shared host daemon server loop, RPC dispatcher, and 0Hz event streamer.
 
 use super::{
-    MAX_UNIX_SOCKET_PATH_BYTES, canonicalize_key_path, daemon_lock_path, endpoint_path,
+    MAX_UNIX_SOCKET_PATH_BYTES, canonicalize_key_path, clients, daemon_lock_path, endpoint_path,
     ensure_daemon_dir, instance_key, open_lock_file,
     protocol::{
         AuthEnvelope, MAX_RPC_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, PROTOCOL_VERSION, RPC_TIMEOUT,
         RpcRequest, RpcResponse, SubscribeFrame, read_frame_buffered, write_frame,
     },
     server_dispatch::dispatch_request,
-    short_socket_root,
+    short_socket_root, tls,
+    transport::{DaemonStream, StreamCanceler},
     wire_types::{DaemonStatus, EndpointInfo, WireError},
     write_endpoint,
 };
@@ -17,11 +18,12 @@ use crate::{
     bus::random_hex,
     orchestrator::{HostError, HostOptions},
 };
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, BufReader, Read},
-    net::Shutdown,
+    net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream},
     os::unix::{
         fs::PermissionsExt,
         net::{UnixListener, UnixStream},
@@ -76,13 +78,19 @@ impl SubscriptionControl {
     }
 }
 
+#[derive(Clone, Copy)]
+enum AuthKind {
+    LocalUnix,
+    Tls,
+}
+
 pub(super) struct DaemonInner {
     pub(super) accepting: bool,
     pub(super) stop_requested: bool,
     next_lease_id: u64,
     next_sub_id: u64,
     active_leases: BTreeMap<u64, String>,
-    lease_streams: BTreeMap<u64, Arc<UnixStream>>,
+    lease_streams: BTreeMap<u64, StreamCanceler>,
     pub(super) subscriptions: BTreeMap<u64, Arc<SubscriptionControl>>,
 }
 
@@ -109,7 +117,7 @@ impl DaemonInner {
         for id in lease_ids {
             self.active_leases.remove(&id);
             if let Some(stream) = self.lease_streams.remove(&id) {
-                let _ = stream.shutdown(Shutdown::Both);
+                stream.cancel();
             }
         }
         self.close_client_subscriptions(client_id);
@@ -145,6 +153,9 @@ pub(super) struct SharedDaemon {
     config_path: PathBuf,
     data_dir: PathBuf,
     socket_path: PathBuf,
+    host_id: String,
+    tls_listen_addr: Option<String>,
+    tls_cert_sha256: Option<String>,
 }
 
 impl SharedDaemon {
@@ -159,6 +170,10 @@ impl SharedDaemon {
             && !self.host.has_retained_abnormal_exits()
     }
 
+    pub(super) fn tls_enabled(&self) -> bool {
+        self.tls_listen_addr.is_some()
+    }
+
     pub(super) fn status(&self) -> DaemonStatus {
         let inner = self.inner.lock().unwrap();
         DaemonStatus {
@@ -170,6 +185,9 @@ impl SharedDaemon {
             socket_path: Some(self.socket_path.clone()),
             config_path: self.config_path.clone(),
             data_dir: self.data_dir.clone(),
+            host_id: Some(self.host_id.clone()),
+            tls_listen_addr: self.tls_listen_addr.clone(),
+            tls_cert_sha256: self.tls_cert_sha256.clone(),
         }
     }
 }
@@ -250,10 +268,38 @@ pub fn serve_daemon(
         Err(fs::TryLockError::Error(error)) => return Err(HostError::operation(error)),
     }
 
+    let host_id = serve_options
+        .config
+        .effective_host_id(&serve_options.options.host)
+        .to_owned();
+    let tls_setup = if serve_options.config.host_network.enabled {
+        let listen_raw = serve_options
+            .config
+            .host_network
+            .listen
+            .as_deref()
+            .ok_or_else(|| HostError::invalid("host.network.listen is required"))?;
+        let listen_addr: SocketAddr = listen_raw
+            .trim()
+            .parse()
+            .map_err(|error| HostError::invalid(format!("host.network.listen: {error}")))?;
+        let identity = tls::load_or_create_server_identity(&dir, &host_id, Some(&listen_addr))
+            .map_err(HostError::operation)?;
+        let cert_sha256 = identity.cert_sha256.clone();
+        let tls_config = tls::build_server_config(identity).map_err(HostError::operation)?;
+        let tcp_listener = TcpListener::bind(listen_addr).map_err(HostError::operation)?;
+        let bound_addr = tcp_listener.local_addr().map_err(HostError::operation)?;
+        Some((tcp_listener, bound_addr, tls_config, cert_sha256))
+    } else {
+        None
+    };
+
     let bound = bind_daemon_socket(&dir, &key).map_err(HostError::operation)?;
     let socket_path = bound.path.clone();
     let token = random_hex::<32>().map_err(HostError::operation)?;
     let ep_path = endpoint_path(&dir, &key);
+    let tls_listen_addr = tls_setup.as_ref().map(|(_, addr, _, _)| addr.to_string());
+    let tls_cert_sha256 = tls_setup.as_ref().map(|(_, _, _, fp)| fp.clone());
     let host = Arc::new(AnulusHost::new(
         serve_options.config,
         serve_options.options,
@@ -266,6 +312,9 @@ pub fn serve_daemon(
         config_path: config_path.clone(),
         data_dir: data_dir.clone(),
         socket_path: socket_path.clone(),
+        host_id: host_id.clone(),
+        tls_listen_addr: tls_listen_addr.clone(),
+        tls_cert_sha256: tls_cert_sha256.clone(),
     });
 
     let stopping = Arc::new(AtomicBool::new(false));
@@ -277,6 +326,20 @@ pub fn serve_daemon(
         .spawn(move || accept_loop(listener, accept_shared, accept_stopping))
         .map_err(HostError::operation)?;
 
+    let tls_wake_addr = tls_setup.as_ref().map(|(_, addr, _, _)| *addr);
+    let tls_accept_handle = if let Some((tcp_listener, _, tls_config, _)) = tls_setup {
+        let tls_stopping = stopping.clone();
+        let tls_shared = shared.clone();
+        Some(
+            thread::Builder::new()
+                .name("anulus-daemon-tls".into())
+                .spawn(move || tls_accept_loop(tcp_listener, tls_config, tls_shared, tls_stopping))
+                .map_err(HostError::operation)?,
+        )
+    } else {
+        None
+    };
+
     let endpoint = EndpointInfo {
         version: PROTOCOL_VERSION,
         socket_path: socket_path.clone(),
@@ -284,11 +347,20 @@ pub fn serve_daemon(
         pid: std::process::id(),
         config_path,
         data_dir,
+        host_id: Some(host_id),
+        tls_listen_addr,
+        tls_cert_sha256,
     };
     if let Err(error) = write_endpoint(&ep_path, &endpoint) {
         stopping.store(true, Ordering::Release);
         let _ = UnixStream::connect(&socket_path);
+        if let Some(addr) = tls_wake_addr {
+            wake_tcp_listener(addr);
+        }
         let _ = accept_handle.join();
+        if let Some(handle) = tls_accept_handle {
+            let _ = handle.join();
+        }
         let _ = fs::remove_file(&socket_path);
         drop(bound.temp_dir);
         drop(host);
@@ -342,21 +414,39 @@ pub fn serve_daemon(
     };
     let _ = fs::remove_file(&ep_path);
     let _ = UnixStream::connect(&socket_path);
+    if let Some(addr) = tls_wake_addr {
+        wake_tcp_listener(addr);
+    }
     host.invalidate_engine_catalog_probes();
     host.request_session_shutdown();
     for sub in subs {
         sub.close();
     }
     for lease in leases {
-        let _ = lease.shutdown(Shutdown::Both);
+        lease.cancel();
     }
     let _ = accept_handle.join();
+    if let Some(handle) = tls_accept_handle {
+        let _ = handle.join();
+    }
     let _ = fs::remove_file(&socket_path);
     drop(bound.temp_dir);
     drop(shared);
     drop(host);
     drop(lock_file);
     Ok(())
+}
+
+fn wake_tcp_listener(addr: SocketAddr) {
+    let connect_ip = match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::from([127, 0, 0, 1]),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+        other => other,
+    };
+    let _ = TcpStream::connect_timeout(
+        &SocketAddr::new(connect_ip, addr.port()),
+        Duration::from_millis(200),
+    );
 }
 
 fn accept_loop(listener: UnixListener, shared: Arc<SharedDaemon>, stopping: Arc<AtomicBool>) {
@@ -387,10 +477,22 @@ fn accept_loop(listener: UnixListener, shared: Arc<SharedDaemon>, stopping: Arc<
         if stream.set_nonblocking(false).is_err() {
             continue;
         }
+        let Ok(cancel_clone) = stream.try_clone() else {
+            let _ = stream.shutdown(Shutdown::Both);
+            continue;
+        };
+        let canceler = StreamCanceler::Unix(cancel_clone);
         let shared = shared.clone();
         if let Ok(worker) = thread::Builder::new()
             .name("anulus-daemon-conn".into())
-            .spawn(move || handle_connection(stream, shared))
+            .spawn(move || {
+                handle_connection(
+                    DaemonStream::Unix(stream),
+                    canceler,
+                    shared,
+                    AuthKind::LocalUnix,
+                )
+            })
         {
             workers.push(worker);
         }
@@ -400,12 +502,79 @@ fn accept_loop(listener: UnixListener, shared: Arc<SharedDaemon>, stopping: Arc<
     }
 }
 
-fn handle_connection(mut stream: UnixStream, shared: Arc<SharedDaemon>) {
-    let peer = match stream.try_clone() {
-        Ok(peer) => peer,
-        Err(_) => return,
-    };
-    let mut reader = BufReader::new(peer);
+fn tls_accept_loop(
+    listener: TcpListener,
+    tls_config: Arc<ServerConfig>,
+    shared: Arc<SharedDaemon>,
+    stopping: Arc<AtomicBool>,
+) {
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+    while !stopping.load(Ordering::Acquire) {
+        for worker in workers.extract_if(.., |worker| worker.is_finished()) {
+            let _ = worker.join();
+        }
+        if workers.len() >= MAX_CONNECTIONS {
+            thread::park_timeout(Duration::from_millis(20));
+            continue;
+        }
+        let mut tcp = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(20));
+                continue;
+            }
+        };
+        if stopping.load(Ordering::Acquire) {
+            let _ = tcp.shutdown(Shutdown::Both);
+            break;
+        }
+        if tcp.set_nonblocking(false).is_err() {
+            continue;
+        }
+        let _ = tcp.set_nodelay(true);
+        let shared = shared.clone();
+        let tls_config = tls_config.clone();
+        if let Ok(worker) = thread::Builder::new()
+            .name("anulus-daemon-tls-conn".into())
+            .spawn(move || {
+                let _ = tcp.set_read_timeout(Some(RPC_TIMEOUT));
+                let _ = tcp.set_write_timeout(Some(RPC_TIMEOUT));
+                let Ok(mut conn) = ServerConnection::new(tls_config) else {
+                    let _ = tcp.shutdown(Shutdown::Both);
+                    return;
+                };
+                if conn.complete_io(&mut tcp).is_err() {
+                    let _ = tcp.shutdown(Shutdown::Both);
+                    return;
+                }
+                let Ok(cancel_clone) = tcp.try_clone() else {
+                    let _ = tcp.shutdown(Shutdown::Both);
+                    return;
+                };
+                let canceler = StreamCanceler::Tcp(cancel_clone);
+                let stream = DaemonStream::TlsServer(Box::new(StreamOwned::new(conn, tcp)));
+                handle_connection(stream, canceler, shared, AuthKind::Tls);
+            })
+        {
+            workers.push(worker);
+        }
+    }
+    for worker in workers {
+        let _ = worker.join();
+    }
+}
+
+fn handle_connection(
+    stream: DaemonStream,
+    canceler: StreamCanceler,
+    shared: Arc<SharedDaemon>,
+    auth_kind: AuthKind,
+) {
+    let mut reader = BufReader::new(stream);
     let envelope = match read_frame_buffered::<AuthEnvelope>(
         &mut reader,
         MAX_RPC_FRAME_BYTES,
@@ -413,11 +582,17 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<SharedDaemon>) {
     ) {
         Ok(Some(envelope)) => envelope,
         _ => {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = reader.into_inner().shutdown(Shutdown::Both);
             return;
         }
     };
-    if !shared.verify_token(&envelope.token) {
+    let authenticated = match auth_kind {
+        AuthKind::LocalUnix => shared.verify_token(&envelope.token),
+        // TLS connections only accept revocable paired client tokens, never the local Unix token.
+        AuthKind::Tls => clients::verify_client_token(&shared.data_dir, &envelope.token).is_some(),
+    };
+    if !authenticated {
+        let mut stream = reader.into_inner();
         match envelope.request {
             RpcRequest::SubscribeSessionEvents { .. } => {
                 let _ = write_frame(
@@ -443,12 +618,13 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<SharedDaemon>) {
     }
 
     match envelope.request {
-        RpcRequest::Lease { client_id } => handle_lease(stream, reader, shared, client_id),
+        RpcRequest::Lease { client_id } => handle_lease(reader, canceler, shared, client_id),
         RpcRequest::SubscribeSessionEvents {
             session_id,
             client_id,
-        } => handle_subscription(stream, shared, session_id, client_id),
+        } => handle_subscription(reader.into_inner(), shared, session_id, client_id),
         request => {
+            let mut stream = reader.into_inner();
             let response = dispatch_request(&shared, request);
             let _ = write_frame(&mut stream, &response, MAX_RPC_FRAME_BYTES, RPC_TIMEOUT);
             let _ = stream.shutdown(Shutdown::Both);
@@ -457,19 +633,16 @@ fn handle_connection(mut stream: UnixStream, shared: Arc<SharedDaemon>) {
 }
 
 fn handle_lease(
-    mut stream: UnixStream,
-    mut reader: BufReader<UnixStream>,
+    mut reader: BufReader<DaemonStream>,
+    canceler: StreamCanceler,
     shared: Arc<SharedDaemon>,
     client_id: String,
 ) {
-    let lease_stream = match stream.try_clone() {
-        Ok(clone) => Arc::new(clone),
-        Err(_) => return,
-    };
     let lease_id = {
         let mut inner = shared.inner.lock().unwrap();
         if !inner.accepting || inner.stop_requested {
             drop(inner);
+            let mut stream = reader.into_inner();
             let _ = write_frame(
                 &mut stream,
                 &RpcResponse::Error {
@@ -486,12 +659,12 @@ fn handle_lease(
         let id = inner.next_lease_id;
         inner.next_lease_id = inner.next_lease_id.saturating_add(1);
         inner.active_leases.insert(id, client_id.clone());
-        inner.lease_streams.insert(id, lease_stream);
+        inner.lease_streams.insert(id, canceler);
         shared.cv.notify_all();
         id
     };
     if write_frame(
-        &mut stream,
+        reader.get_mut(),
         &RpcResponse::Unit,
         MAX_RPC_FRAME_BYTES,
         RPC_TIMEOUT,
@@ -514,11 +687,11 @@ fn handle_lease(
         inner.close_client_subscriptions(&client_id);
         shared.cv.notify_all();
     }
-    let _ = stream.shutdown(Shutdown::Both);
+    let _ = reader.into_inner().shutdown(Shutdown::Both);
 }
 
 fn handle_subscription(
-    mut stream: UnixStream,
+    mut stream: DaemonStream,
     shared: Arc<SharedDaemon>,
     session_id: String,
     client_id: Option<String>,

@@ -1,13 +1,14 @@
 //! Remote client for the single-instance shared host daemon.
 
 use super::{
-    autostart_lock_path, canonicalize_key_path, cleanup_stale_endpoint_if_unlocked, connect_socket,
+    autostart_lock_path, canonicalize_key_path, cleanup_stale_endpoint_if_unlocked,
     daemon_lock_path, endpoint_path, ensure_daemon_dir, instance_key, open_lock_file,
     protocol::{
         AuthEnvelope, MAX_RPC_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, RPC_TIMEOUT, RpcRequest,
         RpcResponse, SubscribeFrame, read_frame_buffered, write_frame,
     },
-    read_endpoint, rpc_call,
+    read_endpoint, rpc_call_transport,
+    transport::{DaemonTransport, StreamCanceler},
     wire_types::EndpointInfo,
 };
 use crate::{
@@ -27,8 +28,7 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::{BufReader, Read},
-    net::Shutdown,
-    os::unix::{net::UnixStream, process::CommandExt},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -69,23 +69,128 @@ impl SpawnedDaemon {
 
 struct ActiveSubscription {
     sub_id: u64,
-    stream: Arc<UnixStream>,
+    canceler: StreamCanceler,
     closed: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
 }
 
-/// Transparent client handle connected to a local shared host daemon.
+struct ActiveLease {
+    _stream: BufReader<super::transport::DaemonStream>,
+    canceler: StreamCanceler,
+}
+
+/// Transparent client handle connected to a local or remote shared host daemon.
 pub struct DaemonClient {
-    endpoint: EndpointInfo,
+    transport: DaemonTransport,
+    daemon_pid: u32,
     client_id: String,
     pub(super) home_dir: PathBuf,
-    lease_stream: Mutex<Option<UnixStream>>,
+    lease: Mutex<Option<ActiveLease>>,
     subscriptions: Arc<Mutex<Vec<ActiveSubscription>>>,
     pub(super) auto_stop_on_close: AtomicBool,
     detached: AtomicBool,
     cached_bus_address: Mutex<String>,
-    pub(super) stopping: Arc<AtomicBool>,
-    pub(super) shutdown_requested: Arc<AtomicBool>,
+    pub(crate) stopping: Arc<AtomicBool>,
+    pub(crate) shutdown_requested: Arc<AtomicBool>,
+}
+
+/// Ensure a local shared daemon is running for `(config_path, options.data_dir)` and return its
+/// endpoint without holding a client lease.
+pub(crate) fn ensure_running_endpoint(
+    config_path: &Path,
+    home_dir: &Path,
+    _config: &Config,
+    options: &HostOptions,
+) -> Result<EndpointInfo, HostError> {
+    let data_dir_raw = options
+        .data_dir
+        .as_deref()
+        .ok_or_else(|| HostError::invalid("shared daemon requires data_dir"))?;
+    // Keep the logical symlink path for `anulus daemon serve` so relative workspace
+    // entries resolve against the same parent directory as `--standalone`.
+    let logical_config_path = normalize_lexical_absolute(config_path)
+        .map_err(|error| HostError::invalid(format!("config path: {error}")))?;
+    let home_dir = normalize_lexical_absolute(home_dir)
+        .map_err(|error| HostError::invalid(format!("home directory: {error}")))?;
+    let data_dir = canonicalize_key_path(data_dir_raw)
+        .map_err(|error| HostError::invalid(format!("data directory: {error}")))?;
+    let dir = ensure_daemon_dir(&data_dir).map_err(HostError::operation)?;
+    let key = instance_key(&logical_config_path, &data_dir).map_err(HostError::operation)?;
+    let ep_path = endpoint_path(&dir, &key);
+    let daemon_lock = daemon_lock_path(&dir, &key);
+    let autostart_lock =
+        open_lock_file(&autostart_lock_path(&dir, &key)).map_err(HostError::operation)?;
+    autostart_lock.lock().map_err(HostError::operation)?;
+
+    let deadline = Instant::now() + AUTOSTART_WAIT_TIMEOUT;
+    let mut child: Option<SpawnedDaemon> = None;
+
+    let endpoint = loop {
+        if let Ok(Some(endpoint)) = read_endpoint(&ep_path)
+            && !cleanup_stale_endpoint_if_unlocked(
+                &ep_path,
+                &daemon_lock,
+                Some(&endpoint.socket_path),
+            )
+        {
+            let transport =
+                DaemonTransport::unix(endpoint.socket_path.clone(), endpoint.token.clone());
+            if matches!(
+                rpc_call_transport(&transport, RpcRequest::Status, RPC_TIMEOUT),
+                Ok(RpcResponse::Status { .. })
+            ) {
+                break endpoint;
+            }
+        }
+        if let Some(spawned) = child.as_mut() {
+            if let Some(status) = spawned.child.try_wait().map_err(HostError::operation)? {
+                if let Ok(Some(endpoint)) = read_endpoint(&ep_path)
+                    && !cleanup_stale_endpoint_if_unlocked(
+                        &ep_path,
+                        &daemon_lock,
+                        Some(&endpoint.socket_path),
+                    )
+                {
+                    let transport =
+                        DaemonTransport::unix(endpoint.socket_path.clone(), endpoint.token.clone());
+                    if matches!(
+                        rpc_call_transport(&transport, RpcRequest::Status, RPC_TIMEOUT),
+                        Ok(RpcResponse::Status { .. })
+                    ) {
+                        break endpoint;
+                    }
+                }
+                let stderr_text = spawned.captured_stderr();
+                if stderr_text.is_empty() {
+                    return Err(HostError::operation(format!(
+                        "shared daemon exited before ready ({status})"
+                    )));
+                }
+                return Err(HostError::operation(format!(
+                    "shared daemon exited before ready ({status}): {stderr_text}"
+                )));
+            }
+        } else if cleanup_stale_endpoint_if_unlocked(&ep_path, &daemon_lock, None) {
+            child = Some(
+                spawn_daemon_process(&logical_config_path, &data_dir, &home_dir, options)
+                    .map_err(HostError::operation)?,
+            );
+        }
+        if Instant::now() >= deadline {
+            if let Some(spawned) = child.take() {
+                spawned.reap_in_background();
+            }
+            return Err(HostError::operation(
+                "timed out waiting for shared daemon to become ready",
+            ));
+        }
+        thread::sleep(AUTOSTART_POLL_DELAY);
+    };
+    if let Some(spawned) = child.take() {
+        spawned.reap_in_background();
+    }
+    drop(autostart_lock);
+    Ok(endpoint)
 }
 
 impl DaemonClient {
@@ -124,16 +229,19 @@ impl DaemonClient {
         let deadline = Instant::now() + AUTOSTART_WAIT_TIMEOUT;
         let mut child: Option<SpawnedDaemon> = None;
 
-        let (endpoint, lease_stream) = loop {
+        let (endpoint, transport, lease) = loop {
             if let Ok(Some(endpoint)) = read_endpoint(&ep_path)
                 && !cleanup_stale_endpoint_if_unlocked(
                     &ep_path,
                     &daemon_lock,
                     Some(&endpoint.socket_path),
                 )
-                && let Ok(stream) = open_lease(&endpoint, &client_id)
             {
-                break (endpoint, stream);
+                let transport =
+                    DaemonTransport::unix(endpoint.socket_path.clone(), endpoint.token.clone());
+                if let Ok(lease) = open_lease(&transport, &client_id) {
+                    break (endpoint, transport, lease);
+                }
             }
             if let Some(spawned) = child.as_mut() {
                 if let Some(status) = spawned.child.try_wait().map_err(HostError::operation)? {
@@ -144,9 +252,14 @@ impl DaemonClient {
                             &daemon_lock,
                             Some(&endpoint.socket_path),
                         )
-                        && let Ok(stream) = open_lease(&endpoint, &client_id)
                     {
-                        break (endpoint, stream);
+                        let transport = DaemonTransport::unix(
+                            endpoint.socket_path.clone(),
+                            endpoint.token.clone(),
+                        );
+                        if let Ok(lease) = open_lease(&transport, &client_id) {
+                            break (endpoint, transport, lease);
+                        }
                     }
                     let stderr_text = spawned.captured_stderr();
                     if stderr_text.is_empty() {
@@ -179,15 +292,17 @@ impl DaemonClient {
         }
         drop(autostart_lock);
 
-        let bus_address = match rpc_call(&endpoint, RpcRequest::BusAddress, RPC_TIMEOUT) {
+        let bus_address = match rpc_call_transport(&transport, RpcRequest::BusAddress, RPC_TIMEOUT)
+        {
             Ok(RpcResponse::String { value }) => value,
             _ => String::new(),
         };
         let client = Arc::new(Self {
-            endpoint,
+            transport,
+            daemon_pid: endpoint.pid,
             client_id,
             home_dir,
-            lease_stream: Mutex::new(Some(lease_stream)),
+            lease: Mutex::new(Some(lease)),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
             auto_stop_on_close: AtomicBool::new(auto_stop_on_close),
             detached: AtomicBool::new(false),
@@ -211,13 +326,74 @@ impl DaemonClient {
         Ok(client)
     }
 
+    /// Connect to a configured remote peer without acquiring a long-lived lease.
+    pub fn connect_peer(
+        peer_id: &str,
+        config: &Config,
+        data_dir: Option<&Path>,
+    ) -> Result<Arc<Self>, HostError> {
+        let transport = DaemonTransport::from_peer(peer_id, config, data_dir)?;
+        Self::connect_transport(transport, config.home_dir().to_path_buf(), false)
+    }
+
+    /// Attach to a configured remote peer with a live lease and verified `Hello` handshake.
+    pub fn attach_peer(
+        peer_id: &str,
+        config: &Config,
+        data_dir: Option<&Path>,
+    ) -> Result<Arc<Self>, HostError> {
+        let transport = DaemonTransport::from_peer(peer_id, config, data_dir)?;
+        Self::connect_transport(transport, config.home_dir().to_path_buf(), true)
+    }
+
+    /// Attach directly via an explicit `DaemonTransport` (for tests or custom bridge wrappers).
+    pub fn attach_transport(
+        transport: DaemonTransport,
+        home_dir: PathBuf,
+        with_lease: bool,
+    ) -> Result<Arc<Self>, HostError> {
+        Self::connect_transport(transport, home_dir, with_lease)
+    }
+
+    fn connect_transport(
+        transport: DaemonTransport,
+        home_dir: PathBuf,
+        with_lease: bool,
+    ) -> Result<Arc<Self>, HostError> {
+        let client_id = random_hex::<16>().map_err(HostError::operation)?;
+        let lease = if with_lease {
+            Some(open_lease(&transport, &client_id)?)
+        } else {
+            None
+        };
+        let client = Arc::new(Self {
+            transport,
+            daemon_pid: 0,
+            client_id,
+            home_dir,
+            lease: Mutex::new(lease),
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            auto_stop_on_close: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            cached_bus_address: Mutex::new(String::new()),
+            stopping: Arc::new(AtomicBool::new(false)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
+        });
+        // Verify connectivity, TLS fingerprint pin, and token auth immediately via Hello.
+        if let Err(error) = client.hello() {
+            client.detach();
+            return Err(error);
+        }
+        Ok(client)
+    }
+
     pub fn daemon_pid(&self) -> u32 {
-        self.endpoint.pid
+        self.daemon_pid
     }
 
     pub fn bus_address(&self) -> String {
         if let Ok(RpcResponse::String { value }) =
-            rpc_call(&self.endpoint, RpcRequest::BusAddress, RPC_TIMEOUT)
+            rpc_call_transport(&self.transport, RpcRequest::BusAddress, RPC_TIMEOUT)
         {
             *self.cached_bus_address.lock().unwrap() = value.clone();
             return value;
@@ -239,9 +415,9 @@ impl DaemonClient {
         };
         for mut sub in subs {
             sub.closed.store(true, Ordering::Release);
-            let _ = sub.stream.shutdown(Shutdown::Both);
-            let _ = rpc_call(
-                &self.endpoint,
+            sub.canceler.cancel();
+            let _ = rpc_call_transport(
+                &self.transport,
                 RpcRequest::Unsubscribe { sub_id: sub.sub_id },
                 Duration::from_secs(2),
             );
@@ -249,13 +425,13 @@ impl DaemonClient {
                 let _ = reader.join();
             }
         }
-        if let Some(stream) = self.lease_stream.lock().unwrap().take() {
-            let _ = stream.shutdown(Shutdown::Both);
-            drop(stream);
+        if let Some(lease) = self.lease.lock().unwrap().take() {
+            lease.canceler.cancel();
+            drop(lease);
         }
         if self.auto_stop_on_close.load(Ordering::Acquire) {
-            let _ = rpc_call(
-                &self.endpoint,
+            let _ = rpc_call_transport(
+                &self.transport,
                 RpcRequest::ShutdownIfIdle {
                     releasing_client_id: Some(self.client_id.clone()),
                 },
@@ -280,7 +456,7 @@ impl DaemonClient {
         request: RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, HostError> {
-        let response = rpc_call(&self.endpoint, request, timeout)?;
+        let response = rpc_call_transport(&self.transport, request, timeout)?;
         if let RpcResponse::Error { error } = response {
             return Err(error.into());
         }
@@ -547,9 +723,9 @@ impl DaemonClient {
         if self.detached.load(Ordering::Acquire) {
             return None;
         }
-        let mut stream = connect_socket(&self.endpoint.socket_path).ok()?;
+        let (mut stream, canceler) = self.transport.connect().ok()?;
         let envelope = AuthEnvelope {
-            token: self.endpoint.token.clone(),
+            token: self.transport.token().to_owned(),
             request: RpcRequest::SubscribeSessionEvents {
                 session_id: session_id.to_owned(),
                 client_id: Some(self.client_id.clone()),
@@ -570,11 +746,10 @@ impl DaemonClient {
             }
             SubscribeFrame::Event { .. } => return None,
         };
-        let handle_stream = Arc::new(reader.get_ref().try_clone().ok()?);
         let closed = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let thread_closed = closed.clone();
-        let endpoint = self.endpoint.clone();
+        let transport = self.transport.clone();
         let registry = self.subscriptions.clone();
         let reader_handle = thread::Builder::new()
             .name("anulus-daemon-sub".into())
@@ -608,8 +783,8 @@ impl DaemonClient {
                     wake();
                 }
                 if should_unsubscribe && !thread_closed.load(Ordering::Acquire) {
-                    let _ = rpc_call(
-                        &endpoint,
+                    let _ = rpc_call_transport(
+                        &transport,
                         RpcRequest::Unsubscribe { sub_id },
                         Duration::from_secs(2),
                     );
@@ -622,7 +797,7 @@ impl DaemonClient {
         guard.retain(|entry| entry.reader.as_ref().is_none_or(|h| !h.is_finished()));
         guard.push(ActiveSubscription {
             sub_id,
-            stream: handle_stream,
+            canceler,
             closed,
             reader: Some(reader_handle),
         });
@@ -676,24 +851,32 @@ impl DaemonClient {
     }
 }
 
-fn open_lease(endpoint: &EndpointInfo, client_id: &str) -> Result<UnixStream, HostError> {
-    let mut stream = connect_socket(&endpoint.socket_path).map_err(HostError::operation)?;
+fn open_lease(transport: &DaemonTransport, client_id: &str) -> Result<ActiveLease, HostError> {
+    let (mut stream, canceler) = transport.connect().map_err(HostError::operation)?;
     let envelope = AuthEnvelope {
-        token: endpoint.token.clone(),
+        token: transport.token().to_owned(),
         request: RpcRequest::Lease {
             client_id: client_id.to_owned(),
         },
     };
     write_frame(&mut stream, &envelope, MAX_RPC_FRAME_BYTES, RPC_TIMEOUT)
         .map_err(HostError::operation)?;
-    let peer = stream.try_clone().map_err(HostError::operation)?;
-    let mut reader = BufReader::new(peer);
+    let mut reader = BufReader::new(stream);
     match read_frame_buffered::<RpcResponse>(&mut reader, MAX_RPC_FRAME_BYTES, Some(RPC_TIMEOUT))
         .map_err(HostError::operation)?
     {
-        Some(RpcResponse::Unit) => Ok(stream),
-        Some(RpcResponse::Error { error }) => Err(error.into()),
-        _ => Err(HostError::operation("unexpected daemon lease response")),
+        Some(RpcResponse::Unit) => Ok(ActiveLease {
+            _stream: reader,
+            canceler,
+        }),
+        Some(RpcResponse::Error { error }) => {
+            canceler.cancel();
+            Err(error.into())
+        }
+        _ => {
+            canceler.cancel();
+            Err(HostError::operation("unexpected daemon lease response"))
+        }
     }
 }
 

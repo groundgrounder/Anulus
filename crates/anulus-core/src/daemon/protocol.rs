@@ -1,7 +1,11 @@
 //! Newline-delimited JSON RPC and streaming frames for the shared daemon.
 
-use super::wire_types::{
-    DaemonStatus, ProbeSnapshotData, WireError, WireSessionRequest, WireStatsReport,
+use super::{
+    remote_fs::{RemoteDirListing, RemoteFileContent},
+    transport::DaemonStream,
+    wire_types::{
+        DaemonStatus, HostHello, ProbeSnapshotData, WireError, WireSessionRequest, WireStatsReport,
+    },
 };
 use crate::{
     EngineCatalogEntry, HostOverview, HostOverviewUpdate, HostSessionEvent, PendingDispatch,
@@ -21,7 +25,6 @@ use serde_json::Value;
 use std::{
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Write},
-    os::unix::net::UnixStream,
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -32,7 +35,6 @@ pub(crate) const MAX_STREAM_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const PROBE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(5);
-const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(3600);
 const TIMEOUT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
@@ -45,7 +47,19 @@ pub(crate) struct AuthEnvelope {
 #[serde(tag = "op", rename_all = "snake_case")]
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum RpcRequest {
+    Hello,
     Status,
+    ListSessionDir {
+        session_id: String,
+        #[serde(default)]
+        rel_path: String,
+        max_entries: usize,
+    },
+    ReadSessionFile {
+        session_id: String,
+        rel_path: String,
+        max_bytes: usize,
+    },
     Lease {
         client_id: String,
     },
@@ -274,8 +288,17 @@ pub(crate) enum RpcResponse {
     Json {
         value: Value,
     },
+    Hello {
+        value: HostHello,
+    },
     Status {
         value: DaemonStatus,
+    },
+    RemoteDir {
+        value: RemoteDirListing,
+    },
+    RemoteFile {
+        value: RemoteFileContent,
     },
     Overview {
         value: HostOverview,
@@ -356,34 +379,8 @@ pub(crate) enum SubscribeFrame {
     Ended,
 }
 
-fn apply_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
-    let bounded = timeout.map(|duration| duration.min(MAX_SOCKET_TIMEOUT));
-    match stream.set_read_timeout(bounded) {
-        Err(error)
-            if error.kind() == io::ErrorKind::InvalidInput
-                && bounded.is_none_or(|duration| !duration.is_zero()) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
-fn apply_write_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
-    let bounded = timeout.map(|duration| duration.min(MAX_SOCKET_TIMEOUT));
-    match stream.set_write_timeout(bounded) {
-        Err(error)
-            if error.kind() == io::ErrorKind::InvalidInput
-                && bounded.is_none_or(|duration| !duration.is_zero()) =>
-        {
-            Ok(())
-        }
-        result => result,
-    }
-}
-
 pub(crate) fn write_frame(
-    stream: &mut UnixStream,
+    stream: &mut DaemonStream,
     value: &impl Serialize,
     max_bytes: u64,
     timeout: Duration,
@@ -407,7 +404,7 @@ pub(crate) fn write_frame(
                 "daemon frame write timed out",
             ));
         }
-        apply_write_timeout(stream, Some(remaining))?;
+        stream.set_write_timeout(Some(remaining))?;
         match stream.write(pending) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -427,18 +424,19 @@ pub(crate) fn write_frame(
             Err(error) => return Err(error),
         }
     }
-    Ok(())
+    stream.flush()
 }
 
 pub(crate) fn read_frame_buffered<T: serde::de::DeserializeOwned>(
-    reader: &mut BufReader<UnixStream>,
+    reader: &mut BufReader<DaemonStream>,
     max_bytes: u64,
     timeout: Option<Duration>,
 ) -> io::Result<Option<T>> {
     let deadline = timeout.map(|d| Instant::now() + d);
     if timeout.is_none() {
-        apply_read_timeout(reader.get_ref(), None)?;
+        reader.get_ref().set_read_timeout(None)?;
     }
+    let stdio_guard = reader.get_ref().arm_stdio_timeout(timeout);
     let mut last_timeout_set: Option<Instant> = None;
     let mut refresh_timeout = true;
     let mut line = Vec::new();
@@ -459,7 +457,7 @@ pub(crate) fn read_frame_buffered<T: serde::de::DeserializeOwned>(
                     now.saturating_duration_since(last) >= TIMEOUT_REFRESH_INTERVAL
                 })
             {
-                apply_read_timeout(reader.get_ref(), Some(remaining))?;
+                reader.get_ref().set_read_timeout(Some(remaining))?;
                 last_timeout_set = Some(now);
                 refresh_timeout = false;
             }
@@ -479,9 +477,23 @@ pub(crate) fn read_frame_buffered<T: serde::de::DeserializeOwned>(
                 }
                 return Err(error);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if stdio_guard.as_ref().is_some_and(|guard| guard.timed_out()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "daemon frame read timed out",
+                    ));
+                }
+                return Err(error);
+            }
         };
         if chunk.is_empty() {
+            if stdio_guard.as_ref().is_some_and(|guard| guard.timed_out()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "daemon frame read timed out",
+                ));
+            }
             if line.is_empty() {
                 return Ok(None);
             }
@@ -508,8 +520,8 @@ pub(crate) fn read_frame_buffered<T: serde::de::DeserializeOwned>(
     }
 }
 
-/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external dependencies).
-pub(crate) fn sha256_hex(data: &[u8]) -> String {
+/// Pure-Rust FIPS 180-4 SHA-256 raw digest (zero external dependencies).
+pub(crate) fn sha256_digest(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -579,13 +591,21 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
             h[7].wrapping_add(hh),
         ];
     }
+    let mut digest = [0u8; 32];
+    for (chunk, word) in digest.chunks_exact_mut(4).zip(h) {
+        chunk.copy_from_slice(&word.to_be_bytes());
+    }
+    digest
+}
+
+/// Pure-Rust FIPS 180-4 SHA-256 hex digest (zero external dependencies).
+pub(crate) fn sha256_hex(data: &[u8]) -> String {
     let hex = b"0123456789abcdef";
+    let digest = sha256_digest(data);
     let mut out = String::with_capacity(64);
-    for word in h {
-        for byte in word.to_be_bytes() {
-            out.push(hex[usize::from(byte >> 4)] as char);
-            out.push(hex[usize::from(byte & 15)] as char);
-        }
+    for byte in digest {
+        out.push(hex[usize::from(byte >> 4)] as char);
+        out.push(hex[usize::from(byte & 15)] as char);
     }
     out
 }
@@ -594,7 +614,7 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::{net::Shutdown, thread};
+    use std::{net::Shutdown, os::unix::net::UnixStream, thread};
 
     #[test]
     fn read_frame_buffered_drains_small_frame_after_peer_shutdown() {
@@ -606,7 +626,7 @@ mod tests {
         server.shutdown(Shutdown::Both).unwrap();
         drop(server);
 
-        let mut reader = BufReader::new(client);
+        let mut reader = BufReader::new(DaemonStream::Unix(client));
         let decoded =
             read_frame_buffered::<Value>(&mut reader, MAX_RPC_FRAME_BYTES, Some(RPC_TIMEOUT))
                 .unwrap()
@@ -629,7 +649,7 @@ mod tests {
             drop(server);
         });
 
-        let mut reader = BufReader::with_capacity(8192, client);
+        let mut reader = BufReader::with_capacity(8192, DaemonStream::Unix(client));
         let decoded =
             read_frame_buffered::<Value>(&mut reader, MAX_RPC_FRAME_BYTES, Some(RPC_TIMEOUT))
                 .unwrap()
@@ -641,7 +661,7 @@ mod tests {
     #[test]
     fn read_frame_buffered_times_out_when_peer_stalls() {
         let (_server, client) = UnixStream::pair().unwrap();
-        let mut reader = BufReader::new(client);
+        let mut reader = BufReader::new(DaemonStream::Unix(client));
         let err = read_frame_buffered::<Value>(
             &mut reader,
             MAX_RPC_FRAME_BYTES,

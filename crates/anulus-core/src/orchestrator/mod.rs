@@ -3,6 +3,7 @@
 mod dispatch;
 mod git;
 mod handoff;
+mod open_session;
 mod outcome;
 mod overview;
 mod probe;
@@ -41,7 +42,7 @@ use crate::{
     session_history::{HistoryStore, usable_id},
 };
 use chrono::{DateTime, Utc};
-use protocol::{Dispatch, Handoff, NotifyMode, Outcome, Record, Reply, Status};
+use protocol::{Dispatch, Handoff, NotifyMode, OpenSession, Outcome, Record, Reply, Status};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use std::{
@@ -956,6 +957,7 @@ impl AnulusHost {
             final_observed: BTreeMap::new(),
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            pending_open_sessions: BTreeMap::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -977,6 +979,180 @@ impl AnulusHost {
             catalog,
             remote: Some(remote),
         })
+    }
+
+    /// Attach to a configured remote peer daemon using its SSH bridge or pinned TLS 1.3 transport.
+    pub fn attach_peer(peer_id: &str, config: &Config, data_dir: Option<&Path>) -> Result<Self> {
+        let remote = crate::daemon::DaemonClient::attach_peer(peer_id, config, data_dir)?;
+        let cloned = Config::parse(
+            &config.to_raw_toml().map_err(HostError::operation)?,
+            config.base_dir(),
+            config.home_dir(),
+        )
+        .map_err(HostError::operation)?;
+        let host_id = cloned.effective_host_id("remote").to_owned();
+        let options = HostOptions::new(
+            host_id,
+            PathBuf::from("/usr/bin/false"),
+            cloned.home_dir().to_path_buf(),
+        );
+        let output_filter = Arc::new(RuntimeOutputFilter::default());
+        output_filter.remember_config(&cloned);
+        output_filter.remember_environment(std::env::vars_os());
+        let stopping = remote.stopping.clone();
+        let shutdown_requested = remote.shutdown_requested.clone();
+        let timeouts = build_timeouts(&cloned);
+        let catalog = Arc::new(EngineCatalogStore::open(None));
+        let supervisor_thread = Arc::new(Mutex::new(None));
+        let registry = Arc::new(Registry::default());
+        let state = Arc::new(Mutex::new(State {
+            config: cloned,
+            data_dir: data_dir.map(Path::to_path_buf),
+            output_filter,
+            options,
+            registry,
+            stopping: stopping.clone(),
+            shutdown_requested: shutdown_requested.clone(),
+            supervisor_thread,
+            bus_address: String::new(),
+            locks: WorkspaceLockTable::default(),
+            protocols: BTreeMap::new(),
+            agent_runtime: Arc::new(anulus_agent::AgentRuntime::new().with_timeouts(timeouts)),
+            history: None,
+            catalog: catalog.clone(),
+            discarded_protocols: Vec::new(),
+            pending_outcomes: BTreeMap::new(),
+            pending_auto_verify: BTreeMap::new(),
+            pending_completions: BTreeMap::new(),
+            waiting_handoff_turns: BTreeMap::new(),
+            sessions: BTreeMap::new(),
+            closing_rollbacks: BTreeMap::new(),
+            exited: BTreeMap::new(),
+            exited_order: VecDeque::new(),
+            killed_sessions: BTreeSet::new(),
+            final_observed: BTreeMap::new(),
+            exit_retries: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            pending_open_sessions: BTreeMap::new(),
+            completed_job_order: VecDeque::new(),
+            batches: BTreeMap::new(),
+            completed_batch_order: VecDeque::new(),
+            receipt_callers: BTreeMap::new(),
+            receipts: ReceiptStore::open(None)?,
+            diagnostics: BTreeMap::new(),
+            ledger_cache: Arc::default(),
+            plan_cache: Arc::default(),
+            checkout_rollbacks: Vec::new(),
+            overview_snapshot: None,
+        }));
+        Ok(Self {
+            bus: None,
+            state,
+            stopping,
+            shutdown_requested,
+            supervisor: None,
+            history: None,
+            catalog,
+            remote: Some(remote),
+        })
+    }
+
+    pub fn hello(&self) -> Result<crate::daemon::HostHello> {
+        if let Some(remote) = &self.remote {
+            return remote.hello();
+        }
+        self.local_hello(false)
+    }
+
+    pub(crate) fn local_hello(&self, tls_enabled: bool) -> Result<crate::daemon::HostHello> {
+        let state = self.state.lock().unwrap();
+        let mut capabilities = vec![
+            "remote_fs_read".to_owned(),
+            "open_l2_interactive".to_owned(),
+        ];
+        if tls_enabled {
+            capabilities.push("tls_transport".to_owned());
+        }
+        let workspaces = std::iter::once(state.config.level1.id.clone())
+            .chain(state.config.level2.iter().map(|entry| entry.id.clone()))
+            .collect();
+        let repos = state
+            .config
+            .level3
+            .iter()
+            .map(|entry| entry.workspace.id.clone())
+            .collect();
+        Ok(crate::daemon::HostHello {
+            protocol_version: 1,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            host_id: state
+                .config
+                .effective_host_id(&state.options.host)
+                .to_owned(),
+            os: std::env::consts::OS.to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            capabilities,
+            workspaces,
+            repos,
+        })
+    }
+
+    pub fn list_session_dir(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+        max_entries: usize,
+    ) -> Result<crate::daemon::RemoteDirListing> {
+        if let Some(remote) = &self.remote {
+            return remote.list_session_dir(session_id, rel_path, max_entries);
+        }
+        let root = {
+            let state = self.state.lock().unwrap();
+            state
+                .sessions
+                .get(session_id)
+                .map(|session| session.cwd.clone())
+                .or_else(|| {
+                    state
+                        .exited
+                        .get(session_id)
+                        .map(|entry| entry.overview.cwd.clone())
+                })
+                .ok_or_else(|| HostError::invalid("unknown session"))?
+        };
+        crate::daemon::remote_fs::list_dir(session_id, &root, rel_path, max_entries)
+    }
+
+    pub fn read_session_file(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<crate::daemon::RemoteFileContent> {
+        if let Some(remote) = &self.remote {
+            return remote.read_session_file(session_id, rel_path, max_bytes);
+        }
+        let (root, filter) = {
+            let state = self.state.lock().unwrap();
+            let root = state
+                .sessions
+                .get(session_id)
+                .map(|session| session.cwd.clone())
+                .or_else(|| {
+                    state
+                        .exited
+                        .get(session_id)
+                        .map(|entry| entry.overview.cwd.clone())
+                })
+                .ok_or_else(|| HostError::invalid("unknown session"))?;
+            (root, state.output_filter.clone())
+        };
+        let mut content =
+            crate::daemon::remote_fs::read_file(session_id, &root, rel_path, max_bytes)?;
+        if let Some(text) = content.content.take() {
+            content.content = Some(filter.text(text));
+        }
+        Ok(content)
     }
 
     pub fn is_remote(&self) -> bool {
@@ -1077,6 +1253,7 @@ impl AnulusHost {
             final_observed: BTreeMap::new(),
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            pending_open_sessions: BTreeMap::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -1892,6 +2069,7 @@ struct State {
     final_observed: BTreeMap<String, Observability>,
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
+    pending_open_sessions: BTreeMap<String, open_session::PendingOpenSession>,
     completed_job_order: VecDeque<String>,
     batches: BTreeMap<(String, String), Batch>,
     completed_batch_order: VecDeque<(String, String)>,
@@ -1926,6 +2104,10 @@ impl State {
                 AnulusStatus => guard.status(identity, decode::<Status>(tool, args)?),
                 AnulusHandoff => guard.handoff(identity, decode::<Handoff>(tool, args)?),
                 AnulusAckReceipt => guard.ack_receipt(identity, decode::<AckReceipt>(tool, args)?),
+                AnulusOpenSession => {
+                    drop(guard);
+                    open_session::open_session(state, identity, decode::<OpenSession>(tool, args)?)
+                }
             });
         match response {
             Ok(response) if tool == AnulusStatus => response,
@@ -2334,6 +2516,8 @@ impl State {
                 }
             }
             self.cancel_pending_dispatches(id);
+            self.pending_open_sessions
+                .retain(|_, pending| pending.caller_session != id);
             let overview = self.structured_overview_raw(id, &session, &protocol);
             let killed_explicitly = self.killed_sessions.remove(id);
             let clean_exit = self.compute_clean_exit(

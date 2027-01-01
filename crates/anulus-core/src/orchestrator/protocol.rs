@@ -125,3 +125,19 @@ pub(super) struct Handoff {
     pub kind: HandoffKind,
     pub summary: Option<String>,
 }
+
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct OpenSession {
+    pub target_workspace: String,
+    pub initial_prompt: String,
+    pub title: Option<String>,
+    pub profile: Option<String>,
+    pub target_host: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_submit: bool,
+}

@@ -136,21 +136,28 @@ fn all_tool_permissions_match_the_wire_contract() {
         AnulusReportOutcome,
         AnulusStatus,
         AnulusAckReceipt,
+        AnulusOpenSession,
     ];
     for (role, expected) in [
-        (Role::L1, [false, false, false, false, false, true, false]),
+        (
+            Role::L1,
+            [false, false, false, false, false, true, false, true],
+        ),
         (
             Role::L2Interactive,
-            [true, true, true, true, false, true, true],
+            [true, true, true, true, false, true, true, false],
         ),
         (
             Role::L2Handoff,
-            [true, true, true, false, true, true, false],
+            [true, true, true, false, true, true, false, false],
         ),
-        (Role::L3, [false, false, false, false, true, true, false]),
+        (
+            Role::L3,
+            [false, false, false, false, true, true, false, false],
+        ),
         (
             Role::Verify,
-            [false, false, false, false, true, true, false],
+            [false, false, false, false, true, true, false, false],
         ),
     ] {
         for (tool, allowed) in tools.into_iter().zip(expected) {

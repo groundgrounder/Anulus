@@ -19,7 +19,7 @@ pub struct SessionInstructionContext {
 pub fn session_instructions(context: &SessionInstructionContext) -> String {
     let (contract, fields): (&str, &[(&str, &str)]) = match context.role {
         Some(Role::L1) => (
-            "Use anulus_status for read-only governance queries. Check active write locks before editing files and avoid locked directories. Never dispatch or start downstream agents.",
+            "Use anulus_status for read-only governance queries. Check active write locks before editing files and avoid locked directories. Use anulus_open_session only when the user explicitly requests entering a level2 workspace in foreground L2_INTERACTIVE mode. Never dispatch or start L3/VERIFY agents.",
             &[],
         ),
         Some(Role::L2Interactive) => (
@@ -225,6 +225,21 @@ pub fn tools() -> Vec<Value> {
             "anulus_ack_receipt",
             "Only L2_INTERACTIVE can acknowledge an undelivered receipt in its own workspace after reviewing and handling it for the current project.",
             object(json!({"receipt_id":text()}), &["receipt_id"]),
+        ),
+        tool(
+            "anulus_open_session",
+            "Only L1 can open a foreground L2_INTERACTIVE session in a configured level2 workspace (local or configured peer) when the user explicitly asks or confirms entering that domain workspace.",
+            object(
+                json!({
+                    "target_workspace":text(),
+                    "initial_prompt":describe(text(), "Background handoff summary and objective for the new L2_INTERACTIVE session."),
+                    "title":text(),
+                    "profile":text(),
+                    "target_host":describe(text(), "Optional configured peer ID; omit or match local host_id to open locally."),
+                    "auto_submit":describe(boolean(), "Submit initial_prompt as the opening turn immediately (default true).")
+                }),
+                &["target_workspace", "initial_prompt"],
+            ),
         ),
     ]
 }

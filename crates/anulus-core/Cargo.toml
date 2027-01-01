@@ -9,6 +9,10 @@ anulus-agent = { path = "../anulus-agent" }
 chrono.workspace = true
 csv.workspace = true
 pulldown-cmark.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

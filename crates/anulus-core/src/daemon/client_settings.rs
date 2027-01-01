@@ -3,7 +3,8 @@
 use super::{
     client::{DaemonClient, unexpected},
     protocol::{PROBE_RPC_TIMEOUT, RpcRequest, RpcResponse},
-    wire_types::ProbeSnapshotData,
+    remote_fs::{RemoteDirListing, RemoteFileContent},
+    wire_types::{HostHello, ProbeSnapshotData},
 };
 use crate::{
     Config, EngineCatalogEntry, RuntimeSettings, StatsFilter, StatsReport, WorkspacesConfig,
@@ -25,6 +26,45 @@ use std::{
 };
 
 impl DaemonClient {
+    pub fn hello(&self) -> Result<HostHello, HostError> {
+        match self.call(RpcRequest::Hello)? {
+            RpcResponse::Hello { value } => Ok(value),
+            other => Err(unexpected("hello", other)),
+        }
+    }
+
+    pub fn list_session_dir(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+        max_entries: usize,
+    ) -> Result<RemoteDirListing, HostError> {
+        match self.call(RpcRequest::ListSessionDir {
+            session_id: session_id.to_owned(),
+            rel_path: rel_path.to_owned(),
+            max_entries,
+        })? {
+            RpcResponse::RemoteDir { value } => Ok(value),
+            other => Err(unexpected("remote directory listing", other)),
+        }
+    }
+
+    pub fn read_session_file(
+        &self,
+        session_id: &str,
+        rel_path: &str,
+        max_bytes: usize,
+    ) -> Result<RemoteFileContent, HostError> {
+        match self.call(RpcRequest::ReadSessionFile {
+            session_id: session_id.to_owned(),
+            rel_path: rel_path.to_owned(),
+            max_bytes,
+        })? {
+            RpcResponse::RemoteFile { value } => Ok(value),
+            other => Err(unexpected("remote file content", other)),
+        }
+    }
+
     pub fn configured_profiles(&self) -> Profiles {
         match self.call(RpcRequest::ConfiguredProfiles) {
             Ok(RpcResponse::Profiles { value }) => value,

@@ -853,6 +853,14 @@ pub(super) fn dispatch(
 }
 
 pub(super) fn confirm_dispatch(state: &Mutex<State>, job_id: &str, allow: bool) -> Result<Value> {
+    if state
+        .lock()
+        .unwrap()
+        .pending_open_sessions
+        .contains_key(job_id)
+    {
+        return open_session::confirm_open_session(state, job_id, allow);
+    }
     let (job, caller, root, path_env) = {
         let mut state = state.lock().unwrap();
         let job = state.pending_job(job_id)?.clone();

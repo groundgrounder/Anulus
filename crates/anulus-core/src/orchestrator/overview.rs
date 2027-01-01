@@ -1101,6 +1101,17 @@ impl State {
                 role: job.role,
                 parent_session_id: job.caller_session.clone(),
             })
+            .chain(
+                self.pending_open_sessions
+                    .values()
+                    .map(|pending| PendingDispatch {
+                        job_id: pending.id.clone(),
+                        task_id: format!("OPEN:{}", pending.target_workspace),
+                        target: pending.target_workspace.clone(),
+                        role: Role::L2Interactive,
+                        parent_session_id: pending.caller_session.clone(),
+                    }),
+            )
             .collect()
     }
 }

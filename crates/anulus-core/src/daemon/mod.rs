@@ -1,15 +1,29 @@
 //! Single-instance local shared host daemon discovery, locking, and lifecycle.
 
+mod bridge;
 mod client;
 mod client_settings;
+mod clients;
 mod protocol;
+pub(crate) mod remote_fs;
 mod server;
 mod server_dispatch;
+mod tls;
+mod transport;
 pub(crate) mod wire_types;
 
+pub use bridge::{BridgeOptions, bridge_stdio};
 pub use client::DaemonClient;
+pub use clients::{
+    PairedClientInfo, PairingBundle, list_paired_clients, pair_client, revoke_paired_client,
+};
+pub use remote_fs::{
+    MAX_REMOTE_DIR_ENTRIES, MAX_REMOTE_FILE_BYTES, RemoteDirEntry, RemoteDirListing,
+    RemoteEntryKind, RemoteFileContent,
+};
 pub use server::{DaemonServeOptions, serve_daemon};
-pub use wire_types::{DaemonStatus, EndpointInfo};
+pub use transport::DaemonTransport;
+pub use wire_types::{DaemonStatus, EndpointInfo, HostHello};
 
 use crate::{
     orchestrator::HostError,
@@ -284,14 +298,24 @@ pub(crate) fn rpc_call(
     request: RpcRequest,
     timeout: Duration,
 ) -> Result<RpcResponse, HostError> {
-    let mut stream = connect_socket(&endpoint.socket_path).map_err(HostError::operation)?;
+    let transport = DaemonTransport::unix(endpoint.socket_path.clone(), endpoint.token.clone());
+    rpc_call_transport(&transport, request, timeout)
+}
+
+pub(crate) fn rpc_call_transport(
+    transport: &DaemonTransport,
+    request: RpcRequest,
+    timeout: Duration,
+) -> Result<RpcResponse, HostError> {
+    let (mut stream, _canceler) = transport.connect().map_err(HostError::operation)?;
     let _ = stream.set_read_timeout(Some(timeout));
     let envelope = AuthEnvelope {
-        token: endpoint.token.clone(),
+        token: transport.token().to_owned(),
         request,
     };
     write_frame(&mut stream, &envelope, MAX_RPC_FRAME_BYTES, timeout)
         .map_err(HostError::operation)?;
+    stream.finish_one_shot_write();
     let mut reader = BufReader::new(stream);
     let response =
         read_frame_buffered::<RpcResponse>(&mut reader, MAX_RPC_FRAME_BYTES, Some(timeout))
@@ -311,6 +335,9 @@ fn stopped_status(config_path: &Path, data_dir: &Path) -> DaemonStatus {
         config_path: canonicalize_key_path(config_path)
             .unwrap_or_else(|_| config_path.to_path_buf()),
         data_dir: canonicalize_key_path(data_dir).unwrap_or_else(|_| data_dir.to_path_buf()),
+        host_id: None,
+        tls_listen_addr: None,
+        tls_cert_sha256: None,
     }
 }
 

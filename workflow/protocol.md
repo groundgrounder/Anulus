@@ -46,15 +46,15 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 
 ## 3. 角色权限矩阵（宿主硬执行）
 
-| `ANULUS_ROLE` | `anulus_dispatch` | `anulus_reply` | `anulus_record_event` | `anulus_handoff` | `anulus_report_outcome` | `anulus_status` | `anulus_ack_receipt` |
-|---|---|---|---|---|---|---|---|
-| `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） | 拒绝 |
-| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） | 允许（本工作区） |
-| `L2_HANDOFF` | 允许（本线，Git 仓双轨强制 worktree、非 Git `level3` 写锁保护 + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 允许（**仅限 `light_done`**；拒绝 `human_signed_off` / `manual_override`） | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 | 拒绝 |
-| `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 |
-| `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 |
+| `ANULUS_ROLE` | `anulus_dispatch` | `anulus_reply` | `anulus_record_event` | `anulus_handoff` | `anulus_report_outcome` | `anulus_status` | `anulus_ack_receipt` | `anulus_open_session` |
+|---|---|---|---|---|---|---|---|---|
+| `L1` | **拒绝** | **拒绝** | **拒绝** | **拒绝** | **拒绝** | 允许（全局只读，含活跃作业与锁占用） | 拒绝 | 允许（前台唤起本机或已配置 peer 的 `L2_INTERACTIVE`） |
+| `L2_INTERACTIVE` | 允许（本线单发/并行复数 `L3`、`VERIFY`） | 允许（本线挂起 L3） | 允许（本线轻量/签收） | 允许（他区 `L2_HANDOFF`） | 不适用 | 允许（含己方出站 Handoff） | 允许（本工作区） | **拒绝** |
+| `L2_HANDOFF` | 允许（本线，Git 仓双轨强制 worktree、非 Git `level3` 写锁保护 + 返工与总写派发轮次护栏） | 允许（开工前或执行中途缺口，受轮次护栏约束） | 允许（**仅限 `light_done`**；拒绝 `human_signed_off` / `manual_override`） | **拒绝**（最多 1 跳） | **必需**（原路回执发起方） | 允许 | 拒绝 | **拒绝** |
+| `L3` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 | **拒绝** |
+| `VERIFY` | 拒绝 | 拒绝 | 拒绝 | 拒绝 | **必需**（回复派发方） | 允许（仅本作业） | 拒绝 | **拒绝** |
 
-> **L1 文件访问说明**：L1 定位为日常总管，可在工作区文件系统中直接读写二三级工作区文件；动手前应调用 `anulus_status` 查看当前活跃作业与目录锁占用，避开正在施工的目录，但协议层严禁任何下游 Agent 启动或调度调用。
+> **L1 文件访问与前台接力说明**：L1 定位为日常总管，可在工作区文件系统中直接读写二三级工作区文件；动手前应调用 `anulus_status` 查看当前活跃作业与目录锁占用，避开正在施工的目录。协议层仍严禁任何 `L3`/`VERIFY`/`L2_HANDOFF` 调度或派发调用，仅允许在用户明确要求或确认进入某业务线时调用 `anulus_open_session` 开启普通前台 `L2_INTERACTIVE` 会话。
 
 ## 4. 逻辑模型画像、可选用途说明与性价比异构验收链（`profile`）
 
@@ -332,6 +332,20 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 仅 `L2_INTERACTIVE` 可提交 `{"receipt_id":"receipt_…"}` 确认本工作区的一条回执已处理。先根据任务、版本、执行目录与报告核实它属于当前项目，再显式消单。同区其他项目的回执应继续保留。成功响应含 `ok` 与 `receipt_id`，不追加账本事件。跨区或找不到回执返回 `ERR_UNAUTHORIZED`，其他角色返回 `ERR_ROLE_FORBIDDEN`。
 
 原 L1 或交互 L2 会话退出后，无法投递的单条或批次结果经脱敏保存在宿主数据目录 `undelivered_receipts.json`，权限为 `0600`，重启后可继续处理。桌面用户可在侧栏查看报告并标记已处理。
+
+### 6.8 `anulus_open_session`（L1 前台唤起 `L2_INTERACTIVE`）
+
+仅授权 `Role::L1` 调用；其余角色（`L2_INTERACTIVE`、`L2_HANDOFF`、`L3`、`VERIFY`）一律返回 `ERR_ROLE_FORBIDDEN`。用于将用户明确要求进入的领域工作区直接打开为普通前台 `L2_INTERACTIVE` 会话（不计入 `L2_HANDOFF` 调用链，也不写入派发账本）。
+
+**输入参数**：
+- `target_workspace`（必填）：目标宿主已配置的二级工作区 ID（拒绝 L1 / L3 工作区）。
+- `initial_prompt`（必填非空）：交给新 `L2_INTERACTIVE` 会话的背景交接摘要与目标说明。
+- `title`（可选）：初始会话标题（省略时由首行摘要派生）。
+- `profile`（可选）：默认 `"general"`。
+- `target_host`（可选）：省略或匹配本机 `host_id` 时在本机打开；指定已配置 peer ID 时通过 `DaemonClient::connect_peer` 在远端宿主打开。
+- `auto_submit`（可选，默认 `true`）：创建后立即提交 `initial_prompt` 作为首轮上下文；设为 `false` 时仅创建会话。
+
+若开启 `confirm_before_dispatch`，先挂入待确认列表并通过 `confirm_dispatch(job_id, allow)` 审批后再实际创建目标会话；关闭时立即打开并返回 `{ "ok": true, "host_id", "workspace", "session_id", "title", "auto_submitted" }`。
 
 ## 7. 硬护栏错误码
 
