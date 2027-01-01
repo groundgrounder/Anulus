@@ -605,10 +605,24 @@ fn kitty_diagram_renders_png_atomic_apc_zero_idle_lru_and_ascii_fallback() {
         EffectiveProtocol::Ascii
     );
     assert_eq!(
-        resolve_protocol_with_env(TuiGraphicsProtocol::Auto, no_color, false, |_| Some(
-            "1".into()
-        )),
+        resolve_protocol_with_env(TuiGraphicsProtocol::Auto, no_color, false, |k| {
+            (k == "KITTY_WINDOW_ID").then(|| "42".into())
+        }),
+        EffectiveProtocol::KittyUnicode
+    );
+    assert_eq!(
+        resolve_protocol_with_env(TuiGraphicsProtocol::Auto, color, false, |k| match k {
+            "KITTY_WINDOW_ID" => Some("42".into()),
+            "TMUX" => Some("/tmp/tmux-1000/default,1,0".into()),
+            _ => None,
+        }),
         EffectiveProtocol::Ascii
+    );
+    assert_eq!(
+        resolve_protocol_with_env(TuiGraphicsProtocol::KittyUnicode, color, false, |k| {
+            (k == "TMUX").then(|| "/tmp/tmux-1000/default,1,0".into())
+        }),
+        EffectiveProtocol::KittyUnicode
     );
     assert_eq!(
         resolve_protocol_with_env(TuiGraphicsProtocol::KittyUnicode, color, true, |_| None),
@@ -718,6 +732,307 @@ fn kitty_diagram_renders_png_atomic_apc_zero_idle_lru_and_ascii_fallback() {
     reg.ensure_uploaded(3, 10, 5, &flow_asset.png_bytes);
     let evicted = String::from_utf8_lossy(&reg.take_pending_apc()).to_string();
     assert!(evicted.contains("\x1b_Ga=d,d=I,i=1,q=2;\x1b\\"));
+}
+
+#[test]
+fn custom_theme_editor_lossless_toml_edit_cursor_scroll_and_discard_guard() {
+    let env = TestHostEnv::new("");
+    let themes_dir = env.root.join("themes");
+    fs::create_dir_all(&themes_dir).unwrap();
+    let custom_path = themes_dir.join("custom.toml");
+    fs::write(
+        &custom_path,
+        r##"# Keep this comment
+inherits = "tokyonight_night"
+
+[palette]
+bg = "#101218"
+crust = "#090a0f"
+syn_str = "#9ece6a"
+
+[ui.background]
+bg = "#101218"
+"##,
+    )
+    .unwrap();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::Appearance);
+    settings_actions::open_custom_theme_editor(&mut state);
+
+    // Move to `bg` row (row 1), edit using cursor Left/Home/Delete/End.
+    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+        let ed = s.custom_theme_editor.as_mut().unwrap();
+        ed.select_row(1);
+    }
+    press(&mut sync, &mut state, KeyCode::Left, KeyModifiers::NONE);
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Backspace,
+        KeyModifiers::NONE,
+    );
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('a'),
+        KeyModifiers::NONE,
+    );
+    // First Esc arms discard confirm instead of silently closing.
+    press(&mut sync, &mut state, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(matches!(
+        &state.overlay,
+        Some(OverlayState::Settings(s)) if s.custom_theme_editor.as_ref().is_some_and(|e| e.discard_armed)
+    ));
+    // Ctrl+S saves while preserving [ui.background], crust, syn_str, and comments.
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('s'),
+        KeyModifiers::CONTROL,
+    );
+    let saved = fs::read_to_string(&custom_path).unwrap();
+    assert!(saved.contains("# Keep this comment"), "{saved}");
+    assert!(saved.contains("[ui.background]"), "{saved}");
+    assert!(saved.contains("crust = \"#090a0f\""), "{saved}");
+    assert!(saved.contains("syn_str = \"#9ece6a\""), "{saved}");
+    assert!(saved.contains("bg = \"#1012a8\""), "{saved}");
+
+    // Narrow 40x14 editor auto-scrolls selected row into view and registers click hits.
+    settings_actions::open_custom_theme_editor(&mut state);
+    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+        s.custom_theme_editor.as_mut().unwrap().select_row(10);
+    }
+    let mut buf = Buffer::empty(Rect::new(0, 0, 40, 14));
+    let (hits, _) = ui::render(&state, &mut buf);
+    let plain = render_buffer_plain(&buf);
+    assert!(
+        plain.contains("err"),
+        "row 10 (err) must scroll into view:\n{plain}"
+    );
+    let mut saw_field_hit = false;
+    for r in 0..14 {
+        for c in 0..40 {
+            if matches!(
+                hits.hit_test(c, r),
+                Some(HitAction::SettingsSelectCustomField(10))
+            ) {
+                saw_field_hit = true;
+            }
+        }
+    }
+    assert!(saw_field_hit, "editor field must register click hit");
+}
+
+#[test]
+fn settings_preserves_cli_overrides_rolls_back_readonly_and_guards_modifiers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestHostEnv::new("");
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+    // Simulate CLI overrides `--lang zh --theme catppuccin_latte --proto ascii`.
+    state.lang = TuiLanguage::Zh;
+    state.lang_override = Some(TuiLanguage::Zh);
+    state.theme_spec = "catppuccin_latte".into();
+    state.theme_override = true;
+    state.proto = TuiGraphicsProtocol::Ascii;
+    state.proto_override = true;
+
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::Appearance);
+    // Changing Keymap must NOT clobber --lang / --theme / --proto overrides in memory or disk.
+    settings_actions::cycle_keymap(&sync, &mut state);
+    assert_eq!(state.lang, TuiLanguage::Zh);
+    assert_eq!(state.lang_override, Some(TuiLanguage::Zh));
+    assert_eq!(state.theme_spec, "catppuccin_latte");
+    assert!(state.theme_override);
+    assert_eq!(state.proto, TuiGraphicsProtocol::Ascii);
+    assert!(state.proto_override);
+    let disk_after = fs::read_to_string(&env.config_path).unwrap();
+    assert!(disk_after.contains("keymap = \"vim\""), "{disk_after}");
+    assert!(
+        !disk_after.contains("theme = \"catppuccin_latte\""),
+        "{disk_after}"
+    );
+
+    // Modifier guards: Alt+q must NOT close Settings.
+    press(&mut sync, &mut state, KeyCode::Char('q'), KeyModifiers::ALT);
+    assert!(matches!(state.overlay, Some(OverlayState::Settings(_))));
+
+    // Routing: Enter on candidate 0 must NOT promote candidate 1.
+    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+        s.tab = SettingsTab::Routing;
+        s.routing_profile_idx = 0;
+        s.routing_candidate_idx = 0;
+    }
+    let before_profiles = match &state.overlay {
+        Some(OverlayState::Settings(s)) => s.profiles.clone(),
+        _ => panic!(),
+    };
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    let after_profiles = match &state.overlay {
+        Some(OverlayState::Settings(s)) => s.profiles.clone(),
+        _ => panic!(),
+    };
+    assert_eq!(before_profiles, after_profiles);
+
+    // HostSync: `h`/`l` toggles and idle_timeout_sec steps cleanly.
+    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+        s.tab = SettingsTab::HostSync;
+        s.selected = 2;
+    }
+    let before_timeout = match &state.overlay {
+        Some(OverlayState::Settings(s)) => s.host_draft.idle_timeout_sec,
+        _ => panic!(),
+    };
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('l'),
+        KeyModifiers::NONE,
+    );
+    let after_timeout = match &state.overlay {
+        Some(OverlayState::Settings(s)) => s.host_draft.idle_timeout_sec,
+        _ => panic!(),
+    };
+    assert_eq!(after_timeout, before_timeout + 10);
+
+    // Tools Probe state persists on AppState across close/reopen (single-flight dedup).
+    state
+        .tool_probes
+        .insert("demo".into(), ProbeStatus::Probing);
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::Tools);
+    if let Some(OverlayState::Settings(s)) = &state.overlay {
+        let demo = s.tools.iter().find(|r| r.id == "demo").unwrap();
+        assert!(matches!(demo.probe, ProbeStatus::Probing));
+    }
+
+    // Read-only config file fails save and rolls back / preserves memory theme & draft.
+    let prev_theme = state.theme_spec.clone();
+    let prev_perms = fs::metadata(&env.config_path).unwrap().permissions();
+    let mut ro = prev_perms.clone();
+    ro.set_mode(0o444);
+    fs::set_permissions(&env.config_path, ro).unwrap();
+    settings_actions::cycle_theme(&sync, &mut state, true);
+    assert_eq!(state.theme_spec, prev_theme);
+    // save_custom_theme must NOT write custom.toml when config save fails.
+    settings_actions::open_custom_theme_editor(&mut state);
+    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+        s.custom_theme_editor.as_mut().unwrap().select_row(1);
+    }
+    settings_actions::save_custom_theme(&sync, &mut state);
+    assert!(!env.root.join("themes/custom.toml").exists());
+    assert!(matches!(
+        &state.overlay,
+        Some(OverlayState::Settings(s)) if s.custom_theme_editor.is_some()
+    ));
+    fs::set_permissions(&env.config_path, prev_perms).unwrap();
+
+    // Stats: Alt+q must NOT close, Ctrl+X must NOT export JSON; scroll is bounded & last_export shown.
+    settings_actions::open_stats(&sync, &mut state);
+    press(&mut sync, &mut state, KeyCode::Char('q'), KeyModifiers::ALT);
+    assert!(matches!(state.overlay, Some(OverlayState::Stats(_))));
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('x'),
+        KeyModifiers::CONTROL,
+    );
+    if let Some(OverlayState::Stats(st)) = &state.overlay {
+        assert!(st.last_export.is_none());
+    }
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('j'),
+        KeyModifiers::NONE,
+    );
+    if let Some(OverlayState::Stats(st)) = &state.overlay {
+        assert_eq!(st.scroll, 0);
+    }
+    // Consecutive exports do not collide.
+    settings_actions::export_current_stats(&mut state, StatsExportFormat::Json);
+    let p1 = match &state.overlay {
+        Some(OverlayState::Stats(st)) => st.last_export.clone().unwrap(),
+        _ => panic!(),
+    };
+    settings_actions::export_current_stats(&mut state, StatsExportFormat::Json);
+    let p2 = match &state.overlay {
+        Some(OverlayState::Stats(st)) => st.last_export.clone().unwrap(),
+        _ => panic!(),
+    };
+    assert_ne!(p1, p2);
+    let _ = fs::remove_file(p1);
+    let _ = fs::remove_file(p2);
+}
+
+#[test]
+fn quick_jump_commands_navigation_and_overlay_wheel_isolation() {
+    let env = TestHostEnv::new("");
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+    // Add long transcript so scrolling has room to move if leaked.
+    let tr = state.transcripts.get_mut("s1").unwrap();
+    for i in 0..40 {
+        tr.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+            turn: TurnId(1),
+            item: ItemId(i + 1),
+            text: format!("Line {i}\n"),
+        }));
+    }
+    tr.scroll_from_bottom = 5;
+
+    // Quick Jump contains Command entries + Ctrl+N/P/Home/End + wrap-around.
+    settings_actions::open_quick_jump(&sync, &mut state);
+    if let Some(OverlayState::QuickJump(qj)) = &state.overlay {
+        assert!(
+            qj.items
+                .iter()
+                .any(|i| i.kind == anulus_tui::app::state::QuickJumpKind::Command)
+        );
+    }
+    press(&mut sync, &mut state, KeyCode::Up, KeyModifiers::NONE);
+    if let Some(OverlayState::QuickJump(qj)) = &state.overlay {
+        assert_eq!(qj.selected, qj.filtered.len() - 1);
+    }
+    press(&mut sync, &mut state, KeyCode::Home, KeyModifiers::NONE);
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('n'),
+        KeyModifiers::CONTROL,
+    );
+    if let Some(OverlayState::QuickJump(qj)) = &state.overlay {
+        assert_eq!(qj.selected, 1);
+    }
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL,
+    );
+    if let Some(OverlayState::QuickJump(qj)) = &state.overlay {
+        assert_eq!(qj.selected, 0);
+    }
+
+    // Mouse wheel over QuickJump, Settings, and Stats must NOT change transcript scroll_from_bottom.
+    let hits = ui::layout::HitMap::default();
+    let wheel_up = crossterm::event::MouseEvent {
+        kind: crossterm::event::MouseEventKind::ScrollUp,
+        column: 30,
+        row: 12,
+        modifiers: KeyModifiers::NONE,
+    };
+    assert!(input::handle_mouse(&mut sync, &mut state, wheel_up, &hits));
+    assert_eq!(state.transcripts["s1"].scroll_from_bottom, 5);
+
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::Appearance);
+    assert!(input::handle_mouse(&mut sync, &mut state, wheel_up, &hits));
+    assert_eq!(state.transcripts["s1"].scroll_from_bottom, 5);
+
+    settings_actions::open_stats(&sync, &mut state);
+    assert!(input::handle_mouse(&mut sync, &mut state, wheel_up, &hits));
+    assert_eq!(state.transcripts["s1"].scroll_from_bottom, 5);
 }
 
 #[test]

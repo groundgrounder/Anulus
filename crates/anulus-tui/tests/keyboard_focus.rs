@@ -594,6 +594,429 @@ fn render_wide(state: &AppState) -> (Buffer, ui::layout::HitMap, Option<(u16, u1
 }
 
 #[test]
+fn read_only_preview_blocks_mutations_unknown_slash_paste_order_and_undo() {
+    let env = KbEnv::new();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+    let sid = state.active_session_id.clone().unwrap();
+    state.transcripts.get_mut(&sid).unwrap().active_turn = Some(TurnId(42));
+    state
+        .transcripts
+        .get_mut(&sid)
+        .unwrap()
+        .controls
+        .models
+        .push(anulus_core::agent::ModelOption {
+            id: "m1".into(),
+            name: "Model One".into(),
+            description: None,
+            thought_levels: Vec::new(),
+            default_thought_level_id: None,
+        });
+
+    // Unknown slash command keeps input and toasts instead of sending to the model.
+    state.composer.insert_str("/nonexistent");
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Enter));
+    assert_eq!(state.composer.text, "/nonexistent");
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("Unknown command"))
+    );
+    state.composer.clear();
+
+    // /cancel without active session shows an explicit toast.
+    let saved_sid = state.active_session_id.take();
+    assert!(anulus_tui::app::actions::execute_slash_line(
+        &mut sync, &mut state, "/cancel"
+    ));
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("No active session"))
+    );
+    state.active_session_id = saved_sid;
+
+    // Mixed paste order preserved & Ctrl+Z undoes in Default keymap.
+    state.composer.insert_str("before");
+    assert!(input::handle_paste(&mut state, "p1\np2\np3\np4"));
+    state.composer.insert_str("after");
+    assert_eq!(state.composer.pasted_blocks.len(), 1);
+    let cloned = state.composer.clone();
+    assert_eq!(
+        state.composer.take_payload(),
+        "before\np1\np2\np3\np4\nafter"
+    );
+    state.composer = cloned;
+    assert_eq!(state.composer.pasted_blocks.len(), 1);
+    input::handle_key(&mut sync, &mut state, ctrl('z'));
+    assert_eq!(state.composer.text, "before");
+
+    // Failed submit restores pasted chips intact.
+    state.active_session_id = Some("missing-session".into());
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Enter));
+    assert_eq!(state.composer.pasted_blocks.len(), 1);
+    state.active_session_id = Some(sid.clone());
+    state.composer.clear();
+
+    // History preview with truncated=true and Ok(None) title fallback.
+    state.history_preview = Some(anulus_tui::app::state::HistoryPreview {
+        session_id: "hist-9".into(),
+        workspace: "ws".into(),
+        role: Role::L3,
+        title: "hist-9".into(),
+        engine: "demo".into(),
+        model: None,
+        transcript: anulus_tui::app::state::SessionTranscript::default(),
+        truncated: true,
+    });
+    let (pbuf, phits, _) = render_wide(&state);
+    let plain = render_buffer_plain(&pbuf);
+    assert!(
+        plain.contains("Truncated"),
+        "banner missing Truncated:\n{plain}"
+    );
+    // Metadata row buttons must NOT register hit actions during read-only preview.
+    let meta_row = pbuf.area.height - 2;
+    for col in 0..pbuf.area.width {
+        if let Some(act) = phits.hit_test(col, meta_row) {
+            assert!(
+                !matches!(
+                    act,
+                    HitAction::OpenModelPicker
+                        | HitAction::OpenThoughtPicker
+                        | HitAction::OpenPermissionPicker
+                ),
+                "metadata action leaked in read-only preview: {act:?}"
+            );
+        }
+    }
+    // Model/thought/permission/cancel shortcuts are blocked during preview.
+    input::handle_key(&mut sync, &mut state, ctrl('o'));
+    assert!(state.picker.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Read-only preview"))
+    );
+    // Ctrl+C closes read-only preview WITHOUT cancelling the underlying running turn.
+    input::handle_key(&mut sync, &mut state, ctrl('c'));
+    assert!(state.history_preview.is_none());
+    assert_eq!(state.transcripts[&sid].active_turn, Some(TurnId(42)));
+}
+
+#[test]
+fn dynamic_approval_options_queue_count_sidebar_reachability_and_picker_scroll() {
+    let env = KbEnv::new();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+    let sid = state.active_session_id.clone().unwrap();
+
+    // Two queued approvals; first has custom label + RejectAlways and NO AllowAlways.
+    let tr = state.transcripts.get_mut(&sid).unwrap();
+    tr.pending_approvals.insert(
+        anulus_core::agent::ApprovalId(1),
+        anulus_core::agent::ApprovalRequest {
+            id: anulus_core::agent::ApprovalId(1),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Deploy?".into()),
+            options: vec![
+                anulus_core::agent::ApprovalOption {
+                    kind: anulus_core::agent::ApprovalOptionKind::AllowOnce,
+                    label: "Run Now".into(),
+                },
+                anulus_core::agent::ApprovalOption {
+                    kind: anulus_core::agent::ApprovalOptionKind::RejectAlways,
+                    label: "Block Forever".into(),
+                },
+            ],
+        },
+    );
+    tr.pending_approvals.insert(
+        anulus_core::agent::ApprovalId(2),
+        anulus_core::agent::ApprovalRequest {
+            id: anulus_core::agent::ApprovalId(2),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Second?".into()),
+            options: vec![],
+        },
+    );
+    let (buf, hits, _) = render_wide(&state);
+    let plain = render_buffer_plain(&buf);
+    assert!(plain.contains("1/2"), "missing queue count 1/2:\n{plain}");
+    assert!(plain.contains("Run Now"), "{plain}");
+    assert!(plain.contains("Block Forever"), "{plain}");
+    assert!(!plain.contains("Always Allow"), "{plain}");
+    // Verify hit regions emit ApprovalDecision::Select(0) and Select(1).
+    let mut saw_sel0 = false;
+    let mut saw_sel1 = false;
+    for row in 0..buf.area.height {
+        for col in 0..buf.area.width {
+            match hits.hit_test(col, row) {
+                Some(HitAction::DecideApproval {
+                    decision: anulus_core::agent::ApprovalDecision::Select(0),
+                    ..
+                }) => saw_sel0 = true,
+                Some(HitAction::DecideApproval {
+                    decision: anulus_core::agent::ApprovalDecision::Select(1),
+                    ..
+                }) => saw_sel1 = true,
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_sel0 && saw_sel1);
+
+    // Pressing 'a' when AllowAlways is absent must NOT trigger approval.
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('a')));
+    assert_eq!(state.transcripts[&sid].pending_approvals.len(), 2);
+    assert_eq!(state.composer.text, "a");
+    state.composer.clear();
+    // Pressing 'y' from Sidebar focus reaches the approval handler.
+    state.focus = Focus::Sidebar;
+    state.toast = None;
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        key(KeyCode::Char('y'))
+    ));
+    assert!(state.toast.is_some()); // host returns error/no pending, proving routing ran
+
+    // Slash picker > 8 items auto-scrolls items 9..=15 into view with counter.
+    state.focus = Focus::Composer;
+    state
+        .transcripts
+        .get_mut(&sid)
+        .unwrap()
+        .pending_approvals
+        .clear();
+    state.composer.insert_str("/");
+    state.picker = Some(PickerState::Slash {
+        selected: 10,
+        filter: "/".into(),
+    });
+    let (sbuf, _, _) = render_wide(&state);
+    let splain = render_buffer_plain(&sbuf);
+    assert!(splain.contains("11/"), "missing scroll counter:\n{splain}");
+    assert!(
+        splain.contains("› /"),
+        "selected item must stay visible:\n{splain}"
+    );
+
+    // Empty slash match renders localized empty state with no PickItem hit regions.
+    state.picker = Some(PickerState::Slash {
+        selected: 0,
+        filter: "/zzz".into(),
+    });
+    let (ebuf, ehits, _) = render_wide(&state);
+    assert!(render_buffer_plain(&ebuf).contains("No matching items"));
+    for row in 0..ebuf.area.height {
+        for col in 0..ebuf.area.width {
+            assert!(!matches!(
+                ehits.hit_test(col, row),
+                Some(HitAction::PickItem(_))
+            ));
+        }
+    }
+
+    // NewSessionNoTools placeholder is unselectable and emits no PickItem hit.
+    state.picker = Some(PickerState::NewSession {
+        step: anulus_tui::app::state::NewSessionStep::Tool,
+        selected: 0,
+        workspace: Some("ws".into()),
+        workspaces: vec![("ws".into(), Role::L1)],
+        engines: vec![],
+    });
+    let (nbuf, nhits, _) = render_wide(&state);
+    assert!(render_buffer_plain(&nbuf).contains("No tools configured"));
+    for row in 0..nbuf.area.height {
+        for col in 0..nbuf.area.width {
+            assert!(!matches!(
+                nhits.hit_test(col, row),
+                Some(HitAction::PickItem(_))
+            ));
+        }
+    }
+}
+
+#[test]
+fn multi_question_form_scroll_validation_header_desc_cursor_and_focus_hit() {
+    let env = KbEnv::new();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+    let sid = state.active_session_id.clone().unwrap();
+
+    let mut form = anulus_tui::app::state::UserInputFormState::new(UserInputRequest {
+        id: UserInputId(200),
+        turn: TurnId(1),
+        item: None,
+        title: Some("Survey".into()),
+        fields: vec![
+            UserInputField {
+                id: "tags".into(),
+                header: Some("Tag Header".into()),
+                label: "Pick tags".into(),
+                description: Some("Select one or more".into()),
+                kind: UserInputFieldKind::MultiSelect,
+                required: true,
+                allow_other: false,
+                is_secret: false,
+                options: (0..12)
+                    .map(|i| anulus_core::agent::UserInputOption {
+                        value: format!("v{i}"),
+                        label: format!("Opt {i}"),
+                        description: (i == 0).then(|| "First option desc".into()),
+                    })
+                    .collect(),
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+            UserInputField {
+                id: "sec".into(),
+                header: None,
+                label: "Secret pick".into(),
+                description: None,
+                kind: UserInputFieldKind::SingleSelect,
+                required: true,
+                allow_other: true,
+                is_secret: true,
+                options: vec![],
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+            UserInputField {
+                id: "flag".into(),
+                header: None,
+                label: "Confirm".into(),
+                description: None,
+                kind: UserInputFieldKind::Boolean,
+                required: false,
+                allow_other: false,
+                is_secret: false,
+                options: vec![],
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+            UserInputField {
+                id: "note".into(),
+                header: None,
+                label: "Note".into(),
+                description: None,
+                kind: UserInputFieldKind::Text,
+                required: false,
+                allow_other: false,
+                is_secret: false,
+                options: vec![],
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+        ],
+    });
+
+    // Required MultiSelect with min_items=None rejects empty submission.
+    assert!(matches!(
+        form.try_submit(anulus_tui::i18n::TuiLanguage::En),
+        anulus_tui::app::state::SubmitAttempt::Invalid
+    ));
+    // Select first option so validation moves to required secret Other field.
+    if let anulus_tui::app::state::FieldDraft::MultiSelect { selected } = &mut form.drafts[0] {
+        selected.insert(0);
+    }
+    if let anulus_tui::app::state::FieldDraft::SingleSelect {
+        using_other,
+        other_text,
+        ..
+    } = &mut form.drafts[1]
+    {
+        *using_other = true;
+        *other_text = "   ".into();
+    }
+    assert!(matches!(
+        form.try_submit(anulus_tui::i18n::TuiLanguage::En),
+        anulus_tui::app::state::SubmitAttempt::Invalid
+    ));
+
+    // Render header, description, option description, and scroll indicator.
+    form.field_cursor = 0;
+    form.option_cursor = 0;
+    state
+        .transcripts
+        .get_mut(&sid)
+        .unwrap()
+        .pending_user_inputs
+        .insert(UserInputId(200), form);
+    let (buf, _, _) = render_wide(&state);
+    let plain = render_buffer_plain(&buf);
+    assert!(plain.contains("Tag Header"), "{plain}");
+    assert!(plain.contains("Select one or more"), "{plain}");
+    assert!(plain.contains("First option desc"), "{plain}");
+
+    // Move to Boolean field (idx 2): Left/Right toggles option focus marker.
+    state
+        .transcripts
+        .get_mut(&sid)
+        .unwrap()
+        .pending_user_inputs
+        .get_mut(&UserInputId(200))
+        .unwrap()
+        .focus_field(2);
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Right));
+    let (bbuf, _, _) = render_wide(&state);
+    assert!(render_buffer_plain(&bbuf).contains("› ○ No"));
+
+    // Move to Text field (idx 3): verify FocusInputField hit region & cursor editing.
+    state
+        .transcripts
+        .get_mut(&sid)
+        .unwrap()
+        .pending_user_inputs
+        .get_mut(&UserInputId(200))
+        .unwrap()
+        .focus_field(3);
+    let (tbuf, thits, _) = render_wide(&state);
+    let mut saw_focus_hit = false;
+    for row in 0..tbuf.area.height {
+        for col in 0..tbuf.area.width {
+            if matches!(
+                thits.hit_test(col, row),
+                Some(HitAction::FocusInputField { field: 3, .. })
+            ) {
+                saw_focus_hit = true;
+            }
+        }
+    }
+    assert!(saw_focus_hit, "text field must expose FocusInputField hit");
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('a')));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('c')));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Left));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('b')));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Home));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Delete));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::End));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('d')));
+    if let anulus_tui::app::state::FieldDraft::Text { value } =
+        &state.transcripts[&sid].pending_user_inputs[&UserInputId(200)].drafts[3]
+    {
+        assert_eq!(value, "bcd");
+    } else {
+        panic!("expected text draft");
+    }
+}
+
+#[test]
 fn focus_isolation_honest_cursor_click_focus_and_wheel_routing() {
     let env = KbEnv::new();
     let mut sync = HostSync::new(env.host.clone(), None);
@@ -1714,7 +2137,39 @@ fn linux_safe_shortcuts_dual_ctrl_backslash_compact_panes_copy_and_mouse() {
     let mut sync = HostSync::new(env.host.clone(), None);
     let mut state = env.make_state();
 
-    // Ctrl+O opens model picker; Ctrl+M remains supported.
+    // Without listed models, Ctrl+O and Ctrl+M toast an explicit empty-model notice.
+    input::handle_key(&mut sync, &mut state, ctrl('o'));
+    assert!(state.picker.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("No models"))
+    );
+    state.toast = None;
+    input::handle_key(&mut sync, &mut state, ctrl('m'));
+    assert!(state.picker.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(msg, _)| msg.contains("No models"))
+    );
+    // With populated models, both Ctrl+O and Ctrl+M open the picker.
+    let sid = state.active_session_id.clone().unwrap();
+    state
+        .transcripts
+        .get_mut(&sid)
+        .unwrap()
+        .controls
+        .models
+        .push(anulus_core::agent::ModelOption {
+            id: "m-test".into(),
+            name: "Model Test".into(),
+            description: None,
+            thought_levels: Vec::new(),
+            default_thought_level_id: None,
+        });
     input::handle_key(&mut sync, &mut state, ctrl('o'));
     assert!(matches!(state.picker, Some(PickerState::Model { .. })));
     input::handle_key(&mut sync, &mut state, key(KeyCode::Esc));

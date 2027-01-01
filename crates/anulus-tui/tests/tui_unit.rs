@@ -87,6 +87,15 @@ fn all_ten_presets_meet_wcag_aa_contrast_and_ansi_has_no_rgb() {
             ("fg", theme.fg),
             ("fg_secondary", theme.fg_secondary),
             ("muted", theme.muted),
+            ("accent", theme.accent),
+            ("heading", theme.heading),
+            ("link", theme.link),
+            ("warn", theme.warn),
+            ("ok", theme.ok),
+            ("err", theme.err),
+            ("syn_kw", theme.syn_kw),
+            ("syn_str", theme.syn_str),
+            ("syn_num", theme.syn_num),
         ] {
             for (bg_name, bg) in [("base", theme.base), ("mantle", theme.mantle)] {
                 let ratio = contrast_ratio(fg, bg).expect("rgb contrast");
@@ -95,6 +104,22 @@ fn all_ten_presets_meet_wcag_aa_contrast_and_ansi_has_no_rgb() {
                     "preset {name}: {fg_name} vs {bg_name} contrast {ratio:.2} < 4.5"
                 );
             }
+        }
+        for (pair_name, fg, bg) in [
+            ("accent_on_fill/accent", theme.accent_on_fill, theme.accent),
+            ("fg/accent_wash", theme.fg, theme.accent_wash),
+            ("fg/chip_bg", theme.fg, theme.chip_bg),
+            ("link/chip_bg", theme.link, theme.chip_bg),
+            ("fg/warn_wash", theme.fg, theme.warn_wash),
+            ("fg/ok_wash", theme.fg, theme.ok_wash),
+            ("fg/err_wash", theme.fg, theme.err_wash),
+            ("err/err_wash", theme.err, theme.err_wash),
+        ] {
+            let ratio = contrast_ratio(fg, bg).expect("rgb contrast");
+            assert!(
+                ratio >= 4.5,
+                "preset {name}: {pair_name} contrast {ratio:.2} < 4.5"
+            );
         }
     }
 
@@ -662,4 +687,237 @@ fn put_text_expands_tabs_and_preserves_grapheme_clusters() {
         ratatui_core::buffer::CellDiffOption::Skip
     );
     assert_eq!(ui::layout::display_width("a\tb\te\u{0301}👨‍👩‍👧‍👦"), 11);
+}
+
+#[test]
+fn helix_theme_parsing_discovery_symlink_relative_and_ansi_mermaid() {
+    use anulus_tui::{
+        diagram::{
+            DEFAULT_CELL_PX, DiagramCache, fallback::render_ascii_diagram, kitty::ImageRegistry,
+        },
+        theme::{discover_theme_options, load_theme_with_config_path, parse_theme_toml},
+    };
+    use std::collections::HashSet;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real_dir = tmp.path().join("real");
+    let link_dir = tmp.path().join("link");
+    fs::create_dir_all(real_dir.join("themes")).unwrap();
+    fs::create_dir_all(&link_dir).unwrap();
+    let real_cfg = real_dir.join("config.toml");
+    fs::write(&real_cfg, "").unwrap();
+    let link_cfg = link_dir.join("config.toml");
+    std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+    fs::write(
+        real_dir.join("themes/noctalia.toml"),
+        r##"
+inherits = "catppuccin_mocha"
+[palette]
+bg = "#ffffff"
+fg = "#111111"
+accent = "#0044aa"
+"##,
+    )
+    .unwrap();
+
+    // Discovers noctalia from symlink target parent, and omits missing `custom`.
+    let options = discover_theme_options(Some(&link_dir), Some(&link_cfg));
+    assert!(options.contains(&"noctalia".to_owned()), "{options:?}");
+    assert!(!options.contains(&"custom".to_owned()), "{options:?}");
+
+    // Relative path `themes/noctalia.toml` resolves relative to config_dir / symlink target.
+    let rel = load_theme_with_config_path("themes/noctalia.toml", Some(&link_dir), Some(&link_cfg));
+    assert!(rel.warning.is_none(), "{:?}", rel.warning);
+    assert_eq!(rel.theme.base, Color::Rgb(0xff, 0xff, 0xff));
+    assert!(!rel.theme.is_dark);
+    // Derived colors recomputed to WCAG AA >= 4.5.
+    assert!(contrast_ratio(rel.theme.accent_on_fill, rel.theme.accent).unwrap() >= 4.5);
+    assert!(contrast_ratio(rel.theme.fg, rel.theme.accent_wash).unwrap() >= 4.5);
+    assert!(contrast_ratio(rel.theme.fg, rel.theme.chip_bg).unwrap() >= 4.5);
+    assert!(contrast_ratio(rel.theme.fg, rel.theme.warn_wash).unwrap() >= 4.5);
+    assert!(contrast_ratio(rel.theme.fg, rel.theme.ok_wash).unwrap() >= 4.5);
+    assert!(contrast_ratio(rel.theme.fg, rel.theme.err_wash).unwrap() >= 4.5);
+    assert!(contrast_ratio(rel.theme.fg_secondary, rel.theme.base).unwrap() >= 4.5);
+
+    // Helix `[ui.*]`, `[markup.*]`, `[diagnostic.*]`, and unknown-key aggregation.
+    let helix = parse_theme_toml(
+        "helix_test",
+        r##"
+[palette]
+paper = "#fafafa"
+ink = "#112233"
+[ui.background]
+bg = "paper"
+[ui.text]
+fg = "ink"
+[ui.selection]
+bg = "#ddeeff"
+[markup.heading]
+fg = "#6622aa"
+[diagnostic.error]
+fg = "#aa1122"
+[bogus.section]
+fg = "#000000"
+"##,
+    );
+    assert_eq!(helix.theme.base, Color::Rgb(0xfa, 0xfa, 0xfa));
+    assert_eq!(helix.theme.fg, Color::Rgb(0x11, 0x22, 0x33));
+    assert_eq!(helix.theme.row_active, Color::Rgb(0xdd, 0xee, 0xff));
+    assert_eq!(helix.theme.heading, Color::Rgb(0x66, 0x22, 0xaa));
+    assert_eq!(helix.theme.err, Color::Rgb(0xaa, 0x11, 0x22));
+    assert!(
+        helix
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("bogus.section"))
+    );
+
+    // ANSI theme refuses opaque dark-rectangle rasterization.
+    let cache = DiagramCache::new();
+    assert!(
+        cache
+            .render_graphics("flowchart LR\nA-->B", 40, DEFAULT_CELL_PX, &ansi())
+            .is_none()
+    );
+
+    // ImageRegistry protects same-frame images from LRU eviction.
+    let mut reg = ImageRegistry::new(2);
+    reg.begin_frame();
+    let id1 = reg.ensure_uploaded(1, 4, 2, b"a");
+    let id2 = reg.ensure_uploaded(2, 4, 2, b"b");
+    let id3 = reg.ensure_uploaded(3, 4, 2, b"c");
+    assert_eq!(reg.len(), 3);
+    let visible: HashSet<u32> = [id1, id3].into_iter().collect();
+    reg.end_frame(&visible);
+    assert_eq!(reg.len(), 2);
+    let apc = String::from_utf8_lossy(&reg.take_pending_apc()).to_string();
+    assert!(apc.contains(&format!("a=d,d=I,i={id2},")));
+    assert!(!apc.contains(&format!("a=d,d=I,i={id1},")));
+
+    // ASCII fallback keeps isolated graph node and marks >40 line truncation.
+    let graph_with_iso = "flowchart LR\nA[Start] --> B[End]\nISO[Lonely]";
+    let rendered = render_ascii_diagram(graph_with_iso).unwrap().join("\n");
+    assert!(rendered.contains("Lonely"), "{rendered}");
+    let mut long_graph = String::from("flowchart TD\n");
+    for i in 0..45 {
+        long_graph.push_str(&format!("  A{i} --> B{i}\n"));
+    }
+    let long_lines = render_ascii_diagram(&long_graph).unwrap();
+    assert_eq!(
+        long_lines.len(),
+        40,
+        "got {} lines:\n{}",
+        long_lines.len(),
+        long_lines.join("\n")
+    );
+    assert!(long_lines.last().unwrap().contains("… (+"));
+}
+
+#[test]
+fn three_breakpoint_narrow_frames_hotzones_and_statusline_cleanliness() {
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Auto,
+        false,
+        None,
+        None,
+    );
+    let mut exited = sample_session("exit-1", "root", Role::L1, None);
+    exited.protocol.state = SessionState::Exited;
+    state.apply_overview(HostOverview {
+        workspaces: vec![WorkspaceOverview {
+            id: "root".into(),
+            path: PathBuf::from("."),
+            role: Role::L1,
+            parent: None,
+        }],
+        tasks: Vec::new(),
+        sessions: vec![exited],
+        pending_dispatches: Vec::new(),
+        batches: Vec::new(),
+        locks: Vec::new(),
+        undelivered_receipts: Vec::new(),
+        diagnostics: BTreeMap::new(),
+    });
+
+    // 100x30 Dual English sidebar shows `+ New` even when focused.
+    state.focus = anulus_tui::app::state::Focus::Sidebar;
+    let mut b100 = Buffer::empty(Rect::new(0, 0, 100, 30));
+    ui::render(&state, &mut b100);
+    let p100 = render_buffer_plain(&b100);
+    assert!(p100.contains("+ New"), "100x30 EN missing + New:\n{p100}");
+
+    // 120x36 and 160x44 exited session buttons are complete without truncation.
+    for (w, h) in [(120u16, 36u16), (160, 44)] {
+        let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
+        ui::render(&state, &mut buf);
+        let plain = render_buffer_plain(&buf);
+        assert!(plain.contains("Retry Connection"), "{w}x{h}:\n{plain}");
+        assert!(plain.contains("Remove from List"), "{w}x{h}:\n{plain}");
+    }
+
+    // 40x14 Compact English top nav shows all 3 panes and statusline has no dangling `·`.
+    state.viewport_cols = 40;
+    state.viewport_rows = 14;
+    state.compact_pane = CompactPane::Session;
+    let mut b40 = Buffer::empty(Rect::new(0, 0, 40, 14));
+    ui::render(&state, &mut b40);
+    let p40 = render_buffer_plain(&b40);
+    let first_line = p40.lines().next().unwrap_or("");
+    assert!(first_line.contains("Workspaces"), "{first_line}");
+    assert!(first_line.contains("Session"), "{first_line}");
+    assert!(first_line.contains("Files"), "{first_line}");
+    let status_line = p40.lines().last().unwrap_or("").trim_end();
+    assert!(
+        !status_line.ends_with('·'),
+        "statusline ended with dangling separator: '{status_line}'"
+    );
+
+    // 40x14 Settings shows all 4 tabs and scrolls selected row 4 into view.
+    state.overlay = Some(anulus_tui::app::state::OverlayState::Settings(
+        anulus_tui::app::state::SettingsState {
+            tab: anulus_tui::app::state::SettingsTab::Appearance,
+            selected: 4,
+            scroll: 0,
+            tui_draft: anulus_core::TuiConfig::default(),
+            host_draft: anulus_core::HostDaemonConfig::default(),
+            theme_options: vec!["catppuccin_mocha".into()],
+            tools: Vec::new(),
+            profiles: BTreeMap::new(),
+            profile_descriptions: BTreeMap::new(),
+            routing_profile_idx: 0,
+            routing_candidate_idx: 0,
+            routing_scroll: 0,
+            custom_theme_editor: None,
+        },
+    ));
+    let mut sb40 = Buffer::empty(Rect::new(0, 0, 40, 14));
+    ui::render(&state, &mut sb40);
+    let sp40 = render_buffer_plain(&sb40);
+    for lbl in ["Look", "Host", "Tools", "Route"] {
+        assert!(sp40.contains(lbl), "missing tab {lbl} at 40x14:\n{sp40}");
+    }
+    assert!(
+        sp40.contains("Edit Custom Theme"),
+        "selected row 4 must scroll into view at 40x14:\n{sp40}"
+    );
+
+    // 40x14 Stats keeps all 4 time windows and all 3 export buttons visible.
+    state.overlay = Some(anulus_tui::app::state::OverlayState::Stats(Box::default()));
+    let mut st40 = Buffer::empty(Rect::new(0, 0, 40, 14));
+    ui::render(&state, &mut st40);
+    let stp40 = render_buffer_plain(&st40);
+    for tok in ["7d", "15d", "30d", "All", "MD", "CSV", "JSON"] {
+        assert!(stp40.contains(tok), "missing {tok} at 40x14:\n{stp40}");
+    }
+
+    // HitMap::pane_at uses reverse priority matching hit_test.
+    let mut map = ui::layout::HitMap::default();
+    map.push(
+        Rect::new(0, 0, 20, 10),
+        ui::layout::HitAction::FocusComposer,
+    );
+    map.push(Rect::new(5, 2, 10, 5), ui::layout::HitAction::FocusFiles);
+    assert_eq!(map.pane_at(6, 3), Some(ui::layout::HitPane::Files));
 }
