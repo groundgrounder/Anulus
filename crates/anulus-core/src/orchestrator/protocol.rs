@@ -34,6 +34,10 @@ pub(super) struct Dispatch {
     pub proxy_override: ProxyOverride,
     pub parent_job_id: Option<String>,
     pub summary: Option<String>,
+    #[serde(default)]
+    pub target_host: Option<String>,
+    #[serde(default)]
+    pub verify_host: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]

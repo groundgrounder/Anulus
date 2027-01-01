@@ -13,6 +13,11 @@ use crate::{
     },
 };
 
+pub(super) struct VerifyParentInfo {
+    pub engine: Option<String>,
+    pub family: Option<String>,
+}
+
 impl State {
     pub(super) fn inherited_permission_mode(&self, caller: &str) -> Option<ProtocolPermissionMode> {
         use anulus_agent::{PermissionMode, SessionState};
@@ -31,6 +36,16 @@ impl State {
         identity: &Identity,
         request: Dispatch,
     ) -> Result<(Job, PathBuf)> {
+        let (job, root, _) = self.prepare_dispatch_common(identity, request, true)?;
+        Ok((job, root))
+    }
+
+    pub(super) fn prepare_dispatch_common(
+        &self,
+        identity: &Identity,
+        request: Dispatch,
+        resolve_stack: bool,
+    ) -> Result<(Job, PathBuf, Option<VerifyParentInfo>)> {
         if !self.registry.contains(&identity.session_id) {
             return Err(denied("the dispatching session has ended"));
         }
@@ -336,45 +351,58 @@ impl State {
             Role::Verify => verify_profile(&self.config, request.tier).into(),
             _ => "general".into(),
         });
-        let stack = match verify_parent {
-            Some(parent) => {
-                let mut overrides = request.stack_override.unwrap_or_default();
-                if let Some(model) = request.model_override.as_ref() {
-                    // Do the heterogeneity check after applying the override.
-                    if overrides.is_empty() {
-                        overrides = configured_chain(&self.config.profiles, &profile, true)
-                            .cloned()
-                            .unwrap_or_default();
-                    }
-                    if overrides.is_empty() {
-                        return Err(HostError::invalid(
-                            "verification model override requires a configured route",
-                        ));
-                    }
-                    for candidate in &mut overrides {
-                        if candidate.model.as_ref() != Some(model) {
-                            candidate.model_family = None;
+        let stack = if resolve_stack {
+            match verify_parent {
+                Some(parent) => {
+                    let mut overrides = request.stack_override.unwrap_or_default();
+                    if let Some(model) = request.model_override.as_ref() {
+                        // Do the heterogeneity check after applying the override.
+                        if overrides.is_empty() {
+                            overrides = configured_chain(&self.config.profiles, &profile, true)
+                                .cloned()
+                                .unwrap_or_default();
                         }
-                        candidate.model = Some(model.clone());
+                        if overrides.is_empty() {
+                            return Err(HostError::invalid(
+                                "verification model override requires a configured route",
+                            ));
+                        }
+                        for candidate in &mut overrides {
+                            if candidate.model.as_ref() != Some(model) {
+                                candidate.model_family = None;
+                            }
+                            candidate.model = Some(model.clone());
+                        }
                     }
+                    select_verify_candidate(
+                        &self.config,
+                        &profile,
+                        parent.engine.as_deref().unwrap_or_default(),
+                        parent.model_family.as_deref().unwrap_or(UNKNOWN_FAMILY),
+                        Some(&overrides),
+                    )
                 }
-                select_verify_candidate(
+                None => select_ordered_candidate(
                     &self.config,
                     &profile,
-                    parent.engine.as_deref().unwrap_or_default(),
-                    parent.model_family.as_deref().unwrap_or(UNKNOWN_FAMILY),
-                    Some(&overrides),
-                )
+                    request.stack_override.as_deref(),
+                    request.model_override.as_deref(),
+                    request.role == Role::Verify,
+                ),
             }
-            None => select_ordered_candidate(
-                &self.config,
-                &profile,
-                request.stack_override.as_deref(),
-                request.model_override.as_deref(),
-                request.role == Role::Verify,
-            ),
-        }
-        .map_err(HostError::operation)?;
+            .map_err(HostError::operation)?
+        } else {
+            SelectedStack {
+                engine: "remote".into(),
+                model: request.model_override,
+                model_family: UNKNOWN_FAMILY.into(),
+                thought_level: None,
+            }
+        };
+        let verify_parent_info = verify_parent.map(|parent| VerifyParentInfo {
+            engine: parent.engine.clone(),
+            family: parent.model_family.clone(),
+        });
         let job = Job {
             id: new_id("job")?,
             session_id: new_id("sess")?,
@@ -411,7 +439,7 @@ impl State {
             created_worktree: None,
             read_only_snapshot: None,
         };
-        Ok((job, target_root))
+        Ok((job, target_root, verify_parent_info))
     }
 
     fn register_dispatch(
@@ -812,10 +840,28 @@ fn apply_subproject(root: &Path, subproject: &Path, default_path: &Path) -> Resu
 }
 
 pub(super) fn dispatch(
-    state: &Mutex<State>,
+    state: &Arc<Mutex<State>>,
     identity: &Identity,
     request: Dispatch,
 ) -> Result<Value> {
+    let target_host = request
+        .target_host
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    if let Some(peer_id) = target_host {
+        let local_host_id = {
+            let guard = state.lock().unwrap();
+            guard
+                .config
+                .effective_host_id(&guard.options.host)
+                .to_owned()
+        };
+        if peer_id != local_host_id {
+            return remote_dispatch::dispatch_remote(state, identity, request, peer_id);
+        }
+    }
     let deadline = Instant::now() + crate::bus::DISPATCH_TIMEOUT - Duration::from_secs(5);
     let mode = request.notify_mode;
     let (job, root, pending, path_env) = {
@@ -852,14 +898,21 @@ pub(super) fn dispatch(
     result
 }
 
-pub(super) fn confirm_dispatch(state: &Mutex<State>, job_id: &str, allow: bool) -> Result<Value> {
-    if state
-        .lock()
-        .unwrap()
-        .pending_open_sessions
-        .contains_key(job_id)
+pub(super) fn confirm_dispatch(
+    state: &Arc<Mutex<State>>,
+    job_id: &str,
+    allow: bool,
+) -> Result<Value> {
     {
-        return open_session::confirm_open_session(state, job_id, allow);
+        let guard = state.lock().unwrap();
+        if guard.pending_open_sessions.contains_key(job_id) {
+            drop(guard);
+            return open_session::confirm_open_session(state, job_id, allow);
+        }
+        if guard.is_remote_job(job_id) {
+            drop(guard);
+            return remote_dispatch::confirm_remote_dispatch(state, job_id, allow);
+        }
     }
     let (job, caller, root, path_env) = {
         let mut state = state.lock().unwrap();

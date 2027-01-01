@@ -175,15 +175,19 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.has_active_sessions();
         }
-        !self.state.lock().unwrap().protocols.is_empty()
+        let state = self.state.lock().unwrap();
+        !state.protocols.is_empty() || !state.remote_sessions.is_empty()
     }
 
     pub fn has_running_work(&self) -> bool {
         if let Some(remote) = &self.remote {
             return remote.has_running_work();
         }
+        let unacked = self.has_unacked_remote_jobs();
         let state = self.state.lock().unwrap();
-        !state.pending_auto_verify.is_empty()
+        unacked
+            || !state.remote_sessions.is_empty()
+            || !state.pending_auto_verify.is_empty()
             || !state.pending_completions.is_empty()
             || !state.closing_rollbacks.is_empty()
             || state
@@ -1034,6 +1038,30 @@ impl State {
                     .map(|protocol| self.structured_overview(id, session, protocol))
             })
             .collect();
+        sessions.extend(self.remote_sessions.iter().map(|(id, proxy)| {
+            let job = self.jobs.get(&proxy.job_id);
+            SessionOverview {
+                session_id: id.clone(),
+                label: None,
+                title: None,
+                brief_version: job.map(|j| j.version.to_string()),
+                role: job.map_or(Role::L3, |j| j.role),
+                workspace: job.map_or_else(String::new, |j| j.target.clone()),
+                cwd: job.map_or_else(PathBuf::new, |j| j.cwd.clone()),
+                engine: job.map_or_else(|| "remote".into(), |j| j.stack.engine.clone()),
+                model: proxy.observed.model.clone(),
+                requested_model: job.and_then(|j| j.stack.model.clone()),
+                job_id: Some(proxy.job_id.clone()),
+                task_id: job.map(|j| j.task.clone()),
+                governance_workspace: job.map(|j| j.workspace.clone()),
+                parent_session_id: job.map(|j| j.caller_session.clone()),
+                parent_job_id: job.and_then(|j| j.parent.clone()),
+                handoff_origin: None,
+                batch_id: job.and_then(|j| j.batch.clone()),
+                waiting_reply: job.is_some_and(|j| j.phase == Phase::GapBlocked),
+                protocol: proxy.protocol.clone(),
+            }
+        }));
         sessions.extend(self.closing_rollbacks.values().cloned());
         sessions.extend(
             self.exited

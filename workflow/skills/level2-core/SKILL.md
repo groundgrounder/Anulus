@@ -48,7 +48,7 @@ MCP `initialize.instructions` 与工具描述提供常驻契约。上下文压�
   - 高难度架构设计、疑难根因定位与深度只读审计 → 升级 `analysis`（**不用于写代码**）；
   - 长文起草、方案文档与文风润色 → 派 `writing`。
 - 验收默认使用 `verify`（也可按 `profile_descriptions` 选用自定义 `verify_*` 验收路由）。旧执行名称 `cheap`、`default`、`code_strict`、`hardcore` 和旧验收名称 `verify_cross`、`verify_standard`、`verify_strict` 继续兼容。分档、选型差异与回退规则见[协议](../../protocol.md)。
-- **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。
+- **单发**：调用 `anulus_dispatch`（代码/正文类任务开启 `auto_verify=true`，交付后由宿主自动衔接 `VERIFY` 并在验收完一次性唤醒 L2）。需要跨机执行时，先查看 `anulus_status` 返回的 `available_peers`（确认在线状态、能力与逻辑仓库 `repos`），再传 `target_host="<peer_id>"`（`auto_verify=true` 默认在同一目标机验收，可用 `verify_host` 显式覆盖）；远端写仓新提交自动回流至本地独立分支 `remote/<task_id>-<brief_version>`（绝不动 `main`、绝不 `push`）。
 - **跳过自动验收开关**：`skip_auto_verify` 默认 `false`；用户开启后，宿主跳过 L3 交付后的自动独立验收并直接向 L2 投递 `role=L3 status=delivered`（L2 核查 L3 报告后自主决定后续推进，仍可在需要时显式手动调用 `anulus_dispatch(role="VERIFY")`）。
 - **并行复数派发**（如双盲全量测试、多视角审计或独立模块并行实现）：为同组任务分配共享 `batch_id`；只读任务设 `access_mode="read_only"`（共享读锁同目录并行），写入任务为每路分配独立 `git worktree` 或目录；需综合对照时设 `notify_mode="on_batch_complete"` 等待整批齐活后一次性唤醒。
 - **停顿与错误处置边界**：

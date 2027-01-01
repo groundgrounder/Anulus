@@ -887,6 +887,526 @@ fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+pub(crate) const MAX_RECENT_COMMITS: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteWorktree {
+    pub repo_root: PathBuf,
+    pub worktree_dir: PathBuf,
+    pub branch: Option<String>,
+    pub incoming_ref: Option<String>,
+    pub execution_cwd: PathBuf,
+}
+
+pub(crate) fn is_valid_git_oid(oid: &str) -> bool {
+    (oid.len() == 40 || oid.len() == 64)
+        && oid
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+pub(crate) fn head_commit(path_env: Option<&OsStr>, cwd: &Path) -> Result<String> {
+    let output = run_git(path_env, cwd, &["rev-parse", "--verify", "HEAD"])?;
+    if !output.status.success() {
+        return Err(dirty(format!(
+            "git repository at {} has no valid HEAD commit: {}",
+            cwd.display(),
+            git_stderr(&output)
+        )));
+    }
+    let oid = git_stdout(&output);
+    if !is_valid_git_oid(&oid) {
+        return Err(HostError::operation("git returned an invalid HEAD OID"));
+    }
+    Ok(oid)
+}
+
+pub(crate) fn recent_commits(
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+    limit: usize,
+) -> Result<Vec<String>> {
+    let bounded = limit.clamp(1, MAX_RECENT_COMMITS);
+    let max_arg = format!("--max-count={bounded}");
+    let output = run_git(path_env, cwd, &["rev-list", &max_arg, "HEAD"])?;
+    if !output.status.success() {
+        return Err(HostError::operation(format!(
+            "git rev-list failed: {}",
+            git_stderr(&output)
+        )));
+    }
+    let commits = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_valid_git_oid(line))
+        .map(str::to_owned)
+        .collect();
+    Ok(commits)
+}
+
+pub(crate) fn commit_exists(path_env: Option<&OsStr>, repo_root: &Path, oid: &str) -> Result<bool> {
+    if !is_valid_git_oid(oid) {
+        return Err(HostError::invalid("invalid git commit OID"));
+    }
+    let spec = format!("{oid}^{{commit}}");
+    let output = run_git(path_env, repo_root, &["cat-file", "-e", &spec])?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if output.status.code() == Some(1) || output.status.code() == Some(128) {
+        return Ok(false);
+    }
+    Err(HostError::operation(format!(
+        "git cat-file failed: {}",
+        git_stderr(&output)
+    )))
+}
+
+pub(crate) fn check_commits(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    base_commit: &str,
+    recent: &[String],
+) -> Result<(bool, Option<String>)> {
+    if !is_valid_git_oid(base_commit) {
+        return Err(HostError::invalid("invalid base_commit OID"));
+    }
+    if worktree_toplevel(path_env, repo_root)?.is_none() {
+        return Err(HostError::invalid(format!(
+            "configured level3 path {} is not a git repository",
+            repo_root.display()
+        )));
+    }
+    if commit_exists(path_env, repo_root, base_commit)? {
+        return Ok((true, Some(base_commit.to_owned())));
+    }
+    for oid in recent.iter().take(MAX_RECENT_COMMITS) {
+        if is_valid_git_oid(oid) && commit_exists(path_env, repo_root, oid)? {
+            return Ok((false, Some(oid.clone())));
+        }
+    }
+    Ok((false, None))
+}
+
+pub(crate) fn is_ancestor(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    ancestor: &str,
+    descendant: &str,
+) -> Result<bool> {
+    if !is_valid_git_oid(ancestor) || !is_valid_git_oid(descendant) {
+        return Err(HostError::invalid("invalid git commit OID"));
+    }
+    let output = run_git(
+        path_env,
+        repo_root,
+        &["merge-base", "--is-ancestor", ancestor, descendant],
+    )?;
+    if output.status.success() {
+        return Ok(true);
+    }
+    if output.status.code() == Some(1) {
+        return Ok(false);
+    }
+    Err(HostError::operation(format!(
+        "git merge-base failed: {}",
+        git_stderr(&output)
+    )))
+}
+
+fn is_safe_bundle_ref(target_ref: &str) -> bool {
+    target_ref == "HEAD"
+        || (target_ref.starts_with("refs/")
+            && !target_ref.contains("..")
+            && !target_ref
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control()))
+}
+
+pub(crate) fn create_bundle(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    from_common: Option<&str>,
+    target_ref: &str,
+    bundle_path: &Path,
+) -> Result<()> {
+    if !is_safe_bundle_ref(target_ref) {
+        return Err(HostError::invalid("invalid git bundle target ref"));
+    }
+    if let Some(common) = from_common
+        && !is_valid_git_oid(common)
+    {
+        return Err(HostError::invalid("invalid common ancestor OID"));
+    }
+    let bundle_arg = bundle_path
+        .to_str()
+        .ok_or_else(|| HostError::operation("bundle path must be valid UTF-8"))?;
+    let exclude;
+    let mut args = vec!["bundle", "create", bundle_arg, target_ref];
+    if let Some(common) = from_common {
+        exclude = format!("^{common}");
+        args.push(&exclude);
+    }
+    let output = run_git(path_env, repo_root, &args)?;
+    if !output.status.success() {
+        return Err(HostError::operation(format!(
+            "git bundle create failed: {}",
+            git_stderr(&output)
+        )));
+    }
+    Ok(())
+}
+
+fn read_bundle_head(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    bundle_path: &Path,
+) -> Result<(String, String)> {
+    let bundle_arg = bundle_path
+        .to_str()
+        .ok_or_else(|| HostError::operation("bundle path must be valid UTF-8"))?;
+    let verify = run_git(path_env, repo_root, &["bundle", "verify", bundle_arg])?;
+    if !verify.status.success() {
+        return Err(HostError::invalid(format!(
+            "git bundle verification failed: {}",
+            git_stderr(&verify)
+        )));
+    }
+    let heads = run_git(path_env, repo_root, &["bundle", "list-heads", bundle_arg])?;
+    if !heads.status.success() {
+        return Err(HostError::operation(format!(
+            "git bundle list-heads failed: {}",
+            git_stderr(&heads)
+        )));
+    }
+    let line = String::from_utf8_lossy(&heads.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| HostError::invalid("git bundle contains no refs"))?
+        .to_owned();
+    let (oid, src_ref) = line
+        .split_once(char::is_whitespace)
+        .ok_or_else(|| HostError::invalid("malformed git bundle head entry"))?;
+    let src_ref = src_ref.trim();
+    if !is_valid_git_oid(oid) || !is_safe_bundle_ref(src_ref) {
+        return Err(HostError::invalid("git bundle head entry is invalid"));
+    }
+    Ok((oid.to_owned(), src_ref.to_owned()))
+}
+
+pub(crate) fn incoming_ref_name(job_id: &str) -> Result<String> {
+    if !crate::paths::identifier(job_id) {
+        return Err(HostError::invalid("invalid job_id for incoming git ref"));
+    }
+    Ok(format!("refs/anulus/incoming/{job_id}"))
+}
+
+pub(crate) fn import_incoming_bundle(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    bundle_path: &Path,
+    job_id: &str,
+) -> Result<(String, String)> {
+    let dest_ref = incoming_ref_name(job_id)?;
+    let (oid, src_ref) = read_bundle_head(path_env, repo_root, bundle_path)?;
+    let bundle_arg = bundle_path
+        .to_str()
+        .ok_or_else(|| HostError::operation("bundle path must be valid UTF-8"))?;
+    let refspec = format!("+{src_ref}:{dest_ref}");
+    let fetch = run_git(
+        path_env,
+        repo_root,
+        &["fetch", "--no-tags", "--force", bundle_arg, &refspec],
+    )?;
+    if !fetch.status.success() {
+        return Err(HostError::operation(format!(
+            "failed to import incoming git bundle: {}",
+            git_stderr(&fetch)
+        )));
+    }
+    Ok((oid, dest_ref))
+}
+
+fn validate_safe_subdir(subdir: &str) -> Result<PathBuf> {
+    if subdir.is_empty() || subdir == "." {
+        return Ok(PathBuf::new());
+    }
+    if subdir.contains('\0') {
+        return Err(HostError::invalid("repo_subdir must not contain NUL bytes"));
+    }
+    let path = Path::new(subdir);
+    if path.is_absolute() {
+        return Err(HostError::invalid("repo_subdir must be relative"));
+    }
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => continue,
+            Component::Normal(seg) if seg != OsStr::new(".git") => clean.push(seg),
+            _ => {
+                return Err(HostError::invalid(
+                    "repo_subdir contains forbidden path component",
+                ));
+            }
+        }
+    }
+    Ok(clean)
+}
+
+pub(crate) struct RemoteWorktreeRequest<'a> {
+    pub repo_root: &'a Path,
+    pub worktree_dir: &'a Path,
+    pub task_id: &'a str,
+    pub start_commit: &'a str,
+    pub repo_subdir: Option<&'a str>,
+    pub read_only: bool,
+    pub incoming_ref: Option<String>,
+}
+
+pub(crate) fn create_remote_job_worktree(
+    path_env: Option<&OsStr>,
+    request: RemoteWorktreeRequest<'_>,
+) -> Result<RemoteWorktree> {
+    let RemoteWorktreeRequest {
+        repo_root,
+        worktree_dir,
+        task_id,
+        start_commit,
+        repo_subdir,
+        read_only,
+        incoming_ref,
+    } = request;
+    if !is_valid_git_oid(start_commit) {
+        return Err(HostError::invalid("invalid start_commit OID"));
+    }
+    if !commit_exists(path_env, repo_root, start_commit)? {
+        return Err(HostError::invalid(format!(
+            "commit {start_commit} is not present in target repository"
+        )));
+    }
+    let subdir = match repo_subdir {
+        Some(raw) => validate_safe_subdir(raw)?,
+        None => PathBuf::new(),
+    };
+    if worktree_dir.exists() {
+        let _ = fs::remove_dir_all(worktree_dir);
+    }
+    if let Some(parent) = worktree_dir.parent() {
+        fs::create_dir_all(parent).map_err(HostError::operation)?;
+    }
+    let wt_arg = worktree_dir
+        .to_str()
+        .ok_or_else(|| HostError::operation("worktree path must be valid UTF-8"))?;
+    let branch = if read_only {
+        let add = run_git(
+            path_env,
+            repo_root,
+            &["worktree", "add", "--detach", wt_arg, start_commit],
+        )?;
+        if !add.status.success() {
+            return Err(HostError::operation(format!(
+                "git worktree add --detach failed: {}",
+                git_stderr(&add)
+            )));
+        }
+        None
+    } else {
+        let prefix = sanitize_slug(task_id);
+        let mut chosen = None;
+        for _ in 0..8 {
+            let suffix = random_hex::<4>().map_err(HostError::operation)?;
+            let candidate = format!("remote/{prefix}-{suffix}");
+            let check = run_git(
+                path_env,
+                repo_root,
+                &[
+                    "show-ref",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{candidate}"),
+                ],
+            )?;
+            if !check.status.success() {
+                chosen = Some(candidate);
+                break;
+            }
+        }
+        let branch_name = chosen.ok_or_else(|| {
+            HostError::operation("failed to allocate a unique remote worktree branch")
+        })?;
+        let add = run_git(
+            path_env,
+            repo_root,
+            &["worktree", "add", "-b", &branch_name, wt_arg, start_commit],
+        )?;
+        if !add.status.success() {
+            return Err(HostError::operation(format!(
+                "git worktree add failed: {}",
+                git_stderr(&add)
+            )));
+        }
+        Some(branch_name)
+    };
+    let canonical_wt = worktree_dir
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_dir.to_path_buf());
+    let mapped = if subdir.as_os_str().is_empty() {
+        canonical_wt.clone()
+    } else {
+        canonical_wt.join(&subdir)
+    };
+    let execution_cwd = match mapped.canonicalize() {
+        Ok(path) if path.is_dir() && path.starts_with(&canonical_wt) => path,
+        _ => {
+            cleanup_remote_worktree(
+                path_env,
+                repo_root,
+                &canonical_wt,
+                branch.as_deref(),
+                incoming_ref.as_deref(),
+            );
+            return Err(HostError::invalid(
+                "requested repo_subdir does not exist in base_commit",
+            ));
+        }
+    };
+    Ok(RemoteWorktree {
+        repo_root: repo_root.to_path_buf(),
+        worktree_dir: canonical_wt,
+        branch,
+        incoming_ref,
+        execution_cwd,
+    })
+}
+
+pub(crate) fn cleanup_remote_worktree(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    incoming_ref: Option<&str>,
+) {
+    if let Some(dir) = worktree_dir.to_str() {
+        let _ = run_git(path_env, repo_root, &["worktree", "remove", "--force", dir]);
+    }
+    if worktree_dir.exists() {
+        let _ = fs::remove_dir_all(worktree_dir);
+    }
+    if let Some(branch) = branch
+        && branch.starts_with("remote/")
+        && !branch.contains("..")
+    {
+        let _ = run_git(path_env, repo_root, &["branch", "-D", branch]);
+    }
+    if let Some(incoming_ref) = incoming_ref
+        && incoming_ref.starts_with("refs/anulus/incoming/")
+        && !incoming_ref.contains("..")
+    {
+        let _ = run_git(path_env, repo_root, &["update-ref", "-d", incoming_ref]);
+    }
+    let _ = run_git(path_env, repo_root, &["worktree", "prune"]);
+}
+
+pub(crate) fn import_result_bundle_to_branch(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    bundle_path: &Path,
+    task_id: &str,
+    brief_version: &str,
+    expected_head: Option<&str>,
+) -> Result<(String, String)> {
+    let (oid, src_ref) = read_bundle_head(path_env, repo_root, bundle_path)?;
+    if let Some(expected) = expected_head
+        && oid != expected
+    {
+        return Err(HostError::invalid(format!(
+            "result bundle commit {oid} does not match expected head {expected}"
+        )));
+    }
+    let safe_task = sanitize_branch_segment(task_id);
+    let safe_ver = sanitize_branch_segment(brief_version);
+    let base_name = format!("remote/{safe_task}-{safe_ver}");
+    if base_name == "main" || base_name == "master" {
+        return Err(HostError::invalid(
+            "refusing to import into protected branch",
+        ));
+    }
+    let bundle_arg = bundle_path
+        .to_str()
+        .ok_or_else(|| HostError::operation("bundle path must be valid UTF-8"))?;
+    for attempt in 0..8 {
+        let candidate = if attempt == 0 {
+            base_name.clone()
+        } else {
+            let suffix = random_hex::<3>().map_err(HostError::operation)?;
+            format!("{base_name}-{suffix}")
+        };
+        let full_ref = format!("refs/heads/{candidate}");
+        let check_fmt = run_git(path_env, repo_root, &["check-ref-format", &full_ref])?;
+        if !check_fmt.status.success() {
+            return Err(HostError::invalid(format!(
+                "invalid remote branch name: {candidate}"
+            )));
+        }
+        let exists = run_git(
+            path_env,
+            repo_root,
+            &["show-ref", "--verify", "--quiet", &full_ref],
+        )?;
+        if exists.status.success() {
+            continue;
+        }
+        // Fetch without --force so an existing branch is never overwritten.
+        let refspec = format!("{src_ref}:{full_ref}");
+        let fetch = run_git(
+            path_env,
+            repo_root,
+            &["fetch", "--no-tags", bundle_arg, &refspec],
+        )?;
+        if !fetch.status.success() {
+            return Err(HostError::operation(format!(
+                "failed to import result bundle into {full_ref}: {}",
+                git_stderr(&fetch)
+            )));
+        }
+        let resolved = run_git(path_env, repo_root, &["rev-parse", "--verify", &full_ref])?;
+        if !resolved.status.success() || git_stdout(&resolved) != oid {
+            let _ = run_git(path_env, repo_root, &["update-ref", "-d", &full_ref]);
+            return Err(HostError::operation(format!(
+                "imported branch {full_ref} did not resolve to {oid}"
+            )));
+        }
+        return Ok((candidate, oid));
+    }
+    Err(HostError::operation(
+        "failed to allocate a unique local remote/* branch name",
+    ))
+}
+
+fn sanitize_branch_segment(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+            out.push(ch);
+        } else {
+            out.push('-');
+        }
+    }
+    let trimmed = out.trim_matches(|ch| ch == '-' || ch == '.');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        "task".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+pub(crate) fn delete_incoming_ref(path_env: Option<&OsStr>, repo_root: &Path, incoming_ref: &str) {
+    if incoming_ref.starts_with("refs/anulus/incoming/") && !incoming_ref.contains("..") {
+        let _ = run_git(path_env, repo_root, &["update-ref", "-d", incoming_ref]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

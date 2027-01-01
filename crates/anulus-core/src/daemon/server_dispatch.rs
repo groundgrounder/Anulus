@@ -36,6 +36,74 @@ pub(super) fn dispatch_request(shared: &SharedDaemon, request: RpcRequest) -> Rp
         } => host
             .read_session_file(&session_id, &rel_path, max_bytes)
             .map(|value| RpcResponse::RemoteFile { value }),
+        RpcRequest::PeerCheckCommits {
+            repo_id,
+            base_commit,
+            recent_commits,
+        } => host
+            .peer_check_commits(&repo_id, &base_commit, &recent_commits)
+            .map(|value| RpcResponse::PeerGitCheck { value }),
+        RpcRequest::PeerUploadGitBundle {
+            job_id,
+            repo_id,
+            chunk_index,
+            total_chunks,
+            data_base64,
+            total_sha256,
+        } => host
+            .peer_upload_git_bundle(
+                &job_id,
+                &repo_id,
+                chunk_index,
+                total_chunks,
+                &data_base64,
+                &total_sha256,
+            )
+            .map(|value| RpcResponse::Bool { value }),
+        RpcRequest::PeerStartRemoteJob { spec } => host
+            .peer_start_remote_job(spec)
+            .map(|value| RpcResponse::RemoteJobStarted { value }),
+        RpcRequest::PeerPollRemoteJob { job_id, after_seq } => host
+            .peer_poll_remote_job(&job_id, after_seq)
+            .map(|value| RpcResponse::RemoteJobPoll { value }),
+        RpcRequest::PeerRemoteJobApproval {
+            job_id,
+            approval_id,
+            decision,
+        } => host
+            .peer_remote_job_approval(&job_id, approval_id, decision)
+            .map(|()| RpcResponse::Unit),
+        RpcRequest::PeerRemoteJobUserInput {
+            job_id,
+            id,
+            response,
+        } => host
+            .peer_remote_job_user_input(&job_id, id, response)
+            .map(|()| RpcResponse::Unit),
+        RpcRequest::PeerRemoteJobReply {
+            job_id,
+            action,
+            message,
+            whitelist_additions,
+        } => host
+            .peer_remote_job_reply(&job_id, &action, &message, &whitelist_additions)
+            .map(|value| RpcResponse::Json { value }),
+        RpcRequest::PeerCancelRemoteJob { job_id, abort } => host
+            .peer_cancel_remote_job(&job_id, abort)
+            .map(|()| RpcResponse::Unit),
+        RpcRequest::PeerDownloadResultBundle {
+            job_id,
+            chunk_index,
+        } => host
+            .peer_download_result_bundle(&job_id, chunk_index)
+            .map(|value| RpcResponse::RemoteBundleChunk { value }),
+        RpcRequest::PeerAckRemoteJob { job_id } => {
+            let response = host
+                .peer_ack_remote_job(&job_id)
+                .map(|()| RpcResponse::Unit);
+            shared.cv.notify_all();
+            response
+        }
         RpcRequest::Unsubscribe { sub_id } => {
             if let Some(sub) = shared.inner.lock().unwrap().subscriptions.remove(&sub_id) {
                 sub.close();

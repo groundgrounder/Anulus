@@ -182,9 +182,12 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
   "batch_id": null,
   "notify_mode": "each | on_batch_complete",
   "parent_job_id": null,
+  "target_host": null,
+  "verify_host": null,
   "summary": "实现配置加载、结构化会话与运行账本"
 }
 ```
+- `target_host` 与 `verify_host`：均可选。省略 `target_host` 或等于本机 `host_id` 时走本机派发；指定已配置 `[peers.<id>]` 时走 Daemon-to-Daemon 跨机派发（先完成全部本地护栏与脏工作树校验，再按 `repo_id` 经增量 `git bundle` 同步至目标机隔离 worktree；写仓 `L3` 的新提交回流为本地 `refs/heads/remote/<task_id>-<brief_version>` 分支，绝不覆写既有分支、绝不修改 `main`、绝不执行 `git push`）。`auto_verify=true` 时默认在同一 `target_host` 衔接异构 `VERIFY`，可通过 `verify_host` 显式覆盖验收主机。
 - `target_workspace`：可选，用于存在多个或嵌套 `level3` 工作区时显式指定目标逻辑工作区 ID；`report_path` 可显式指定符合目录与后缀约束的报告路径；`parent_job_id` 可选，供手动 `VERIFY` 绑定到指定 L3 交付作业。
 - `model_override`、`stack_override` 与 `proxy_override`：`model_override` 临时覆写所选路由的模型 ID（用于 `VERIFY` 时仍先应用覆写再做异构校验）；`stack_override` 提供有序候选链 `{ engine, model?, model_family?, thought_level? }`，ACP 会在引擎提供对应档位时应用 `thought_level`，Codex 会将其作为 `turn/start` 的 `effort`；`proxy_override` 支持 `"follow_rules"`（默认）、`"force_disable"` 或 `{"force_enable": "<profile>" | null}`。
 - `access_mode`：默认 `write`（`VERIFY` 强制 `read_only`）。**读写分离锁**：同一执行目录允许多个 `read_only` 作业共享读锁并行（如双盲全量测试、多模型盲审）；`write` 作业独占目标目录写锁，并发写任务须分配各自独立的 `git worktree` 或目录。
@@ -321,7 +324,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 
 所有角色的成功响应均带顶层 `caller`，提供调用会话自己的 `session_id`、`role`、`workspace`、`skill_path` 与 `job_id`。无关联作业时 `job_id` 为 `null`。查询筛选条件只作用于查询结果。
 
-查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置的 `available_stacks` / `profile_descriptions` / `available_engines` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
+查询指定 `job_id`、`batch_id`、当前工作区或全局（L1 全局只读）的归并状态（`plan.yaml` + `runs/*.jsonl` + 活跃结构化会话 + **当前读写锁占用目录清单** + 本机配置的 `available_stacks` / `profile_descriptions` / `available_engines` 清单），同时返回调用链、并行批进度、下一合法 `brief_version`、宿主 `session_id`、已观测到的底层 `engine_session_id` 以及作业的 `execution_cwd` / `worktree_branch` / Handoff 元数据；非叶角色（`L1`、`L2_INTERACTIVE`、`L2_HANDOFF`）同时返回只读 `available_peers`（在互斥锁外以有界短超时并发探测已配置 `[peers.*]` 的在线状态、系统架构、能力、工作区与逻辑仓库列表，离线节点降级上报 `online: false` 且不阻塞查询）。发起方 `L2_INTERACTIVE` 可查询己方发起的出站 `L2_HANDOFF` 作业与会话状态，但严格隔离目标工作区的其余非相关作业、锁、账本与规划。支持按需按 **家族 / 真实模型名 / 工具（`engine`）/ 档位（`profile`）** 返回程序已聚合好的多口径效能统计 JSON（含家族下钻明细），供界面直看、多口径导出及 L1 选型复盘直接消费。
 
 `events_limit` 是可选非负整数，默认 200。宿主按时间顺序返回最新事件，`events_total` 给出筛选后的总数，`events_truncated` 指示是否省略了较旧事件。传 0 可仅查状态或统计汇总。总线帧预算不足时进一步裁剪事件与统计明细，`stats_runs_truncated` 指示 `stats.runs` 已缩短，汇总口径仍基于完整筛选结果。其他区块因体积被省略时返回 `response_truncated`。无法读取的规划单独列入 `diagnostics`。
 

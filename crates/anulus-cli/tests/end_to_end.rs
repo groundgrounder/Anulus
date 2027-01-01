@@ -1187,7 +1187,13 @@ fn mcp_tools_list_retains_six_tools_and_describes_their_contracts() {
     let expected: &[(_, &[_], _, &[_])] = &[
         (
             "anulus_dispatch",
-            &["brief_path", "brief_version", "kind"],
+            &[
+                "brief_path",
+                "brief_version",
+                "kind",
+                "target_host",
+                "verify_host",
+            ],
             "caller.skill_path",
             &["role", "task_id", "brief_version", "execution_cwd"],
         ),

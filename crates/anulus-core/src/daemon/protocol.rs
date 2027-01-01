@@ -2,6 +2,9 @@
 
 use super::{
     remote_fs::{RemoteDirListing, RemoteFileContent},
+    remote_jobs::{
+        PeerGitCheck, RemoteBundleChunk, RemoteJobPoll, RemoteJobSpec, RemoteJobStarted,
+    },
     transport::DaemonStream,
     wire_types::{
         DaemonStatus, HostHello, ProbeSnapshotData, WireError, WireSessionRequest, WireStatsReport,
@@ -59,6 +62,58 @@ pub(crate) enum RpcRequest {
         session_id: String,
         rel_path: String,
         max_bytes: usize,
+    },
+    PeerCheckCommits {
+        repo_id: String,
+        base_commit: String,
+        #[serde(default)]
+        recent_commits: Vec<String>,
+    },
+    PeerUploadGitBundle {
+        job_id: String,
+        repo_id: String,
+        chunk_index: u32,
+        total_chunks: u32,
+        data_base64: String,
+        total_sha256: String,
+    },
+    PeerStartRemoteJob {
+        spec: RemoteJobSpec,
+    },
+    PeerPollRemoteJob {
+        job_id: String,
+        #[serde(default)]
+        after_seq: u64,
+    },
+    PeerRemoteJobApproval {
+        job_id: String,
+        approval_id: ApprovalId,
+        decision: ApprovalDecision,
+    },
+    PeerRemoteJobUserInput {
+        job_id: String,
+        id: UserInputId,
+        response: UserInputResponse,
+    },
+    PeerRemoteJobReply {
+        job_id: String,
+        action: String,
+        #[serde(default)]
+        message: String,
+        #[serde(default)]
+        whitelist_additions: Vec<String>,
+    },
+    PeerCancelRemoteJob {
+        job_id: String,
+        #[serde(default = "default_cancel_abort")]
+        abort: bool,
+    },
+    PeerDownloadResultBundle {
+        job_id: String,
+        chunk_index: u32,
+    },
+    PeerAckRemoteJob {
+        job_id: String,
     },
     Lease {
         client_id: String,
@@ -300,6 +355,18 @@ pub(crate) enum RpcResponse {
     RemoteFile {
         value: RemoteFileContent,
     },
+    PeerGitCheck {
+        value: PeerGitCheck,
+    },
+    RemoteJobStarted {
+        value: RemoteJobStarted,
+    },
+    RemoteJobPoll {
+        value: RemoteJobPoll,
+    },
+    RemoteBundleChunk {
+        value: RemoteBundleChunk,
+    },
     Overview {
         value: HostOverview,
     },
@@ -361,6 +428,10 @@ pub(crate) enum RpcResponse {
     Error {
         error: WireError,
     },
+}
+
+const fn default_cancel_abort() -> bool {
+    true
 }
 
 #[derive(Debug, Deserialize, Serialize)]

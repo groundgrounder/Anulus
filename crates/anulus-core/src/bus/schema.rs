@@ -151,6 +151,8 @@ pub fn tools() -> Vec<Value> {
                         "Use initial for new L3 work, rework with a higher version and a brief covering gaps, reproduction, required re-verification and inherited acceptance records, or verify for independent read-only verification."),
                     "auto_verify":boolean(), "verify_profile":text(), "batch_id":{"type":["string","null"]},
                     "notify_mode":choices(&["each","on_batch_complete"]), "summary":text(), "parent_job_id":text(),
+                    "target_host":describe(text(), "Optional configured peer ID to run L3 or VERIFY on a remote daemon; omit or match local host_id to run locally."),
+                    "verify_host":describe(text(), "Optional peer ID (or local host_id) overriding where auto_verify executes; defaults to target_host."),
                     "proxy_override":{"oneOf":[choices(&["follow_rules","force_disable"]),
                         object(json!({"force_enable":{"type":["string","null"]}}), &["force_enable"])]}
                 }),
@@ -198,7 +200,7 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_status",
-            "Read authorized planning, runtime and statistics data. After context compaction, locate and reread your role skill via caller.skill_path. Check active locks before editing and use next_brief_version when preparing rework.",
+            "Read authorized planning, runtime, configured peer summaries and statistics data. After context compaction, locate and reread your role skill via caller.skill_path. Check active locks before editing and use next_brief_version when preparing rework.",
             object(
                 json!({
                     "workspace":text(), "job_id":text(), "batch_id":text(), "task_id":text(), "host":text(),

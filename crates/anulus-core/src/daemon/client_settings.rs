@@ -4,6 +4,9 @@ use super::{
     client::{DaemonClient, unexpected},
     protocol::{PROBE_RPC_TIMEOUT, RpcRequest, RpcResponse},
     remote_fs::{RemoteDirListing, RemoteFileContent},
+    remote_jobs::{
+        PeerGitCheck, RemoteBundleChunk, RemoteJobPoll, RemoteJobSpec, RemoteJobStarted,
+    },
     wire_types::{HostHello, ProbeSnapshotData},
 };
 use crate::{
@@ -63,6 +66,142 @@ impl DaemonClient {
             RpcResponse::RemoteFile { value } => Ok(value),
             other => Err(unexpected("remote file content", other)),
         }
+    }
+
+    pub fn peer_check_commits(
+        &self,
+        repo_id: &str,
+        base_commit: &str,
+        recent_commits: Vec<String>,
+    ) -> Result<PeerGitCheck, HostError> {
+        match self.call(RpcRequest::PeerCheckCommits {
+            repo_id: repo_id.to_owned(),
+            base_commit: base_commit.to_owned(),
+            recent_commits,
+        })? {
+            RpcResponse::PeerGitCheck { value } => Ok(value),
+            other => Err(unexpected("peer git check", other)),
+        }
+    }
+
+    pub fn peer_upload_git_bundle(
+        &self,
+        job_id: &str,
+        repo_id: &str,
+        chunk_index: u32,
+        total_chunks: u32,
+        data_base64: String,
+        total_sha256: &str,
+    ) -> Result<bool, HostError> {
+        match self.call(RpcRequest::PeerUploadGitBundle {
+            job_id: job_id.to_owned(),
+            repo_id: repo_id.to_owned(),
+            chunk_index,
+            total_chunks,
+            data_base64,
+            total_sha256: total_sha256.to_owned(),
+        })? {
+            RpcResponse::Bool { value } => Ok(value),
+            other => Err(unexpected("bundle upload status", other)),
+        }
+    }
+
+    pub fn peer_start_remote_job(
+        &self,
+        spec: RemoteJobSpec,
+    ) -> Result<RemoteJobStarted, HostError> {
+        match self.call_with_timeout(
+            RpcRequest::PeerStartRemoteJob { spec },
+            Duration::from_secs(60),
+        )? {
+            RpcResponse::RemoteJobStarted { value } => Ok(value),
+            other => Err(unexpected("remote job started", other)),
+        }
+    }
+
+    pub fn peer_poll_remote_job(
+        &self,
+        job_id: &str,
+        after_seq: u64,
+    ) -> Result<RemoteJobPoll, HostError> {
+        match self.call(RpcRequest::PeerPollRemoteJob {
+            job_id: job_id.to_owned(),
+            after_seq,
+        })? {
+            RpcResponse::RemoteJobPoll { value } => Ok(value),
+            other => Err(unexpected("remote job poll", other)),
+        }
+    }
+
+    pub fn peer_remote_job_approval(
+        &self,
+        job_id: &str,
+        approval_id: anulus_agent::ApprovalId,
+        decision: anulus_agent::ApprovalDecision,
+    ) -> Result<(), HostError> {
+        self.call_unit(RpcRequest::PeerRemoteJobApproval {
+            job_id: job_id.to_owned(),
+            approval_id,
+            decision,
+        })
+    }
+
+    pub fn peer_remote_job_user_input(
+        &self,
+        job_id: &str,
+        id: anulus_agent::UserInputId,
+        response: anulus_agent::UserInputResponse,
+    ) -> Result<(), HostError> {
+        self.call_unit(RpcRequest::PeerRemoteJobUserInput {
+            job_id: job_id.to_owned(),
+            id,
+            response,
+        })
+    }
+
+    pub fn peer_remote_job_reply(
+        &self,
+        job_id: &str,
+        action: &str,
+        message: &str,
+        whitelist_additions: Vec<String>,
+    ) -> Result<Value, HostError> {
+        match self.call(RpcRequest::PeerRemoteJobReply {
+            job_id: job_id.to_owned(),
+            action: action.to_owned(),
+            message: message.to_owned(),
+            whitelist_additions,
+        })? {
+            RpcResponse::Json { value } => Ok(value),
+            other => Err(unexpected("remote job reply", other)),
+        }
+    }
+
+    pub fn peer_cancel_remote_job(&self, job_id: &str, abort: bool) -> Result<(), HostError> {
+        self.call_unit(RpcRequest::PeerCancelRemoteJob {
+            job_id: job_id.to_owned(),
+            abort,
+        })
+    }
+
+    pub fn peer_download_result_bundle(
+        &self,
+        job_id: &str,
+        chunk_index: u32,
+    ) -> Result<RemoteBundleChunk, HostError> {
+        match self.call(RpcRequest::PeerDownloadResultBundle {
+            job_id: job_id.to_owned(),
+            chunk_index,
+        })? {
+            RpcResponse::RemoteBundleChunk { value } => Ok(value),
+            other => Err(unexpected("remote bundle chunk", other)),
+        }
+    }
+
+    pub fn peer_ack_remote_job(&self, job_id: &str) -> Result<(), HostError> {
+        self.call_unit(RpcRequest::PeerAckRemoteJob {
+            job_id: job_id.to_owned(),
+        })
     }
 
     pub fn configured_profiles(&self) -> Profiles {

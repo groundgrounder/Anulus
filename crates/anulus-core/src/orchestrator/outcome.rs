@@ -73,7 +73,11 @@ impl State {
             let reserved = result_path(job.role, &job.paths);
             let report = match request.report_path {
                 Some(path) => {
-                    let path = self.artifact_path(&job.workspace, &path, reserved)?;
+                    let path = if self.is_hosted_remote_job(&job.id) {
+                        self.validate_hosted_report_path(&job, &path)?
+                    } else {
+                        self.artifact_path(&job.workspace, &path, reserved)?
+                    };
                     if path != reserved {
                         return Err(HostError::invalid(
                             "outcome report must match the reserved report path",
@@ -81,7 +85,13 @@ impl State {
                     }
                     Some(path)
                 }
-                None if required => Some(self.artifact_path(&job.workspace, reserved, reserved)?),
+                None if required => {
+                    if self.is_hosted_remote_job(&job.id) {
+                        Some(self.validate_hosted_report_path(&job, reserved)?)
+                    } else {
+                        Some(self.artifact_path(&job.workspace, reserved, reserved)?)
+                    }
+                }
                 None => None,
             };
             if report.is_some() && request.artifact_version.is_none() {
@@ -172,14 +182,17 @@ impl State {
         if job.read_only_snapshot.is_some()
             && let (Some(report), Some(artifact)) = (&result.report, &result.artifact)
         {
-            let header = self
-                .artifact_path(&job.workspace, report, result_path(job.role, &job.paths))
-                .and_then(|path| {
-                    if &path != report {
-                        return Err(HostError::invalid("reserved report path changed"));
-                    }
-                    add_report_header(&path, job, artifact, result.status)
-                });
+            let header = if self.is_hosted_remote_job(&job.id) {
+                self.validate_hosted_report_path(job, report)
+            } else {
+                self.artifact_path(&job.workspace, report, result_path(job.role, &job.paths))
+            }
+            .and_then(|path| {
+                if &path != report {
+                    return Err(HostError::invalid("reserved report path changed"));
+                }
+                add_report_header(&path, job, artifact, result.status)
+            });
             if let Err(error) = header {
                 if result.reason != ReasonCode::ScopeConflict {
                     return Err(error);
@@ -189,20 +202,23 @@ impl State {
             }
         }
         result.observed = self.observed(job);
-        let mut event = self.job_event(
-            job,
-            outcome_event(job.role, result.status),
-            Some(result.observed.clone()),
-        )?;
-        event.report_path = result
-            .report
-            .as_deref()
-            .map(|report| self.ledger_report_path(&job.workspace, report))
-            .transpose()?;
-        event.artifact_version.clone_from(&result.artifact);
-        event.reason_code = Some(result.reason);
-        event.summary = Some(result.summary.clone());
-        self.append(&job.workspace, &event)?;
+        let hosted_remote = self.is_hosted_remote_job(&job.id);
+        if !hosted_remote {
+            let mut event = self.job_event(
+                job,
+                outcome_event(job.role, result.status),
+                Some(result.observed.clone()),
+            )?;
+            event.report_path = result
+                .report
+                .as_deref()
+                .map(|report| self.ledger_report_path(&job.workspace, report))
+                .transpose()?;
+            event.artifact_version.clone_from(&result.artifact);
+            event.reason_code = Some(result.reason);
+            event.summary = Some(result.summary.clone());
+            self.append(&job.workspace, &event)?;
+        }
         let status = result.status;
         if status == OutcomeStatus::GapBlocked {
             let handoff_notified_turn = self
@@ -216,7 +232,9 @@ impl State {
                 live.result = Some(result.clone());
                 live.gap_notified_turn = None;
             }
-            if self.notify_outcome(job, &result)
+            if hosted_remote {
+                self.mark_hosted_remote_job_gap_blocked(&job.id, &result);
+            } else if self.notify_outcome(job, &result)
                 && let Some(turn) = handoff_notified_turn
                 && let Some(live) = self.jobs.get_mut(&job.id)
             {
@@ -520,12 +538,14 @@ impl State {
         if let Some(protocol) = self.protocols.get(id) {
             self.add_feedback(&mut result, protocol.exit_feedback());
         }
-        let mut event = self.job_event(&job, EventKind::Failed, Some(observed))?;
-        event.exit_code = exit.exit_code;
-        event.signal = exit.signal;
-        event.reason_code = Some(reason);
-        event.summary = Some(result.summary.clone());
-        self.append(&job.workspace, &event)?;
+        if !self.is_hosted_remote_job(&job.id) {
+            let mut event = self.job_event(&job, EventKind::Failed, Some(observed))?;
+            event.exit_code = exit.exit_code;
+            event.signal = exit.signal;
+            event.reason_code = Some(reason);
+            event.summary = Some(result.summary.clone());
+            self.append(&job.workspace, &event)?;
+        }
         self.finish(&job.id, result);
         Ok(())
     }
@@ -681,6 +701,12 @@ impl State {
         stored.read_only_snapshot = None;
         stored.result = Some(result.clone());
         self.record_completed_job(id);
+
+        if self.is_hosted_remote_job(id) {
+            self.finalize_hosted_remote_job(id, &result);
+            self.prune_completed_records();
+            return;
+        }
 
         let batch_only = job
             .batch
@@ -854,7 +880,7 @@ impl State {
         self.prune_completed_records();
     }
 
-    fn notify_outcome(&mut self, job: &Job, result: &JobResult) -> bool {
+    pub(super) fn notify_outcome(&mut self, job: &Job, result: &JobResult) -> bool {
         let role = self
             .sessions
             .get(&job.caller_session)
@@ -891,7 +917,7 @@ impl State {
         false
     }
 
-    fn caller_closed(&self, session_id: &str) -> bool {
+    pub(super) fn caller_closed(&self, session_id: &str) -> bool {
         !self.registry.contains(session_id)
             || self.protocols.get(session_id).is_none_or(|protocol| {
                 matches!(

@@ -6,6 +6,7 @@ mod client_settings;
 mod clients;
 mod protocol;
 pub(crate) mod remote_fs;
+pub(crate) mod remote_jobs;
 mod server;
 mod server_dispatch;
 mod tls;
@@ -21,6 +22,11 @@ pub use remote_fs::{
     MAX_REMOTE_DIR_ENTRIES, MAX_REMOTE_FILE_BYTES, RemoteDirEntry, RemoteDirListing,
     RemoteEntryKind, RemoteFileContent,
 };
+pub use remote_jobs::{
+    MAX_BUNDLE_CHUNK_BYTES, MAX_BUNDLE_TOTAL_BYTES, MAX_EVIDENCE_TOTAL_BYTES, PeerGitCheck,
+    PeerSummary, REMOTE_JOB_TTL_SECS, RemoteBundleChunk, RemoteEvidenceFile, RemoteJobEvent,
+    RemoteJobPhase, RemoteJobPoll, RemoteJobResult, RemoteJobSpec, RemoteJobStarted,
+};
 pub use server::{DaemonServeOptions, serve_daemon};
 pub use transport::DaemonTransport;
 pub use wire_types::{DaemonStatus, EndpointInfo, HostHello};
@@ -29,9 +35,10 @@ use crate::{
     orchestrator::HostError,
     paths::{OPEN_NOFOLLOW_NONBLOCK, current_uid, resolve_absolute},
 };
+pub(crate) use protocol::sha256_hex;
 use protocol::{
     AuthEnvelope, MAX_RPC_FRAME_BYTES, PROTOCOL_VERSION, RPC_TIMEOUT, RpcRequest, RpcResponse,
-    read_frame_buffered, sha256_hex, write_frame,
+    read_frame_buffered, write_frame,
 };
 use std::{
     ffi::OsStr,

@@ -531,6 +531,7 @@ impl State {
                 "handoff_path":job.handoff.as_ref().map(|meta| &meta.path),
                 "handoff_kind":job.handoff.as_ref().map(|meta| meta.kind.as_str()),
                 "execution_cwd":job.cwd, "worktree_branch":job.worktree_branch,
+                "target_host":self.remote_jobs.get(&job.id).map(|meta| meta.peer_id.as_str()),
                 "role":job.role, "status":job.phase.as_str(), "brief_version":(job.role != Role::L2Handoff).then_some(job.version),
                 "batch_id":job.batch, "parent_job_id":job.parent, "access_mode":(job.role != Role::L2Handoff).then_some(job.access),
                 "session_id":job.session_id,"engine_session_id":observed.engine_session_id,
@@ -769,7 +770,7 @@ impl State {
 const STATUS_BUDGET: usize = crate::bus::LIMIT as usize - 124 * 1024;
 const STATUS_FIELD_PREVIEW_BYTES: usize = 256;
 
-fn fit_status_frame(response: &mut Value) -> Result<()> {
+pub(super) fn fit_status_frame(response: &mut Value) -> Result<()> {
     let mut bytes = serde_json::to_vec(response)
         .map_err(HostError::operation)?
         .len();
@@ -796,6 +797,7 @@ fn fit_status_frame(response: &mut Value) -> Result<()> {
         "available_stacks",
         "profile_descriptions",
         "available_engines",
+        "available_peers",
         "batches",
     ] {
         if let Some(value) = response.get_mut(field) {

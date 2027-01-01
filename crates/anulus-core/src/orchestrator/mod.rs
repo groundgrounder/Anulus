@@ -1,7 +1,7 @@
 //! The host owns authentication, structured protocol sessions, and the dispatch state machine.
 
 mod dispatch;
-mod git;
+pub(crate) mod git;
 mod handoff;
 mod open_session;
 mod outcome;
@@ -9,6 +9,7 @@ mod overview;
 mod probe;
 mod protocol;
 mod receipts;
+mod remote_dispatch;
 mod status;
 mod structured;
 pub use overview::{
@@ -875,6 +876,7 @@ pub struct AnulusHost {
     history: Option<Arc<HistoryStore>>,
     catalog: Arc<EngineCatalogStore>,
     remote: Option<Arc<crate::daemon::DaemonClient>>,
+    remote_job_store: Arc<crate::daemon::remote_jobs::RemoteJobStore>,
 }
 
 impl AnulusHost {
@@ -929,6 +931,7 @@ impl AnulusHost {
         let catalog = Arc::new(EngineCatalogStore::open(None));
         let supervisor_thread = Arc::new(Mutex::new(None));
         let registry = Arc::new(Registry::default());
+        let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(None)?);
         let state = Arc::new(Mutex::new(State {
             config,
             data_dir,
@@ -958,6 +961,10 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
+            remote_job_store: remote_job_store.clone(),
+            hosted_remote_jobs: BTreeMap::new(),
+            remote_jobs: BTreeMap::new(),
+            remote_sessions: BTreeMap::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -978,6 +985,7 @@ impl AnulusHost {
             history: None,
             catalog,
             remote: Some(remote),
+            remote_job_store,
         })
     }
 
@@ -1005,6 +1013,7 @@ impl AnulusHost {
         let catalog = Arc::new(EngineCatalogStore::open(None));
         let supervisor_thread = Arc::new(Mutex::new(None));
         let registry = Arc::new(Registry::default());
+        let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(None)?);
         let state = Arc::new(Mutex::new(State {
             config: cloned,
             data_dir: data_dir.map(Path::to_path_buf),
@@ -1034,6 +1043,10 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
+            remote_job_store: remote_job_store.clone(),
+            hosted_remote_jobs: BTreeMap::new(),
+            remote_jobs: BTreeMap::new(),
+            remote_sessions: BTreeMap::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -1054,6 +1067,7 @@ impl AnulusHost {
             history: None,
             catalog,
             remote: Some(remote),
+            remote_job_store,
         })
     }
 
@@ -1069,6 +1083,8 @@ impl AnulusHost {
         let mut capabilities = vec![
             "remote_fs_read".to_owned(),
             "open_l2_interactive".to_owned(),
+            "federated_dispatch_verify".to_owned(),
+            "federated_dispatch_l3".to_owned(),
         ];
         if tls_enabled {
             capabilities.push("tls_transport".to_owned());
@@ -1170,7 +1186,8 @@ impl AnulusHost {
     }
 
     pub(crate) fn active_session_count(&self) -> usize {
-        self.state.lock().unwrap().protocols.len()
+        let state = self.state.lock().unwrap();
+        state.protocols.len() + state.remote_sessions.len()
     }
 
     pub(crate) fn has_retained_abnormal_exits(&self) -> bool {
@@ -1225,6 +1242,9 @@ impl AnulusHost {
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let supervisor_thread = Arc::new(Mutex::new(None));
+        let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(
+            data_dir.as_deref(),
+        )?);
         let state = Arc::new(Mutex::new(State {
             config,
             data_dir,
@@ -1254,6 +1274,10 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
+            remote_job_store: remote_job_store.clone(),
+            hosted_remote_jobs: BTreeMap::new(),
+            remote_jobs: BTreeMap::new(),
+            remote_sessions: BTreeMap::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -1311,6 +1335,7 @@ impl AnulusHost {
             history,
             catalog,
             remote: None,
+            remote_job_store,
         })
     }
 
@@ -1636,6 +1661,10 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.cancel_turn(session_id);
         }
+        let remote_handle = self.state.lock().unwrap().remote_session_handle(session_id);
+        if let Some(handle) = remote_handle {
+            return remote_dispatch::remote_cancel(&handle, false);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1652,6 +1681,10 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.decide_approval(session_id, approval_id, decision);
         }
+        let remote_handle = self.state.lock().unwrap().remote_session_handle(session_id);
+        if let Some(handle) = remote_handle {
+            return remote_dispatch::remote_decide_approval(&handle, approval_id, decision);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1667,6 +1700,10 @@ impl AnulusHost {
     ) -> Result<()> {
         if let Some(remote) = &self.remote {
             return remote.respond_user_input(session_id, id, response);
+        }
+        let remote_handle = self.state.lock().unwrap().remote_session_handle(session_id);
+        if let Some(handle) = remote_handle {
+            return remote_dispatch::remote_respond_user_input(&handle, id, response);
         }
         let reply = self
             .state
@@ -1695,6 +1732,9 @@ impl AnulusHost {
             return remote.pending_user_inputs(session_id);
         }
         let state = self.state.lock().unwrap();
+        if let Some(proxy) = state.remote_sessions.get(session_id) {
+            return Ok(proxy.pending_user_inputs.clone());
+        }
         if state.exited.contains_key(session_id) {
             return Ok(Vec::new());
         }
@@ -1723,9 +1763,12 @@ impl AnulusHost {
             return remote.subscribe_session_events_with_wake(session_id, wake);
         }
         let fallback_exit = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if let Some(session) = state.protocols.get(session_id) {
                 return Some(session.subscribe_with_wake(wake));
+            }
+            if let Some(proxy) = state.remote_sessions.get_mut(session_id) {
+                return Some(proxy.subscribe(wake));
             }
             let entry = state.exited.get(session_id)?;
             if !entry.events.is_empty() || !entry.clean_exit {
@@ -1817,6 +1860,10 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.kill_session(id);
         }
+        let remote_handle = self.state.lock().unwrap().remote_session_handle(id);
+        if let Some(handle) = remote_handle {
+            return remote_dispatch::remote_cancel(&handle, true);
+        }
         self.state.lock().unwrap().kill_live_session(id)
     }
 }
@@ -1830,6 +1877,15 @@ impl Drop for AnulusHost {
         drop(self.bus.take());
         self.stopping.store(true, Ordering::Release);
         self.shutdown_requested.store(true, Ordering::Release);
+        {
+            let state = self.state.lock().unwrap();
+            for proxy in state.remote_sessions.values() {
+                proxy.relay_stop.store(true, Ordering::Release);
+                let (lock, cv) = &*proxy.wake;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+        }
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.thread().unpark();
             let _ = supervisor.join();
@@ -2070,6 +2126,10 @@ struct State {
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     pending_open_sessions: BTreeMap<String, open_session::PendingOpenSession>,
+    remote_job_store: Arc<crate::daemon::remote_jobs::RemoteJobStore>,
+    hosted_remote_jobs: BTreeMap<String, remote_dispatch::HostedRemoteJob>,
+    remote_jobs: BTreeMap<String, remote_dispatch::RemoteOriginJob>,
+    remote_sessions: BTreeMap<String, remote_dispatch::RemoteProxySession>,
     completed_job_order: VecDeque<String>,
     batches: BTreeMap<(String, String), Batch>,
     completed_batch_order: VecDeque<(String, String)>,
@@ -2083,7 +2143,7 @@ struct State {
 }
 
 impl State {
-    fn call(state: &Mutex<Self>, identity: &Identity, tool: Tool, mut args: Value) -> Value {
+    fn call(state: &Arc<Mutex<Self>>, identity: &Identity, tool: Tool, mut args: Value) -> Value {
         let mut guard = state.lock().unwrap();
         if !guard.registry.contains(&identity.session_id) {
             return unauthorized();
@@ -2098,10 +2158,34 @@ impl State {
                     drop(guard);
                     dispatch::dispatch(state, identity, decode::<Dispatch>(tool, args)?)
                 }
-                AnulusReply => guard.reply(identity, decode::<Reply>(tool, args)?),
+                AnulusReply => {
+                    let req = decode::<Reply>(tool, args)?;
+                    if guard.is_remote_job(&req.job_id) {
+                        drop(guard);
+                        remote_dispatch::reply_remote(state, identity, req)
+                    } else {
+                        guard.reply(identity, req)
+                    }
+                }
                 AnulusReportOutcome => guard.outcome(identity, decode::<Outcome>(tool, args)?),
                 AnulusRecordEvent => guard.record(identity, decode::<Record>(tool, args)?),
-                AnulusStatus => guard.status(identity, decode::<Status>(tool, args)?),
+                AnulusStatus => {
+                    let req = decode::<Status>(tool, args)?;
+                    let non_leaf = !matches!(identity.role, Role::L3 | Role::Verify);
+                    let peer_specs = non_leaf.then(|| guard.peer_probe_specs());
+                    let mut response = guard.status(identity, req)?;
+                    drop(guard);
+                    if let Some(specs) = peer_specs {
+                        let peers = remote_dispatch::probe_peers(
+                            specs,
+                            remote_dispatch::PEER_PROBE_TIMEOUT,
+                        );
+                        response["available_peers"] = json!(peers);
+                        filter.scrub_value(&mut response["available_peers"]);
+                        status::fit_status_frame(&mut response)?;
+                    }
+                    Ok(response)
+                }
                 AnulusHandoff => guard.handoff(identity, decode::<Handoff>(tool, args)?),
                 AnulusAckReceipt => guard.ack_receipt(identity, decode::<AckReceipt>(tool, args)?),
                 AnulusOpenSession => {
@@ -2203,9 +2287,11 @@ impl State {
             if is_read_only { "read_only" } else { "write" }.into(),
         );
         if let Some(job) = task_job {
-            self.config
-                .validate_evidence_path(&job.workspace, &job.paths.evidence)
-                .map_err(HostError::operation)?;
+            if !self.is_hosted_remote_job(&job.id) {
+                self.config
+                    .validate_evidence_path(&job.workspace, &job.paths.evidence)
+                    .map_err(HostError::operation)?;
+            }
             fs::create_dir_all(&job.paths.evidence).map_err(HostError::operation)?;
         }
         let proxy = resolve_proxy_plan(
@@ -2864,12 +2950,21 @@ impl State {
         self.protocols
             .get(id)
             .is_some_and(ProtocolSession::awaiting_approval)
+            || self
+                .remote_sessions
+                .get(id)
+                .is_some_and(|proxy| !proxy.protocol.pending_approvals.is_empty())
     }
 
     fn live_observability(&self, id: &str) -> Option<Observability> {
         self.protocols
             .get(id)
             .map(ProtocolSession::observed)
+            .or_else(|| {
+                self.remote_sessions
+                    .get(id)
+                    .map(|proxy| proxy.observed.clone())
+            })
             .or_else(|| self.final_observed.get(id).cloned())
     }
 
@@ -2883,6 +2978,11 @@ impl State {
                     overview.exit = None;
                 }
                 overview
+            })
+            .or_else(|| {
+                self.remote_sessions
+                    .get(id)
+                    .map(|proxy| proxy.protocol.clone())
             })
             .or_else(|| {
                 self.closing_rollbacks
@@ -3578,6 +3678,8 @@ verify_standard = [{{ engine = "verifier" }}]
                 batch_id: None,
                 notify_mode: NotifyMode::Each,
                 summary: None,
+                target_host: None,
+                verify_host: None,
             };
 
         // Valid 1-segment subproject auto-derives report and verify_report.
@@ -4055,6 +4157,8 @@ general = [{{ engine = "example" }}]
             batch_id: None,
             notify_mode: NotifyMode::Each,
             summary: None,
+            target_host: None,
+            verify_host: None,
         };
 
         let (job_a, root_a) = state
