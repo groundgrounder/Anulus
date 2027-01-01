@@ -27,6 +27,9 @@ public struct SidebarView: View {
 
         ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 12) {
+                if !store.configuredPeers.isEmpty {
+                    hostSwitcherMenu
+                }
                 if !diagnostics.isEmpty || !pendingDispatches.isEmpty || !receipts.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         if !diagnostics.isEmpty {
@@ -111,6 +114,56 @@ public struct SidebarView: View {
                 .ignoresSafeArea()
             }
         }
+    }
+
+    private var hostSwitcherMenu: some View {
+        let activeLabel = store.activePeerId.map { "@\($0)" } ?? L10n.string("host.local")
+        return Menu {
+            Button {
+                Task { await store.switchHost(to: nil) }
+            } label: {
+                if store.activePeerId == nil {
+                    Label(L10n.string("host.local"), systemImage: "checkmark")
+                } else {
+                    Text(L10n.string("host.local"))
+                }
+            }
+            Divider()
+            ForEach(store.configuredPeers, id: \.peerId) { peer in
+                Button {
+                    Task { await store.switchHost(to: peer.peerId) }
+                } label: {
+                    if store.activePeerId == peer.peerId {
+                        Label("@\(peer.peerId)", systemImage: "checkmark")
+                    } else {
+                        Text("@\(peer.peerId)")
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Text(activeLabel)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(RoundedRectangle(cornerRadius: ChromeMetrics.rowRadius, style: .continuous))
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .accessibilityLabel(L10n.string("host.switcher.label"))
+        .accessibilityIdentifier("sidebar-host-switcher")
     }
 }
 

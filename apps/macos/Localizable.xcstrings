@@ -3509,6 +3509,114 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "提交" } }
       }
     },
+    "host.local": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Local" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "本机" } }
+      }
+    },
+    "host.switcher.label": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Host" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "宿主" } }
+      }
+    },
+    "inspector.remote_truncated": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Preview capped at 2 MB" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "预览上限 2 MB" } }
+      }
+    },
+    "settings.pairing.title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Paired Clients" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配对客户端" } }
+      }
+    },
+    "settings.pairing.label_placeholder": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Client name" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "客户端名称" } }
+      }
+    },
+    "settings.pairing.create_button": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Pair Client" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "生成配对" } }
+      }
+    },
+    "settings.pairing.revoke_button": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Revoke" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "吊销" } }
+      }
+    },
+    "settings.pairing.empty": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "No paired clients" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "暂无已配对客户端" } }
+      }
+    },
+    "settings.pairing.active": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Active" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "有效" } }
+      }
+    },
+    "settings.pairing.revoked": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Revoked" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已吊销" } }
+      }
+    },
+    "settings.pairing.bundle_title": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Pairing Credentials" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "配对凭据" } }
+      }
+    },
+    "settings.pairing.address": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Address" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "地址" } }
+      }
+    },
+    "settings.pairing.fingerprint": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Certificate Fingerprint" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "证书指纹" } }
+      }
+    },
+    "settings.pairing.client_id": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Client ID" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "客户端 ID" } }
+      }
+    },
+    "settings.pairing.token": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "One-time Token" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "一次性令牌" } }
+      }
+    },
+    "settings.pairing.copy": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Copy" } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "复制" } }
+      }
+    },
+    "settings.pairing.label_required": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Enter a client name first." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请先填写客户端名称。" } }
+      }
+    },
+    "settings.pairing.error": {
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "Could not update pairing state." } },
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法更新配对状态。" } }
+      }
+    },
     "user_input.text_placeholder": {
       "localizations": {
         "en": { "stringUnit": { "state": "translated", "value": "Enter answer" } },

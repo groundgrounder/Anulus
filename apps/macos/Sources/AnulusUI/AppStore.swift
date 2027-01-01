@@ -79,6 +79,9 @@ public final class AppStore {
     )
     public var overview = AppStore.emptyOverview
     public var choices: HostChoicesInfo = HostChoicesInfo(profiles: [], engines: [])
+    public var configuredPeers: [PeerEntryInfo] = []
+    public var isRemotePeer: Bool = false
+    public var activePeerId: String? = nil
     public var activeSessionId: String?
     public var expandedBatches: Set<String> = []
     public var collapsedWorkspaces: Set<String> = []
@@ -411,7 +414,9 @@ public final class AppStore {
 
     typealias OpenedHost = (any AnulusHostHandleProtocol, HostChoicesInfo, HostOverviewInfo, [String]?)
     typealias HostOpener = @Sendable (LaunchOptions, String) throws -> OpenedHost
+    typealias PeerHostOpener = @Sendable (LaunchOptions, String, String?) throws -> OpenedHost
     var hostOpener: HostOpener = AppStore.openHost
+    var peerHostOpener: PeerHostOpener = AppStore.openTargetHost
 
     /// Starts the local host off the main thread using the resolved login shell PATH.
     public func start() async {
@@ -584,6 +589,116 @@ public final class AppStore {
         }
     }
 
+    private nonisolated static func openTargetHost(
+        options: LaunchOptions,
+        pathEnv: String,
+        peerId: String?
+    ) throws -> OpenedHost {
+        guard let peerId else {
+            return try openHost(options: options, pathEnv: pathEnv)
+        }
+        try FileManager.default.createDirectory(atPath: options.dataDir, withIntermediateDirectories: true)
+        let handle = try AnulusHostHandle.openPeer(
+            configPath: options.configPath,
+            homeDir: options.homeDir,
+            peerId: peerId,
+            dataDir: options.dataDir
+        )
+        do {
+            let choices = try handle.choices()
+            let overview = try handle.overview()
+            return (handle, choices, overview, nil)
+        } catch {
+            handle.closeHost()
+            throw error
+        }
+    }
+
+    /// Gracefully releases the current host handle (preserving daemon sessions) and attaches to
+    /// the local host (`peerId == nil`) or the selected configured remote peer.
+    public func switchHost(to peerId: String?) async {
+        guard !isShutDown else { return }
+        if peerId == activePeerId && host != nil { return }
+        let preservedPeers = configuredPeers
+        let previousHost = host
+        startGeneration &+= 1
+        let generation = startGeneration
+        let oldRefresh = refreshTask
+        refreshTask = nil
+        oldRefresh?.cancel()
+        let oldOverview = overviewRefresh
+        overviewRefresh = nil
+        oldOverview?.cancel()
+        refreshPending = false
+        settingsPrepareTask?.cancel()
+        settingsPrepareTask = nil
+        settingsWindowController.close(matching: nil)
+        statsWindowController.teardown()
+        let previewDrain = transientPreviewStore?.teardown()
+        transientPreviewStore = nil
+        let sessionDrains = sessionStores.values.compactMap { $0.teardown() } + [previewDrain].compactMap { $0 }
+        sessionStores.removeAll()
+        let tracked = Array(inFlightHostTasks.values)
+        inFlightHostTasks.removeAll()
+        for task in tracked { task.cancel() }
+        inspector.teardown()
+        inspector.configureRemoteHost(nil, sessionId: nil)
+        activeSessionId = nil
+        overview = Self.emptyOverview
+        choices = HostChoicesInfo(profiles: [], engines: [])
+        hasAppliedOverview = false
+        lastOverviewRevision = nil
+        launchMetaBySession.removeAll()
+        resumedSessionIds.removeAll()
+        restartingSessionIds.removeAll()
+        seenBatches.removeAll()
+        expandedBatches.removeAll()
+        collapsedWorkspaces.removeAll()
+        historyWorkspaceId = nil
+        historyEntries.removeAll()
+        loadingHistory = false
+        host = nil
+        isLoading = true
+        globalErrorBanner = nil
+        configLoadError = nil
+
+        let options = launchOptions
+        let existingPath = resolvedPathEnv ?? ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let opener = peerHostOpener
+        let result = await Task.detached(priority: .userInitiated) {
+            await oldRefresh?.value
+            await oldOverview?.value
+            for drain in sessionDrains { await drain.value }
+            for task in tracked { await task.value }
+            previousHost?.closeHost()
+            return Result {
+                try opener(options, existingPath, peerId)
+            }
+        }.value
+        guard !isShutDown, generation == startGeneration else {
+            if case let .success((stale, _, _, _)) = result {
+                await Task.detached(priority: .utility) { stale.closeHost() }.value
+            }
+            return
+        }
+        isLoading = false
+        switch result {
+        case let .success((nextHost, nextChoices, nextOverview, nextEditor)):
+            attachOpenedHost(
+                nextHost,
+                choices: nextChoices,
+                initialOverview: nextOverview,
+                externalEditor: nextEditor
+            )
+            if configuredPeers.isEmpty && !preservedPeers.isEmpty {
+                configuredPeers = preservedPeers
+            }
+        case let .failure(error):
+            configuredPeers = preservedPeers
+            globalErrorBanner = ErrorLocalizer.localizeHostError(error)
+        }
+    }
+
     /// Injects an already-opened host (used by tests and offline fixtures).
     public func attachOpenedHost(
         _ handle: any AnulusHostHandleProtocol,
@@ -594,8 +709,12 @@ public final class AppStore {
     ) {
         self.host = handle
         self.choices = choices
-        self.cachedExternalEditor = externalEditor
+        self.configuredPeers = handle.configuredPeers()
+        self.isRemotePeer = handle.isRemotePeer()
+        self.activePeerId = handle.remotePeerId()
+        self.cachedExternalEditor = self.isRemotePeer ? nil : externalEditor
         self.loadedConfigFingerprint = configFingerprint
+        self.inspector.configureRemoteHost(self.isRemotePeer ? handle : nil, sessionId: nil)
         if configFingerprint == nil {
             let configPath = launchOptions.configPath
             let generation = startGeneration
@@ -615,7 +734,15 @@ public final class AppStore {
         self.configLoadError = nil
         self.lastOverviewRevision = nil
         applyOverview(initialOverview)
-        if inspector.rootURL == nil, let firstWS = initialOverview.workspaces.first {
+        if self.isRemotePeer {
+            if let active = activeSessionOverview {
+                let displayName = SidebarProjection.directoryLeafName(for: active.cwd) ?? active.workspace
+                inspector.setRemoteSession(active.sessionId, displayPath: active.cwd, displayName: displayName)
+                Task { @MainActor [weak self] in
+                    await self?.inspector.loadRemoteDirectoryAsync(relPath: ".")
+                }
+            }
+        } else if inspector.rootURL == nil, let firstWS = initialOverview.workspaces.first {
             inspector.browseWorkspace(path: firstWS.path, displayName: firstWS.id, switchToFiles: true)
         }
         startRefreshLoop()
@@ -697,7 +824,12 @@ public final class AppStore {
         externalConfigChanged: Bool
     ) async {
         guard !isShutDown, settingsWindowController.activeStore === previous else { return }
-        let refreshed = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+        let refreshed = SettingsStore(
+            host: host,
+            pathEnv: resolvedPathEnv,
+            homeDir: launchOptions.homeDir,
+            isRemotePeer: isRemotePeer
+        )
         refreshed.activeTab = previous.activeTab
         refreshed.externalConfigChanged = externalConfigChanged
         #if DEBUG
@@ -1071,11 +1203,18 @@ public final class AppStore {
         if inspector.mode == .files {
             let displayName = SidebarProjection.directoryLeafName(for: sessionOverview.cwd)
                 ?? sessionOverview.workspace
-            inspector.browseWorkspace(
-                path: sessionOverview.cwd,
-                displayName: displayName,
-                switchToFiles: true
-            )
+            if isRemotePeer {
+                inspector.setRemoteSession(sessionId, displayPath: sessionOverview.cwd, displayName: displayName)
+                Task { @MainActor [weak self] in
+                    await self?.inspector.loadRemoteDirectoryAsync(relPath: ".")
+                }
+            } else {
+                inspector.browseWorkspace(
+                    path: sessionOverview.cwd,
+                    displayName: displayName,
+                    switchToFiles: true
+                )
+            }
         }
     }
 
@@ -1253,6 +1392,7 @@ public final class AppStore {
     }
 
     public func openCurrentFileExternally() {
+        guard !isRemotePeer else { return }
         guard let url = inspector.document?.url else {
             rightInspectorVisible = true
             inspector.saveErrorMessage = L10n.string("inspector.external_open_error")
@@ -1284,6 +1424,7 @@ public final class AppStore {
     }
 
     public func openFileExternally(at url: URL) {
+        guard !isRemotePeer else { return }
         guard let externalEditor = cachedExternalEditor else {
             if !NSWorkspace.shared.open(url) {
                 rightInspectorVisible = true
@@ -1327,6 +1468,7 @@ public final class AppStore {
     }
 
     public var currentInspectorRevealURL: URL? {
+        guard !isRemotePeer else { return nil }
         if inspector.mode != .files, let documentURL = inspector.document?.url {
             return documentURL
         }
@@ -1816,7 +1958,12 @@ public final class AppStore {
             }
             return
         }
-        let settingsStore = SettingsStore(host: host, pathEnv: resolvedPathEnv, homeDir: launchOptions.homeDir)
+        let settingsStore = SettingsStore(
+            host: host,
+            pathEnv: resolvedPathEnv,
+            homeDir: launchOptions.homeDir,
+            isRemotePeer: isRemotePeer
+        )
         if let initialTab {
             settingsStore.activeTab = initialTab
         }

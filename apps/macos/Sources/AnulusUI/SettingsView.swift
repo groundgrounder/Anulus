@@ -405,10 +405,137 @@ public struct SettingsView: View {
                     }
                     .padding(14)
                 }
+
+                if !model.isRemotePeer {
+                    pairingSectionCard
+                }
             }
             .padding(18)
         }
         .scrollEdgeEffectStyle(.soft, for: .vertical)
+        .task {
+            if !model.isRemotePeer {
+                await model.loadPairedClients()
+            }
+        }
+    }
+
+    private var pairingSectionCard: some View {
+        sectionCard(title: L10n.string("settings.pairing.title")) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField(
+                        "",
+                        text: $model.pairingLabel,
+                        prompt: Text(L10n.string("settings.pairing.label_placeholder"))
+                    )
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12.5))
+                    .accessibilityLabel(L10n.string("settings.pairing.label_placeholder"))
+                    .accessibilityIdentifier("settings-pairing-label-field")
+
+                    if !model.isPairing {
+                        Button(L10n.string("settings.pairing.create_button")) {
+                            Task { await model.pairClient() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("settings-pairing-create-button")
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+
+                if let err = model.pairingError {
+                    Text(err)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(ChromePalette.danger(dark: dark))
+                        .accessibilityIdentifier("settings-pairing-error")
+                }
+
+                if let bundle = model.lastPairingBundle {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.string("settings.pairing.bundle_title"))
+                            .font(.system(size: 12, weight: .semibold))
+                        pairingCopyRow(label: L10n.string("settings.pairing.client_id"), value: bundle.clientId)
+                        pairingCopyRow(label: L10n.string("settings.pairing.address"), value: bundle.address)
+                        pairingCopyRow(label: L10n.string("settings.pairing.fingerprint"), value: bundle.certFingerprint)
+                        pairingCopyRow(label: L10n.string("settings.pairing.token"), value: bundle.token)
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                            .fill(ChromePalette.canvasBackground(dark: dark))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: ChromeMetrics.compactRadius, style: .continuous)
+                            .strokeBorder(cardBorder, lineWidth: hairline)
+                    )
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("settings-pairing-bundle-card")
+                }
+
+                if model.pairedClients.isEmpty {
+                    Text(L10n.string("settings.pairing.empty"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("settings-pairing-empty")
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(Array(model.pairedClients.enumerated()), id: \.element.clientId) { idx, client in
+                            if idx > 0 { cardRowDivider }
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(client.label)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .foregroundStyle(.primary)
+                                    Text(client.clientId)
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 8)
+                                Text(L10n.string(client.revoked ? "settings.pairing.revoked" : "settings.pairing.active"))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(client.revoked ? .secondary : .primary)
+                                if !client.revoked {
+                                    Button(L10n.string("settings.pairing.revoke_button"), role: .destructive) {
+                                        Task { await model.revokeClient(client.clientId) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .accessibilityIdentifier("settings-pairing-revoke-\(client.clientId)")
+                                }
+                            }
+                            .padding(.vertical, 8)
+                        }
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("settings-pairing-section")
+    }
+
+    private func pairingCopyRow(label: String, value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+                .frame(width: 118, alignment: .leading)
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(L10n.string("settings.pairing.copy")) {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(value, forType: .string)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
     }
 
     // MARK: - Workspaces Tab

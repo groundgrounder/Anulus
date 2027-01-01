@@ -312,6 +312,8 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         _ = store.inspector.isDirty
         _ = store.inspector.showsBackButton
         _ = store.inspector.canTogglePreviewAndSource
+        _ = store.isRemotePeer
+        _ = store.inspector.isRemotePeer
         #if DEBUG
         _ = store.inspectIncreasedContrastOverride
         _ = store.inspectReduceTransparencyOverride
@@ -632,10 +634,12 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         let leftVisible = store.leftSidebarVisible
         let rightVisible = store.rightInspectorVisible
         let isChildSession = store.activeSessionOverview?.parentSessionId != nil
+        let isRemote = store.isRemotePeer || store.inspector.isRemotePeer
         let hasOpenDocument = rightVisible && store.inspector.toolbarDocumentTitle != nil
         let showsModeToggle = hasOpenDocument && store.inspector.canTogglePreviewAndSource
         let showsBack = rightVisible && store.inspector.showsBackButton
-        let hasRevealTarget = rightVisible && store.currentInspectorRevealURL != nil
+        let hasRevealTarget = rightVisible && !isRemote && store.currentInspectorRevealURL != nil
+        let hasExternalOpen = hasOpenDocument && !isRemote
 
         let sidebarLabel = leftVisible ? L10n.string("sidebar.collapse") : L10n.string("sidebar.expand")
         sidebarToggleButton?.update(symbolName: "sidebar.left", label: sidebarLabel, accessibilityID: "sidebar-toggle-button")
@@ -672,7 +676,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         inspectorModeToggleItem?.toolTip = modeLabel
         inspectorModeToggleItem?.isHidden = !showsModeToggle
 
-        let canCompactTrailingActions = rightVisible && hasOpenDocument && hasRevealTarget
+        let canCompactTrailingActions = rightVisible && hasOpenDocument && (hasRevealTarget || hasExternalOpen)
         if !canCompactTrailingActions {
             isInspectorActionsCompact = false
         } else if isInspectorActionsCompact {
@@ -684,7 +688,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         }
         let showMoreActions = isInspectorActionsCompact && canCompactTrailingActions
         let showSeparateReveal = hasRevealTarget && !showMoreActions
-        let showSeparateExternal = hasOpenDocument && !showMoreActions
+        let showSeparateExternal = hasExternalOpen && !showMoreActions
 
         let revealLabel = L10n.string("inspector.menu.reveal_in_finder")
         inspectorRevealFinderButton?.update(
@@ -716,8 +720,10 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         inspectorMoreActionsItem?.isHidden = !showMoreActions
         inspectorMoreRevealMenuItem?.title = revealLabel
         inspectorMoreRevealMenuItem?.isEnabled = hasRevealTarget
+        inspectorMoreRevealMenuItem?.isHidden = !hasRevealTarget
         inspectorMoreExternalMenuItem?.title = L10n.string("inspector.menu.open_external")
-        inspectorMoreExternalMenuItem?.isEnabled = hasOpenDocument
+        inspectorMoreExternalMenuItem?.isEnabled = hasExternalOpen
+        inspectorMoreExternalMenuItem?.isHidden = !hasExternalOpen
 
         // Hide spacer items alongside hidden inspector controls so buttons never merge into shared
         // pills and collapsed panes leave zero ghost gaps.
@@ -740,6 +746,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
             showsBack: showsBack,
             hasOpenDocument: hasOpenDocument,
             hasRevealTarget: hasRevealTarget,
+            hasExternalOpen: hasExternalOpen,
             compactActions: showMoreActions
         )
     }
@@ -749,15 +756,16 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         showsModeToggle: Bool,
         hasOpenDocument: Bool,
         hasRevealTarget: Bool,
-        compactActions: Bool
+        compactActions: Bool,
+        hasExternalOpen: Bool = true
     ) -> CGFloat {
         let trailingButtons = compactActions
-            ? 1
-            : ((hasRevealTarget ? 1 : 0) + (hasOpenDocument ? 1 : 0))
+            ? ((hasRevealTarget || hasExternalOpen) ? 1 : 0)
+            : ((hasRevealTarget ? 1 : 0) + (hasExternalOpen ? 1 : 0))
         let buttonCount = 1 + (showsBack ? 1 : 0) + (showsModeToggle ? 1 : 0) + trailingButtons
         let spaceCount = ((showsBack || hasOpenDocument) ? 1 : 0)
             + ((showsBack && showsModeToggle) ? 1 : 0)
-            + ((!compactActions && hasRevealTarget && hasOpenDocument) ? 1 : 0)
+            + ((!compactActions && hasRevealTarget && hasExternalOpen) ? 1 : 0)
         let buttonsWidth = CGFloat(buttonCount) * ChromeMetrics.toolbarButtonSize
         let spacesWidth = CGFloat(spaceCount) * 16
         let seamAndMargins = ChromeMetrics.toolbarMinSeamClearance * 2 + 28
@@ -769,6 +777,7 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
         showsBack: Bool,
         hasOpenDocument: Bool,
         hasRevealTarget: Bool = false,
+        hasExternalOpen: Bool = true,
         compactActions: Bool = false
     ) {
         if hasOpenDocument, let docTitle = store.inspector.toolbarDocumentTitle {
@@ -779,7 +788,8 @@ public final class MainToolbarController: NSObject, NSToolbarDelegate {
                 showsModeToggle: showsModeToggle,
                 hasOpenDocument: hasOpenDocument,
                 hasRevealTarget: hasRevealTarget,
-                compactActions: compactActions
+                compactActions: compactActions,
+                hasExternalOpen: hasExternalOpen
             )
             let titleBudget = inspectorWidth - reserved
             if isInspectorFileTitleVisible {

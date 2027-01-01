@@ -755,6 +755,12 @@ public final class SettingsStore {
 
     var profiles: [RouteProfileDraft] = []
     var selectedProfileId: UUID?
+    public let isRemotePeer: Bool
+    public var pairedClients: [PairedClientInfo] = []
+    public var pairingLabel: String = ""
+    public var lastPairingBundle: PairingBundleInfo? = nil
+    public var pairingError: String? = nil
+    public var isPairing: Bool = false
 
     private var loadFailed = false
     #if DEBUG
@@ -792,6 +798,7 @@ public final class SettingsStore {
         host: (any AnulusHostHandleProtocol)?,
         pathEnv: String? = nil,
         homeDir: String = NSHomeDirectory(),
+        isRemotePeer: Bool = false,
         discoverProvider: @escaping @Sendable (String?) -> [DiscoveredAgentInfo] = discoverProtocolAgentsFfi,
         probeProvider: @escaping @Sendable (String, String?) -> CommandProbeInfo = probeCommandExecutable,
         protocolPresetsProvider: @escaping @Sendable () -> [ProtocolAgentPresetInfo] = protocolAgentPresets
@@ -799,6 +806,7 @@ public final class SettingsStore {
         self.host = host
         self.pathEnv = pathEnv
         self.homeDir = homeDir
+        self.isRemotePeer = isRemotePeer
         self.discoverProvider = discoverProvider
         self.probeProvider = probeProvider
         self.protocolPresetsProvider = protocolPresetsProvider
@@ -1787,8 +1795,68 @@ public final class SettingsStore {
         host === current
     }
 
+    public func loadPairedClients() async {
+        guard !isRemotePeer, !isTornDown else {
+            pairedClients = []
+            return
+        }
+        guard let host else { return }
+        let fetched = await Task.detached(priority: .utility) {
+            Result { try host.listPairedClients() }
+        }.value
+        guard !isTornDown else { return }
+        if case let .success(clients) = fetched {
+            pairedClients = clients
+        }
+    }
+
+    public func pairClient() async {
+        guard !isRemotePeer, let host, !isTornDown, !isPairing else { return }
+        let trimmed = pairingLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pairingError = L10n.string("settings.pairing.label_required")
+            return
+        }
+        isPairing = true
+        pairingError = nil
+        defer { isPairing = false }
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try host.pairRemoteClient(label: trimmed) }
+        }.value
+        guard !isTornDown else { return }
+        switch result {
+        case let .success(bundle):
+            lastPairingBundle = bundle
+            pairingLabel = ""
+            await loadPairedClients()
+        case .failure:
+            pairingError = L10n.string("settings.pairing.error")
+        }
+    }
+
+    public func revokeClient(_ clientId: String) async {
+        guard !isRemotePeer, let host, !isTornDown else { return }
+        pairingError = nil
+        let result = await Task.detached(priority: .userInitiated) {
+            Result { try host.revokePairedClient(clientId: clientId) }
+        }.value
+        guard !isTornDown else { return }
+        switch result {
+        case .success(true):
+            if lastPairingBundle?.clientId == clientId {
+                lastPairingBundle = nil
+            }
+            await loadPairedClients()
+        case .success(false):
+            break
+        case .failure:
+            pairingError = L10n.string("settings.pairing.error")
+        }
+    }
+
     public func teardown() {
         isTornDown = true
+        lastPairingBundle = nil
         loadGeneration &+= 1
         loadTask?.cancel()
         loadTask = nil

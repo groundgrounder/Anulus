@@ -656,7 +656,33 @@ class BaseStubHostHandle: AnulusHostHandle, @unchecked Sendable {
     override func exportStats(format: StatsFormat, workspace: String?, hostFilter: String?) throws -> String { "" }
     override func hasActiveSessions() -> Bool { false }
     override func hasRunningWork() -> Bool { false }
+    override func hostHello() throws -> HostHelloInfo {
+        HostHelloInfo(
+            protocolVersion: 1,
+            appVersion: "0.5.2",
+            hostId: "stub",
+            os: "macos",
+            arch: "arm64",
+            capabilities: ["remote_fs_read"],
+            workspaces: [],
+            repos: []
+        )
+    }
+    override func configuredPeers() -> [PeerEntryInfo] { [] }
+    override func isRemotePeer() -> Bool { false }
+    override func remotePeerId() -> String? { nil }
     override func isSharedDaemon() -> Bool { false }
+    override func listPairedClients() throws -> [PairedClientInfo] { [] }
+    override func listSessionDir(sessionId: String, relPath: String, maxEntries: UInt32) throws -> RemoteDirListingInfo {
+        RemoteDirListingInfo(sessionId: sessionId, relPath: relPath, entries: [], truncated: false)
+    }
+    override func pairRemoteClient(label: String) throws -> PairingBundleInfo {
+        throw AnulusFfiError.Invalid(message: "stub")
+    }
+    override func readSessionFile(sessionId: String, relPath: String, maxBytes: UInt64) throws -> RemoteFileContentInfo {
+        RemoteFileContentInfo(sessionId: sessionId, relPath: relPath, content: nil, isBinary: false, truncated: false, totalBytes: 0)
+    }
+    override func revokePairedClient(clientId: String) throws -> Bool { false }
     override func shutdownSharedDaemon() throws {}
     override func killSession(sessionId: String) throws {}
     override func listSessionHistory(workspace: String?) throws -> [SessionHistoryEntryInfo] { [] }

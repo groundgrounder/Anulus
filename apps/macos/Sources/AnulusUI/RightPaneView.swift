@@ -230,10 +230,12 @@ public struct RightPaneView: View {
 
     @ViewBuilder
     private func nonTextActions(_ url: URL) -> some View {
-        Button(L10n.string("inspector.external_open"), action: onExternalOpen)
-            .accessibilityIdentifier("inspector-card-external-open")
-        Button(L10n.string("inspector.menu.reveal_in_finder")) { onRevealInFinder(url) }
-            .accessibilityIdentifier("inspector-card-reveal-finder")
+        if !inspector.isRemotePeer {
+            Button(L10n.string("inspector.external_open"), action: onExternalOpen)
+                .accessibilityIdentifier("inspector-card-external-open")
+            Button(L10n.string("inspector.menu.reveal_in_finder")) { onRevealInFinder(url) }
+                .accessibilityIdentifier("inspector-card-reveal-finder")
+        }
     }
 
     private func nonTextExplanation(_ reason: FileNonTextReason) -> String {
@@ -270,7 +272,8 @@ public struct RightPaneView: View {
                 reduceTransparency: reduceTransparency,
                 topInset: topHintInset,
                 actions: WorkspaceFileTreeActions(
-                    canInsertPath: canInsertPathIntoComposer,
+                    canInsertPath: canInsertPathIntoComposer && !inspector.isRemotePeer,
+                    isRemote: inspector.isRemotePeer,
                     onOpenFile: { url in
                         Task { await inspector.requestOpenFile(at: url, line: nil, preferredMode: nil) }
                     },
@@ -303,7 +306,7 @@ public struct RightPaneView: View {
                 .accessibilityIdentifier("inspector-root-path-hint")
             }
 
-            if inspector.rootURL == nil {
+            if (inspector.isRemotePeer ? inspector.remoteSessionId == nil : inspector.rootURL == nil) {
                 Text(L10n.string("inspector.select_workspace"))
                     .font(.system(size: 12.5))
                     .foregroundStyle(.tertiary)
@@ -338,8 +341,14 @@ public struct RightPaneView: View {
         let text = previewText
         return ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 12) {
-                if inspector.hasExternalConflict {
+                if !inspector.isRemotePeer && inspector.hasExternalConflict {
                     externalConflictBanner
+                }
+                if inspector.isRemotePeer && inspector.remoteFileTruncated {
+                    Text(L10n.string("inspector.remote_truncated"))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("inspector-remote-truncated")
                 }
                 if !text.isEmpty && (doc.isMarkdown || doc.isMermaid) {
                     MarkdownSurfaceView(
@@ -390,13 +399,15 @@ public struct RightPaneView: View {
 
                 Spacer(minLength: 4)
 
-                Button(L10n.string("action.save")) {
-                    Task { await inspector.saveCurrentDocument() }
+                if !inspector.isRemotePeer {
+                    Button(L10n.string("action.save")) {
+                        Task { await inspector.saveCurrentDocument() }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(!inspector.canSave)
+                    .accessibilityIdentifier("inspector-save-button")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-                .disabled(!inspector.canSave)
-                .accessibilityIdentifier("inspector-save-button")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)

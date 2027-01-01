@@ -30,6 +30,8 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
             #endif
             _ = store.activeSessionId
             _ = store.activeSessionOverview
+            _ = store.activePeerId
+            _ = store.isRemotePeer
             _ = store.leftSidebarVisible
             _ = store.rightInspectorVisible
         },
@@ -189,16 +191,22 @@ public final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func syncWindowTitle(on window: NSWindow) {
         let nextTitle: String
-        let nextSubtitle: String
+        let statusSubtitle: String
         if let overview = store.activeSessionOverview {
             nextTitle = SidebarProjection.sessionDisplayName(
                 overview,
                 isChild: overview.parentSessionId != nil
             )
-            nextSubtitle = Self.windowSubtitle(for: overview)
+            statusSubtitle = Self.windowSubtitle(for: overview)
         } else {
             nextTitle = L10n.string("app.title")
-            nextSubtitle = ""
+            statusSubtitle = ""
+        }
+        let nextSubtitle: String
+        if let peerId = store.activePeerId, !peerId.isEmpty {
+            nextSubtitle = statusSubtitle.isEmpty ? "@\(peerId)" : "@\(peerId) · \(statusSubtitle)"
+        } else {
+            nextSubtitle = statusSubtitle
         }
         if window.title != nextTitle {
             window.title = nextTitle

@@ -139,12 +139,19 @@ public final class FileInspectorStore {
     public nonisolated static let skippedDirectoryNames: Set<String> = [".git", ".DS_Store", "target", ".build"]
 
     public var mode: InspectorViewMode = .files
+    public private(set) var isRemotePeer: Bool = false
+    public private(set) var remoteSessionId: String? = nil
+    public private(set) var remoteFileTruncated: Bool = false
     public var rootURL: URL?
     public var rootDisplayName: String = ""
     public var currentDirectoryURL: URL?
     public var entries: [FileDirectoryEntry] = []
     public var expandedDirectoryPaths: Set<String> = []
     public var treeReloadToken: Int = 0
+    @ObservationIgnored private var remoteHost: (any AnulusHostHandleProtocol)?
+    @ObservationIgnored private var remoteChildrenCache: [String: [FileDirectoryEntry]] = [:]
+    @ObservationIgnored private var remoteLoadingPaths: Set<String> = []
+    @ObservationIgnored private var remoteRequestGeneration: UInt64 = 0
     public var document: FileDocumentSnapshot? {
         didSet {
             baselineUTF8Count = document?.text.utf8.count ?? 0
@@ -201,20 +208,20 @@ public final class FileInspectorStore {
     }
 
     public var shouldPollExternalChanges: Bool {
-        isTextDocument && isInspectorVisible && isHostWindowVisible
+        !isRemotePeer && isTextDocument && isInspectorVisible && isHostWindowVisible
     }
 
     public var canTogglePreviewAndSource: Bool {
-        guard let document, errorMessage == nil else { return false }
+        guard !isRemotePeer, let document, errorMessage == nil else { return false }
         return isTextDocument || Self.isSVG(document.url)
     }
 
-    public var isEditableDocument: Bool { isTextDocument }
+    public var isEditableDocument: Bool { !isRemotePeer && isTextDocument }
 
-    public var hasUnsavedEdits: Bool { isTextDocument && (isDirty || isComposingText) }
+    public var hasUnsavedEdits: Bool { isEditableDocument && (isDirty || isComposingText) }
 
     public var hasExternalConflict: Bool {
-        externalConflictText != nil
+        !isRemotePeer && externalConflictText != nil
     }
 
     public var canSave: Bool {
@@ -262,10 +269,214 @@ public final class FileInspectorStore {
         passiveCheck?.cancel()
         passiveCheck = nil
         directoryRefreshGeneration &+= 1
+        remoteRequestGeneration &+= 1
         directoryRefreshTask?.cancel()
         directoryRefreshTask = nil
+        remoteChildrenCache.removeAll()
+        remoteLoadingPaths.removeAll()
         documentOpenRequest = UUID()
         diskCheckRequest = UUID()
+    }
+
+    public nonisolated static func remoteURL(relPath: String) -> URL {
+        let trimmed = relPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed == "." ? "" : trimmed.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if stripped.isEmpty {
+            return URL(string: "anulus-remote://session/")!
+        }
+        let encoded = stripped
+            .split(separator: "/")
+            .map { segment in
+                segment.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(segment)
+            }
+            .joined(separator: "/")
+        return URL(string: "anulus-remote://session/\(encoded)")!
+    }
+
+    public nonisolated static func remoteRelPath(from url: URL) -> String? {
+        guard url.scheme == "anulus-remote" else { return nil }
+        let path = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return path.isEmpty ? "." : path
+    }
+
+    public func configureRemoteHost(_ host: (any AnulusHostHandleProtocol)?, sessionId: String?) {
+        remoteRequestGeneration &+= 1
+        remoteHost = host
+        isRemotePeer = host != nil
+        remoteSessionId = sessionId
+        remoteFileTruncated = false
+        remoteChildrenCache.removeAll()
+        remoteLoadingPaths.removeAll()
+        expandedDirectoryPaths.removeAll()
+        entries = []
+        rootURL = sessionId != nil ? Self.remoteURL(relPath: ".") : nil
+        currentDirectoryURL = rootURL
+        mode = .files
+        clearDocumentState()
+        errorMessage = nil
+        treeReloadToken += 1
+    }
+
+    public func setRemoteSession(_ sessionId: String?, displayPath: String?, displayName: String? = nil) {
+        guard isRemotePeer else { return }
+        if remoteSessionId != sessionId {
+            remoteRequestGeneration &+= 1
+            remoteChildrenCache.removeAll()
+            remoteLoadingPaths.removeAll()
+            expandedDirectoryPaths.removeAll()
+            entries = []
+            clearDocumentState()
+            mode = .files
+        }
+        remoteSessionId = sessionId
+        remoteFileTruncated = false
+        if let sessionId, !sessionId.isEmpty {
+            rootURL = Self.remoteURL(relPath: ".")
+            currentDirectoryURL = rootURL
+            rootDisplayName = displayName ?? displayPath.flatMap { URL(fileURLWithPath: $0).lastPathComponent } ?? ""
+        } else {
+            rootURL = nil
+            currentDirectoryURL = nil
+            rootDisplayName = ""
+        }
+        errorMessage = nil
+        treeReloadToken += 1
+    }
+
+    public func cachedRemoteChildren(for relPath: String) -> [FileDirectoryEntry]? {
+        remoteChildrenCache[relPath]
+    }
+
+    public func loadRemoteSubdirectoryIfNeeded(relPath: String) {
+        guard isRemotePeer,
+              let host = remoteHost,
+              let sessionId = remoteSessionId,
+              remoteChildrenCache[relPath] == nil,
+              !remoteLoadingPaths.contains(relPath) else { return }
+        remoteLoadingPaths.insert(relPath)
+        let gen = remoteRequestGeneration
+        Task { @MainActor [weak self] in
+            let fetched = await Task.detached(priority: .utility) {
+                Result { try host.listSessionDir(sessionId: sessionId, relPath: relPath, maxEntries: 1000) }
+            }.value
+            guard let self, self.remoteRequestGeneration == gen, self.remoteSessionId == sessionId else { return }
+            self.remoteLoadingPaths.remove(relPath)
+            if case let .success(listing) = fetched {
+                self.remoteChildrenCache[relPath] = Self.mapRemoteEntries(listing.entries)
+                self.treeReloadToken += 1
+            }
+        }
+    }
+
+    public func loadRemoteDirectoryAsync(relPath: String = ".") async {
+        guard isRemotePeer, let host = remoteHost, let sessionId = remoteSessionId else {
+            entries = []
+            treeReloadToken += 1
+            return
+        }
+        let gen = remoteRequestGeneration
+        let fetched = await Task.detached(priority: .utility) {
+            Result { try host.listSessionDir(sessionId: sessionId, relPath: relPath, maxEntries: 1000) }
+        }.value
+        guard remoteRequestGeneration == gen, remoteSessionId == sessionId else { return }
+        switch fetched {
+        case let .success(listing):
+            let mapped = Self.mapRemoteEntries(listing.entries)
+            remoteChildrenCache[relPath] = mapped
+            if relPath == "." {
+                entries = mapped
+                errorMessage = nil
+            }
+            treeReloadToken += 1
+        case .failure:
+            if relPath == "." {
+                entries = []
+                errorMessage = L10n.string("inspector.file_read_error")
+            }
+            treeReloadToken += 1
+        }
+    }
+
+    public func openRemoteFile(relPath: String, line: Int? = nil) async {
+        guard isRemotePeer, let host = remoteHost, let sessionId = remoteSessionId else { return }
+        let request = UUID()
+        documentOpenRequest = request
+        let normalized = relPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let targetURL = Self.remoteURL(relPath: normalized)
+        let ext = targetURL.pathExtension.lowercased()
+        let isMermaid = ext == "mmd" || ext == "mermaid"
+        let isMarkdown = ext == "md" || ext == "markdown" || isMermaid
+        let maxBytes = UInt64(Self.maxFileSizeBytes)
+        let fetched = await Task.detached(priority: .userInitiated) {
+            Result { try host.readSessionFile(sessionId: sessionId, relPath: normalized, maxBytes: maxBytes) }
+        }.value
+        guard documentOpenRequest == request else { return }
+        previewImage = nil
+        externalConflictText = nil
+        externalConflictFingerprint = nil
+        saveErrorMessage = nil
+        isComposingText = false
+        switch fetched {
+        case let .success(file):
+            remoteFileTruncated = file.truncated
+            errorMessage = nil
+            if file.isBinary {
+                let format = ext.isEmpty ? L10n.string("inspector.file_type") : ext.uppercased()
+                document = FileDocumentSnapshot(
+                    url: targetURL,
+                    displayName: targetURL.lastPathComponent,
+                    text: "",
+                    lines: [],
+                    language: nil,
+                    highlightedLine: nil,
+                    isMarkdown: false,
+                    isMermaid: false,
+                    fingerprint: nil,
+                    content: .nonText(FileNonTextInfo(byteSize: Int64(file.totalBytes), formatLabel: format, reason: .binary))
+                )
+                draftText = ""
+            } else {
+                let text = file.content ?? ""
+                let loadedLines = Self.lines(in: text)
+                document = FileDocumentSnapshot(
+                    url: targetURL,
+                    displayName: targetURL.lastPathComponent,
+                    text: text,
+                    lines: loadedLines,
+                    language: Self.syntaxLanguage(forExtension: ext),
+                    highlightedLine: line.flatMap { loadedLines.isEmpty ? nil : min(max(1, $0), loadedLines.count) },
+                    isMarkdown: isMarkdown,
+                    isMermaid: isMermaid,
+                    fingerprint: nil,
+                    content: .text
+                )
+                pendingEditorLineCount = max(1, loadedLines.count)
+                draftText = text
+            }
+        case .failure:
+            remoteFileTruncated = false
+            document = nil
+            draftText = ""
+            errorMessage = L10n.string("inspector.file_read_error")
+        }
+        mode = .preview
+        documentLoadToken = UUID()
+        scrollRequestCounter += 1
+    }
+
+    private nonisolated static func mapRemoteEntries(_ entries: [RemoteDirEntryInfo]) -> [FileDirectoryEntry] {
+        let filtered = entries.filter { !skippedDirectoryNames.contains($0.name) }
+        return filtered.map { item in
+            FileDirectoryEntry(
+                url: remoteURL(relPath: item.relPath),
+                name: item.name,
+                isDirectory: item.kind == .directory,
+                sizeBytes: Int64(item.sizeBytes)
+            )
+        }.sorted { lhs, rhs in
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        }
     }
 
     public var headerTitle: String {
@@ -289,6 +500,9 @@ public final class FileInspectorStore {
     }
 
     public var relativeDirectoryPath: String {
+        if isRemotePeer {
+            return rootDisplayName.isEmpty ? "" : "\(rootDisplayName)/"
+        }
         guard let rootURL else { return "" }
         let base = rootDisplayName.isEmpty ? rootURL.lastPathComponent : rootDisplayName
         guard let currentDirectoryURL, currentDirectoryURL.path != rootURL.path else {
@@ -323,6 +537,12 @@ public final class FileInspectorStore {
     }
 
     public func requestOpenFile(at url: URL, line: Int?, preferredMode: InspectorViewMode?) async {
+        if isRemotePeer {
+            if let rel = Self.remoteRelPath(from: url) {
+                await openRemoteFile(relPath: rel, line: line)
+            }
+            return
+        }
         let stdURL = url.standardizedFileURL
         let svgMode = Self.svgMode(for: stdURL, line: line, preferredMode: preferredMode)
         if let current = document, current.url == stdURL, isTextDocument, svgMode != .preview {
@@ -396,6 +616,17 @@ public final class FileInspectorStore {
     // MARK: - Direct Navigation & File I/O
 
     public func browseWorkspace(path: String, displayName: String, switchToFiles: Bool = true) {
+        if isRemotePeer {
+            rootDisplayName = displayName
+            if switchToFiles {
+                mode = .files
+                clearDocumentState()
+            }
+            Task { @MainActor [weak self] in
+                await self?.loadRemoteDirectoryAsync(relPath: ".")
+            }
+            return
+        }
         let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
         let rootChanged = rootURL?.standardizedFileURL.path != url.path
         rootURL = url
@@ -413,6 +644,18 @@ public final class FileInspectorStore {
     }
 
     public func setDirectoryExpanded(_ path: String, expanded: Bool) {
+        if isRemotePeer {
+            if expanded {
+                expandedDirectoryPaths.insert(path)
+                if let url = URL(string: "anulus-remote://session" + (path.hasPrefix("/") ? path : "/" + path)),
+                   let rel = Self.remoteRelPath(from: url) {
+                    loadRemoteSubdirectoryIfNeeded(relPath: rel)
+                }
+            } else {
+                expandedDirectoryPaths.remove(path)
+            }
+            return
+        }
         let normalized = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL.path
         if expanded {
             expandedDirectoryPaths.insert(normalized)
@@ -429,6 +672,9 @@ public final class FileInspectorStore {
     #endif
 
     public func relativePath(for url: URL) -> String {
+        if let rel = Self.remoteRelPath(from: url) {
+            return rel
+        }
         let target = url.standardizedFileURL.path
         if let rootURL {
             let rootPath = rootURL.standardizedFileURL.path
@@ -460,10 +706,18 @@ public final class FileInspectorStore {
         if mode != .files {
             mode = .files
             clearDocumentState()
+            remoteFileTruncated = false
             errorMessage = nil
-            reloadDirectoryEntries()
+            if isRemotePeer {
+                Task { @MainActor [weak self] in
+                    await self?.loadRemoteDirectoryAsync(relPath: ".")
+                }
+            } else {
+                reloadDirectoryEntries()
+            }
             return
         }
+        if isRemotePeer { return }
         documentOpenRequest = UUID()
         guard let current = currentDirectoryURL, let root = rootURL else { return }
         let stdCurrent = current.standardizedFileURL
@@ -535,6 +789,12 @@ public final class FileInspectorStore {
         line: Int?,
         preferredMode: InspectorViewMode?
     ) async {
+        if isRemotePeer {
+            if let rel = Self.remoteRelPath(from: url) {
+                await openRemoteFile(relPath: rel, line: line)
+            }
+            return
+        }
         let stdURL = url.standardizedFileURL
         let svgMode = Self.svgMode(for: stdURL, line: line, preferredMode: preferredMode)
         let loadsImage = Self.isImagePath(stdURL) && svgMode != .source
@@ -990,6 +1250,10 @@ public final class FileInspectorStore {
     }
 
     public func reloadDirectoryEntriesAsync() async {
+        if isRemotePeer {
+            await loadRemoteDirectoryAsync(relPath: ".")
+            return
+        }
         directoryRefreshGeneration &+= 1
         let generation = directoryRefreshGeneration
         directoryRefreshTask?.cancel()
@@ -1057,6 +1321,12 @@ public final class FileInspectorStore {
     }
 
     public func reloadDirectoryEntries() {
+        if isRemotePeer {
+            Task { @MainActor [weak self] in
+                await self?.loadRemoteDirectoryAsync(relPath: ".")
+            }
+            return
+        }
         guard let dir = currentDirectoryURL else {
             entries = []
             treeReloadToken += 1

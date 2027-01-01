@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 public final class WorkspaceFileTreeNode: NSObject {
     public let entry: FileDirectoryEntry
+    public let remoteRelPath: String?
     public let canonicalRealPath: String
     public let ancestorRealPaths: Set<String>
     public let isSymlinkCycle: Bool
@@ -15,17 +16,29 @@ public final class WorkspaceFileTreeNode: NSObject {
         entry.isDirectory && !isSymlinkCycle
     }
 
-    public init(entry: FileDirectoryEntry, ancestorRealPaths: Set<String>) {
+    public init(entry: FileDirectoryEntry, ancestorRealPaths: Set<String>, remoteRelPath: String? = nil) {
         self.entry = entry
-        let resolved = entry.url.resolvingSymlinksInPath().standardizedFileURL.path
+        self.remoteRelPath = remoteRelPath
+        let resolved = remoteRelPath ?? entry.url.resolvingSymlinksInPath().standardizedFileURL.path
         self.canonicalRealPath = resolved
         self.ancestorRealPaths = ancestorRealPaths
-        self.isSymlinkCycle = entry.isDirectory && ancestorRealPaths.contains(resolved)
+        self.isSymlinkCycle = remoteRelPath == nil && entry.isDirectory && ancestorRealPaths.contains(resolved)
         super.init()
+    }
+
+    public func applyRemoteChildren(_ entries: [FileDirectoryEntry]) {
+        childrenLoaded = true
+        children = entries.map { child in
+            let rel = FileInspectorStore.remoteRelPath(from: child.url)
+            return WorkspaceFileTreeNode(entry: child, ancestorRealPaths: ancestorRealPaths, remoteRelPath: rel)
+        }
     }
 
     public func loadChildrenIfNeeded() {
         guard !childrenLoaded else { return }
+        guard remoteRelPath == nil else {
+            return
+        }
         childrenLoaded = true
         guard isExpandableDirectory else {
             children = []
@@ -48,6 +61,7 @@ public final class WorkspaceFileTreeNode: NSObject {
 @MainActor
 public struct WorkspaceFileTreeActions {
     public var canInsertPath: Bool
+    public var isRemote: Bool
     public var onOpenFile: (URL) -> Void
     public var onInsertPath: (URL) -> Void
     public var onCopyRelativePath: (URL) -> Void
@@ -56,6 +70,7 @@ public struct WorkspaceFileTreeActions {
 
     public init(
         canInsertPath: Bool = true,
+        isRemote: Bool = false,
         onOpenFile: @escaping (URL) -> Void,
         onInsertPath: @escaping (URL) -> Void = { _ in },
         onCopyRelativePath: @escaping (URL) -> Void = { _ in },
@@ -65,6 +80,7 @@ public struct WorkspaceFileTreeActions {
         }
     ) {
         self.canInsertPath = canInsertPath
+        self.isRemote = isRemote
         self.onOpenFile = onOpenFile
         self.onInsertPath = onInsertPath
         self.onCopyRelativePath = onCopyRelativePath
@@ -237,7 +253,14 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             if needsReload {
                 loadedRootPath = normalizedRoot
                 lastReloadToken = reloadToken
-                if let rootURL {
+                if inspector.isRemotePeer {
+                    roots = inspector.entries.map { entry in
+                        let rel = FileInspectorStore.remoteRelPath(from: entry.url)
+                        let node = WorkspaceFileTreeNode(entry: entry, ancestorRealPaths: [], remoteRelPath: rel)
+                        hydrateCachedRemoteChildren(node)
+                        return node
+                    }
+                } else if let rootURL {
                     let rootReal = rootURL.resolvingSymlinksInPath().standardizedFileURL.path
                     let ancestors: Set<String> = [rootReal]
                     let rootEntries: [FileDirectoryEntry]
@@ -282,6 +305,16 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             }
         }
 
+        private func hydrateCachedRemoteChildren(_ node: WorkspaceFileTreeNode) {
+            guard let rel = node.remoteRelPath, node.entry.isDirectory else { return }
+            if let cached = inspector.cachedRemoteChildren(for: rel) {
+                node.applyRemoteChildren(cached)
+                for child in node.children {
+                    hydrateCachedRemoteChildren(child)
+                }
+            }
+        }
+
         private func restoreExpandedDirectories(_ expandedPaths: Set<String>, in outline: NSOutlineView) {
             guard !expandedPaths.isEmpty else { return }
             let sortedPaths = expandedPaths.sorted { lhs, rhs in
@@ -294,7 +327,15 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
                 if let node = findNode(matchingStandardPath: targetPath, in: roots),
                    node.isExpandableDirectory,
                    !outline.isItemExpanded(node) {
-                    node.loadChildrenIfNeeded()
+                    if let rel = node.remoteRelPath {
+                        if let cached = inspector.cachedRemoteChildren(for: rel) {
+                            node.applyRemoteChildren(cached)
+                        } else {
+                            inspector.loadRemoteSubdirectoryIfNeeded(relPath: rel)
+                        }
+                    } else {
+                        node.loadChildrenIfNeeded()
+                    }
                     outline.expandItem(node)
                 }
             }
@@ -337,6 +378,16 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             guard let node = item as? WorkspaceFileTreeNode else {
                 return roots.count
             }
+            if let rel = node.remoteRelPath {
+                if let cached = inspector.cachedRemoteChildren(for: rel) {
+                    if !node.childrenLoaded {
+                        node.applyRemoteChildren(cached)
+                    }
+                } else {
+                    inspector.loadRemoteSubdirectoryIfNeeded(relPath: rel)
+                }
+                return node.children.count
+            }
             node.loadChildrenIfNeeded()
             return node.children.count
         }
@@ -345,7 +396,9 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             guard let node = item as? WorkspaceFileTreeNode else {
                 return roots[index]
             }
-            node.loadChildrenIfNeeded()
+            if node.remoteRelPath == nil {
+                node.loadChildrenIfNeeded()
+            }
             return node.children[index]
         }
 
@@ -380,6 +433,9 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             guard !isUpdating,
                   let node = notification.userInfo?["NSObject"] as? WorkspaceFileTreeNode else { return }
             inspector.setDirectoryExpanded(node.entry.url.path, expanded: true)
+            if let rel = node.remoteRelPath {
+                inspector.loadRemoteSubdirectoryIfNeeded(relPath: rel)
+            }
         }
 
         public func outlineViewItemDidCollapse(_ notification: Notification) {
@@ -464,15 +520,17 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             menu.addItem(.separator())
 
             // Group 2: Path actions
-            let insertItem = makeMenuItem(
-                title: L10n.string("inspector.menu.insert_path"),
-                symbolName: "text.insert",
-                action: #selector(handleMenuInsertPath(_:)),
-                representedObject: node,
-                enabled: actions.canInsertPath
-            )
-            insertItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-insert-path")
-            menu.addItem(insertItem)
+            if !actions.isRemote && actions.canInsertPath {
+                let insertItem = makeMenuItem(
+                    title: L10n.string("inspector.menu.insert_path"),
+                    symbolName: "text.insert",
+                    action: #selector(handleMenuInsertPath(_:)),
+                    representedObject: node,
+                    enabled: true
+                )
+                insertItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-insert-path")
+                menu.addItem(insertItem)
+            }
 
             let copyRelItem = makeMenuItem(
                 title: L10n.string("inspector.menu.copy_relative_path"),
@@ -484,28 +542,30 @@ public struct WorkspaceFileTreeView: NSViewRepresentable {
             copyRelItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-copy-relative-path")
             menu.addItem(copyRelItem)
 
-            menu.addItem(.separator())
+            if !actions.isRemote {
+                menu.addItem(.separator())
 
-            // Group 3: External open & Finder
-            let externalItem = makeMenuItem(
-                title: L10n.string("inspector.menu.open_external"),
-                symbolName: "arrow.up.forward.square",
-                action: #selector(handleMenuOpenExternal(_:)),
-                representedObject: node,
-                enabled: true
-            )
-            externalItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-open-external")
-            menu.addItem(externalItem)
+                // Group 3: External open & Finder
+                let externalItem = makeMenuItem(
+                    title: L10n.string("inspector.menu.open_external"),
+                    symbolName: "arrow.up.forward.square",
+                    action: #selector(handleMenuOpenExternal(_:)),
+                    representedObject: node,
+                    enabled: true
+                )
+                externalItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-open-external")
+                menu.addItem(externalItem)
 
-            let revealItem = makeMenuItem(
-                title: L10n.string("inspector.menu.reveal_in_finder"),
-                symbolName: "folder",
-                action: #selector(handleMenuRevealInFinder(_:)),
-                representedObject: node,
-                enabled: true
-            )
-            revealItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-reveal-in-finder")
-            menu.addItem(revealItem)
+                let revealItem = makeMenuItem(
+                    title: L10n.string("inspector.menu.reveal_in_finder"),
+                    symbolName: "folder",
+                    action: #selector(handleMenuRevealInFinder(_:)),
+                    representedObject: node,
+                    enabled: true
+                )
+                revealItem.identifier = NSUserInterfaceItemIdentifier("tree-menu-reveal-in-finder")
+                menu.addItem(revealItem)
+            }
 
             return menu
         }
