@@ -1079,3 +1079,156 @@ editor = ["nvim", "--clean"]
     let bad = source.replace("[\"nvim\", \"--clean\"]", "[\"\"]");
     assert!(Config::parse(&bad, &root, &home).is_err());
 }
+
+#[test]
+fn federation_host_network_and_peers_parse_validate_and_preserve_on_save() {
+    use anulus_core::{HostNetworkConfig, PeerTransport};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(root.join("ws")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let path = root.join("config.toml");
+    let valid_fp = "0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789abcdef";
+
+    let source = format!(
+        r#"
+[level1]
+id = "root"
+path = "ws"
+
+[engines.demo]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "demo" }}]
+
+# Host federation comment
+[host]
+shared_daemon = true
+idle_timeout_sec = 45
+on_ui_close = "detach"
+id = "node-alpha"
+
+[host.network]
+enabled = true
+listen = "127.0.0.1:0"
+allow_wildcard_bind = false
+
+[peers.beta_ssh]
+transport = "ssh"
+ssh_target = "user@host-beta"
+ssh_args = ["-p", "2222"]
+remote_anulus = "anulus"
+remote_config = "~/.config/anulus/config.toml"
+remote_data_dir = "~/.local/share/anulus"
+
+[peers.gamma_tls]
+transport = "tls"
+address = "127.0.0.1:7432"
+cert_sha256 = "{valid_fp}"
+token_file = "daemon/peer-tokens/gamma.token"
+token_env = "ANULUS_GAMMA_TOKEN"
+"#
+    );
+    fs::write(&path, &source).unwrap();
+
+    let loaded = Config::load(&path, &home).unwrap();
+    assert_eq!(loaded.host_id.as_deref(), Some("node-alpha"));
+    assert_eq!(loaded.effective_host_id("fallback"), "node-alpha");
+    assert_eq!(
+        loaded.host_network,
+        HostNetworkConfig {
+            enabled: true,
+            listen: Some("127.0.0.1:0".into()),
+            allow_wildcard_bind: false,
+        }
+    );
+    assert_eq!(loaded.peers.len(), 2);
+    assert_eq!(loaded.peers["beta_ssh"].transport, PeerTransport::Ssh);
+    assert_eq!(
+        loaded.peers["beta_ssh"].ssh_target.as_deref(),
+        Some("user@host-beta")
+    );
+    assert_eq!(loaded.peers["gamma_tls"].transport, PeerTransport::Tls);
+    assert_eq!(
+        loaded.peers["gamma_tls"].cert_sha256.as_deref(),
+        Some(valid_fp)
+    );
+
+    // save_host_daemon_settings preserves [host].id, [host.network], [peers.*], and comments.
+    let updated_host = HostDaemonConfig {
+        shared_daemon: false,
+        idle_timeout_sec: 90,
+        on_ui_close: HostUiClosePolicy::AutoStop,
+    };
+    let saved = loaded
+        .save_host_daemon_settings(updated_host.clone(), &path)
+        .unwrap();
+    assert_eq!(saved.host, updated_host);
+    assert_eq!(saved.host_id.as_deref(), Some("node-alpha"));
+    assert_eq!(saved.host_network, loaded.host_network);
+    assert_eq!(saved.peers, loaded.peers);
+    let raw = fs::read_to_string(&path).unwrap();
+    assert!(raw.contains("# Host federation comment"));
+    assert!(raw.contains("id = \"node-alpha\""));
+    assert!(raw.contains("[host.network]"));
+    assert!(raw.contains("[peers.beta_ssh]"));
+    assert!(raw.contains("[peers.gamma_tls]"));
+
+    // Re-loading preserves everything including full settings update round-trip.
+    let reloaded = Config::load(&path, &home).unwrap();
+    assert_eq!(reloaded.host_id.as_deref(), Some("node-alpha"));
+    assert_eq!(reloaded.host_network, loaded.host_network);
+    assert_eq!(reloaded.peers, loaded.peers);
+
+    // Wildcard bind allowed only when allow_wildcard_bind = true.
+    let base = "[level1]\nid = 'root'\npath = 'ws'\n[engines.demo]\nprogram = 'true'\nprotocol = 'acp'\n[profiles]\ngeneral = [{ engine = 'demo' }]\n";
+    for addr in ["0.0.0.0:7432", "[::]:7432"] {
+        let disallowed = format!("{base}[host.network]\nenabled = true\nlisten = '{addr}'\n");
+        assert!(
+            Config::parse(&disallowed, &root, &home).is_err(),
+            "wildcard {addr} must be rejected without opt-in"
+        );
+        let allowed = format!(
+            "{base}[host.network]\nenabled = true\nlisten = '{addr}'\nallow_wildcard_bind = true\n"
+        );
+        assert!(Config::parse(&allowed, &root, &home).is_ok());
+    }
+
+    // Invalid network, host.id, and peer configs must be rejected (including plaintext token).
+    for bad_cfg in [
+        format!("{base}[host]\nid = '../bad'\n"),
+        format!("{base}[host.network]\nenabled = true\n"),
+        format!("{base}[host.network]\nenabled = true\nlisten = 'not-an-addr'\n"),
+        format!("{base}[peers.'../bad']\ntransport = 'ssh'\nssh_target = 'host'\n"),
+        format!("{base}[peers.a]\ntransport = 'ssh'\nssh_target = '-oProxyCommand=bad'\n"),
+        format!("{base}[peers.a]\ntransport = 'ssh'\nssh_target = ''\n"),
+        format!("{base}[peers.a]\ntransport = 'ssh'\nssh_target = 'host with space'\n"),
+        format!(
+            "{base}[peers.a]\ntransport = 'ssh'\nssh_target = 'host'\naddress = '127.0.0.1:1'\n"
+        ),
+        format!(
+            "{base}[peers.a]\ntransport = 'tls'\naddress = '127.0.0.1:7432'\ncert_sha256 = '{valid_fp}'\ntoken = 'plaintext-secret'\n"
+        ),
+        format!(
+            "{base}[peers.a]\ntransport = 'tls'\naddress = 'bad'\ncert_sha256 = '{valid_fp}'\ntoken_env = 'TOK'\n"
+        ),
+        format!(
+            "{base}[peers.a]\ntransport = 'tls'\naddress = '127.0.0.1:7432'\ncert_sha256 = 'deadbeef'\ntoken_env = 'TOK'\n"
+        ),
+        format!(
+            "{base}[peers.a]\ntransport = 'tls'\naddress = '127.0.0.1:7432'\ncert_sha256 = '{valid_fp}'\n"
+        ),
+        format!(
+            "{base}[peers.a]\ntransport = 'tls'\naddress = '127.0.0.1:7432'\ncert_sha256 = '{valid_fp}'\ntoken_file = '../escape.token'\n"
+        ),
+    ] {
+        assert!(
+            Config::parse(&bad_cfg, &root, &home).is_err(),
+            "expected config rejection for:\n{bad_cfg}"
+        );
+    }
+}

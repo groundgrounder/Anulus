@@ -19,10 +19,11 @@ pub mod stats;
 pub use anulus_agent as agent;
 pub use config::{
     Config, DiscoveredProtocolAgent, ExecutionWorkspaceConfigEntry, HomeMode, HostDaemonConfig,
-    HostUiClosePolicy, ProtocolAgentPreset, ProtocolKind, ProtocolPermissionMode, RuntimeSettings,
-    TuiConfig, TuiGraphicsProtocol, TuiKeymapMode, TuiLanguage, WorkspaceConfigEntry,
-    WorkspacesConfig, build_agent_search_paths, discover_protocol_agents, protocol_agent_presets,
-    resolve_default_config_path, resolve_default_data_dir,
+    HostNetworkConfig, HostUiClosePolicy, PeerConfig, PeerTransport, ProtocolAgentPreset,
+    ProtocolKind, ProtocolPermissionMode, RuntimeSettings, TuiConfig, TuiGraphicsProtocol,
+    TuiKeymapMode, TuiLanguage, WorkspaceConfigEntry, WorkspacesConfig, build_agent_search_paths,
+    discover_protocol_agents, protocol_agent_presets, resolve_default_config_path,
+    resolve_default_data_dir,
 };
 pub use engine_catalog::{EngineCatalogEntry, EngineCatalogStore};
 pub use engines::EngineAdapter;

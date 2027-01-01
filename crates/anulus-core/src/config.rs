@@ -30,8 +30,9 @@ use std::{
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
+    net::SocketAddr,
     os::unix::fs::MetadataExt,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 /// A complete, generic TOML configuration.
@@ -104,6 +105,227 @@ impl HostDaemonConfig {
             ));
         }
         Ok(())
+    }
+}
+
+const fn default_idle_timeout_sec() -> u64 {
+    30
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HostNetworkConfig {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listen: Option<String>,
+    pub allow_wildcard_bind: bool,
+}
+
+impl HostNetworkConfig {
+    pub(crate) fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let raw = self.listen.as_deref().map(str::trim).unwrap_or_default();
+        if raw.is_empty() {
+            return Err(ConfigError::Invalid(
+                "host.network.listen is required when host.network.enabled = true".into(),
+            ));
+        }
+        let addr: SocketAddr = raw.parse().map_err(|_| {
+            ConfigError::Invalid(format!(
+                "host.network.listen must be a valid SocketAddr: {raw}"
+            ))
+        })?;
+        if addr.ip().is_unspecified() && !self.allow_wildcard_bind {
+            return Err(ConfigError::Invalid(format!(
+                "host.network.listen refuses wildcard address {addr} unless allow_wildcard_bind = true"
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerTransport {
+    Ssh,
+    Tls,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    pub transport: PeerTransport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ssh_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_anulus: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_config: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_data_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_env: Option<String>,
+}
+
+impl PeerConfig {
+    pub(crate) fn validate(&self, id: &str) -> Result<(), ConfigError> {
+        if !identifier(id) {
+            return Err(ConfigError::Invalid(format!("invalid peer ID: {id}")));
+        }
+        match self.transport {
+            PeerTransport::Ssh => {
+                let target = self.ssh_target.as_deref().unwrap_or_default();
+                if target.is_empty()
+                    || target != target.trim()
+                    || target.starts_with('-')
+                    || target
+                        .chars()
+                        .any(|ch| ch.is_control() || ch.is_whitespace())
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id}.ssh_target must be non-empty, free of whitespace/control chars, and must not start with '-'"
+                    )));
+                }
+                if self.ssh_args.iter().any(|arg| arg.contains('\0')) {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id}.ssh_args must not contain NUL bytes"
+                    )));
+                }
+                for (name, value) in [
+                    ("remote_anulus", self.remote_anulus.as_deref()),
+                    ("remote_config", self.remote_config.as_deref()),
+                    ("remote_data_dir", self.remote_data_dir.as_deref()),
+                ] {
+                    if value.is_some_and(|raw| !nonblank(raw)) {
+                        return Err(ConfigError::Invalid(format!(
+                            "peers.{id}.{name} must be non-blank"
+                        )));
+                    }
+                }
+                if self.address.is_some()
+                    || self.cert_sha256.is_some()
+                    || self.token_file.is_some()
+                    || self.token_env.is_some()
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id} uses ssh transport and cannot specify TLS fields"
+                    )));
+                }
+            }
+            PeerTransport::Tls => {
+                let address = self.address.as_deref().map(str::trim).unwrap_or_default();
+                if !is_valid_tls_address(address) {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id}.address must be a valid host:port or SocketAddr"
+                    )));
+                }
+                let fp = self
+                    .cert_sha256
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default();
+                if fp.len() != 64 || !fp.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id}.cert_sha256 must be a 64-character hex SHA-256 fingerprint"
+                    )));
+                }
+                let has_file = self.token_file.is_some();
+                let has_env = self.token_env.is_some();
+                if !has_file && !has_env {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id} requires token_file or token_env"
+                    )));
+                }
+                if let Some(file) = self.token_file.as_deref() {
+                    if !nonblank(file) {
+                        return Err(ConfigError::Invalid(format!(
+                            "peers.{id}.token_file must be non-blank"
+                        )));
+                    }
+                    let path = Path::new(file);
+                    if path.components().any(|part| part == Component::ParentDir) {
+                        return Err(ConfigError::Invalid(format!(
+                            "peers.{id}.token_file must not contain '..'"
+                        )));
+                    }
+                }
+                if let Some(env_name) = self.token_env.as_deref()
+                    && (env_name.is_empty()
+                        || env_name.contains(['=', '\0'])
+                        || env_name
+                            .chars()
+                            .any(|ch| ch.is_whitespace() || ch.is_control()))
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id}.token_env must be a valid environment variable name"
+                    )));
+                }
+                if self.ssh_target.is_some()
+                    || !self.ssh_args.is_empty()
+                    || self.remote_anulus.is_some()
+                    || self.remote_config.is_some()
+                    || self.remote_data_dir.is_some()
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "peers.{id} uses tls transport and cannot specify SSH fields"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_valid_tls_address(address: &str) -> bool {
+    if address.is_empty()
+        || address
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return false;
+    }
+    if address.parse::<SocketAddr>().is_ok() {
+        return true;
+    }
+    let Some((host, port)) = address.rsplit_once(':') else {
+        return false;
+    };
+    !host.is_empty()
+        && !host.contains(['/', '\\', '@', ':'])
+        && port.parse::<u16>().is_ok_and(|value| value > 0)
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawHostConfig {
+    #[serde(default = "default_true")]
+    shared_daemon: bool,
+    #[serde(default = "default_idle_timeout_sec")]
+    idle_timeout_sec: u64,
+    on_ui_close: HostUiClosePolicy,
+    id: Option<String>,
+    network: HostNetworkConfig,
+}
+
+impl Default for RawHostConfig {
+    fn default() -> Self {
+        Self {
+            shared_daemon: true,
+            idle_timeout_sec: default_idle_timeout_sec(),
+            on_ui_close: HostUiClosePolicy::Detach,
+            id: None,
+            network: HostNetworkConfig::default(),
+        }
     }
 }
 
@@ -201,6 +423,9 @@ pub struct Config {
     pub family_rules: Vec<FamilyRule>,
     pub proxy: ProxyConfig,
     pub host: HostDaemonConfig,
+    pub host_id: Option<String>,
+    pub host_network: HostNetworkConfig,
+    pub peers: BTreeMap<String, PeerConfig>,
     pub tui: TuiConfig,
     pub home_mode: HomeMode,
     pub confirm_before_dispatch: bool,
@@ -230,7 +455,8 @@ struct RawConfig {
     profile_descriptions: ProfileDescriptions,
     family_rules: Vec<FamilyRule>,
     proxy: ProxyConfig,
-    host: HostDaemonConfig,
+    host: RawHostConfig,
+    peers: BTreeMap<String, PeerConfig>,
     tui: TuiConfig,
     home_mode: HomeMode,
     confirm_before_dispatch: bool,
@@ -259,7 +485,8 @@ impl Default for RawConfig {
             profile_descriptions: BTreeMap::new(),
             family_rules: Vec::new(),
             proxy: ProxyConfig::default(),
-            host: HostDaemonConfig::default(),
+            host: RawHostConfig::default(),
+            peers: BTreeMap::new(),
             tui: TuiConfig::default(),
             home_mode: HomeMode::Isolated,
             confirm_before_dispatch: false,
@@ -872,7 +1099,21 @@ impl Config {
         }
         let evidence_root = raw.evidence_root.as_deref().map(resolve_root).transpose()?;
         validate_editor(raw.external_editor.as_deref())?;
-        raw.host.validate()?;
+        let host = HostDaemonConfig {
+            shared_daemon: raw.host.shared_daemon,
+            idle_timeout_sec: raw.host.idle_timeout_sec,
+            on_ui_close: raw.host.on_ui_close,
+        };
+        host.validate()?;
+        if let Some(id) = raw.host.id.as_deref()
+            && !identifier(id)
+        {
+            return Err(ConfigError::Invalid(format!("invalid host.id: {id}")));
+        }
+        raw.host.network.validate()?;
+        for (peer_id, peer) in &raw.peers {
+            peer.validate(peer_id)?;
+        }
         raw.tui.validate()?;
         let config = Self {
             level1,
@@ -887,7 +1128,10 @@ impl Config {
             profile_descriptions,
             family_rules: raw.family_rules,
             proxy: raw.proxy,
-            host: raw.host,
+            host,
+            host_id: raw.host.id,
+            host_network: raw.host.network,
+            peers: raw.peers,
             tui: raw.tui,
             home_mode: raw.home_mode,
             confirm_before_dispatch: raw.confirm_before_dispatch,
@@ -929,6 +1173,10 @@ impl Config {
         &self.home_dir
     }
 
+    pub fn effective_host_id<'a>(&'a self, fallback: &'a str) -> &'a str {
+        self.host_id.as_deref().unwrap_or(fallback)
+    }
+
     pub(crate) fn to_raw_toml(&self) -> Result<String, ConfigError> {
         // Convert FamilyRule items via toml::Value since FamilyRule lives in routing.rs.
         let mut table = toml::Table::new();
@@ -962,7 +1210,20 @@ impl Config {
             .collect();
         table.insert("family_rules".into(), toml::Value::Array(family_rules));
         table.insert("proxy".into(), toml::Value::try_from(&self.proxy)?);
-        table.insert("host".into(), toml::Value::try_from(&self.host)?);
+        let mut host_table = match toml::Value::try_from(&self.host)? {
+            toml::Value::Table(table) => table,
+            _ => return Err(ConfigError::Invalid("host must be a table".into())),
+        };
+        if let Some(id) = &self.host_id {
+            host_table.insert("id".into(), toml::Value::String(id.clone()));
+        }
+        if self.host_network != HostNetworkConfig::default() {
+            host_table.insert("network".into(), toml::Value::try_from(&self.host_network)?);
+        }
+        table.insert("host".into(), toml::Value::Table(host_table));
+        if !self.peers.is_empty() {
+            table.insert("peers".into(), toml::Value::try_from(&self.peers)?);
+        }
         table.insert("tui".into(), toml::Value::try_from(&self.tui)?);
         table.insert("home_mode".into(), toml::Value::try_from(self.home_mode)?);
         table.insert(
