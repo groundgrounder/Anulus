@@ -6,7 +6,7 @@ use super::{
         CustomThemeEditor, OverlayState, ProbeStatus, QuickJumpItem, QuickJumpKind, QuickJumpState,
         QuickJumpTarget, SettingsState, SettingsTab, StatsExportFormat, StatsState, StatsWindow,
     },
-    state::{AppState, CompactPane, Focus},
+    state::{AppState, CompactPane, DirtyConfirmKind, Focus},
     sync::HostSync,
 };
 use crate::{
@@ -129,6 +129,28 @@ pub fn activate_quick_jump(sync: &mut HostSync, state: &mut AppState) {
 }
 
 pub fn open_inspector_path(state: &mut AppState, path: PathBuf, line: Option<usize>) {
+    let same_file = state.inspector.selected_file.as_deref() == Some(path.as_path());
+    if state.inspector.editor_dirty() && !same_file {
+        if !state.consume_dirty_confirm(&DirtyConfirmKind::OpenFile(path.clone())) {
+            state.arm_dirty_confirm(DirtyConfirmKind::OpenFile(path));
+            state.set_toast(text(state.lang, Key::StatusUnsavedSwitchConfirm), false);
+            return;
+        }
+    } else if state.inspector.editor_dirty() && same_file {
+        if let Some(target_line) = line {
+            state.inspector.highlight_line = Some(target_line);
+            if let Some(ed) = &mut state.inspector.editor {
+                ed.cursor_line = target_line.saturating_sub(1).min(ed.lines.len() - 1);
+            }
+            let max_scroll = state.inspector.preview_lines.len().saturating_sub(1);
+            state.inspector.preview_scroll = target_line.saturating_sub(4).min(max_scroll);
+        }
+        state.right_visible = true;
+        state.dual_show_right = true;
+        state.compact_pane = CompactPane::Files;
+        state.focus = Focus::Files;
+        return;
+    }
     state.inspector.open_file_at(path, line);
     state.right_visible = true;
     state.dual_show_right = true;
@@ -254,6 +276,7 @@ pub fn open_settings(sync: &HostSync, state: &mut AppState, tab: SettingsTab) {
                 theme: state.theme_spec.clone(),
                 keymap: state.keymap_mode,
                 graphics_protocol: state.proto,
+                editor: None,
             },
             HostDaemonConfig {
                 shared_daemon: state.is_remote_host,
@@ -308,6 +331,7 @@ where
             theme: state.theme_spec.clone(),
             keymap: state.keymap_mode,
             graphics_protocol: state.proto,
+            editor: None,
         },
     };
     mutate(&mut next_tui, state);
@@ -629,10 +653,12 @@ pub fn reload_after_config_edit(sync: &HostSync, state: &mut AppState) {
         return;
     }
     state.lang = resolve_language(state.lang_override, loaded.tui.language);
+    let mut theme_warning = None;
     if !state.theme_override {
         state.theme_spec = loaded.tui.theme.clone();
         let theme_res = load_theme(&state.theme_spec, state.config_dir.as_deref());
         state.theme = theme_res.theme;
+        theme_warning = theme_res.warning;
     }
     if !state.proto_override {
         state.proto = loaded.tui.graphics_protocol;
@@ -649,5 +675,9 @@ pub fn reload_after_config_edit(sync: &HostSync, state: &mut AppState) {
         let discovered = discover_protocol_agents(None);
         s.tools = SettingsState::build_tools(&state.configured_engines, discovered);
     }
-    state.set_toast(text(state.lang, Key::SettingsReloadedToast), false);
+    if let Some(warning) = theme_warning {
+        state.set_toast(fmt1(state.lang, Key::ThemeFallbackNotice, &warning), false);
+    } else {
+        state.set_toast(text(state.lang, Key::SettingsReloadedToast), false);
+    }
 }

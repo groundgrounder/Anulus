@@ -4,8 +4,9 @@ use super::{
     external_editor::PendingEditorLaunch,
     settings_actions,
     state::{
-        AppState, CompactPane, Focus, HistoryPreview, LeftTab, NewSessionStep, PickerState,
-        SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt, TurnBlock, workspace_role_for,
+        AppState, CompactPane, DirtyConfirmKind, Focus, HistoryPreview, LeftTab, NewSessionStep,
+        PickerState, PreviewMode, SessionTranscript, SettingsTab, SlashCommand, SubmitAttempt,
+        TurnBlock, workspace_role_for,
     },
     sync::HostSync,
 };
@@ -127,7 +128,7 @@ pub fn execute_slash_line(sync: &mut HostSync, state: &mut AppState, line: &str)
             true
         }
         "/detach" | "/quit" | "/exit" => {
-            state.should_quit = true;
+            request_quit(state);
             true
         }
         "/help" => {
@@ -160,28 +161,57 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
         }
         SlashCommand::Cancel => cancel_turn(sync, state),
         SlashCommand::Withdraw => withdraw_latest_queued_turn(sync, state),
-        SlashCommand::Detach => state.should_quit = true,
+        SlashCommand::Detach => {
+            request_quit(state);
+        }
         SlashCommand::Help => state.set_toast(text(state.lang, Key::HelpToast), false),
     }
 }
 
+pub fn request_quit(state: &mut AppState) {
+    if state.inspector.editor_dirty() {
+        if state.consume_dirty_confirm(&DirtyConfirmKind::Quit) {
+            state.should_quit = true;
+        } else {
+            state.arm_dirty_confirm(DirtyConfirmKind::Quit);
+            state.set_toast(text(state.lang, Key::StatusUnsavedQuitConfirm), false);
+        }
+        return;
+    }
+    state.should_quit = true;
+}
+
+fn paths_refer_to_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
 pub fn request_open_editor(state: &mut AppState) {
-    let target = state
-        .inspector
-        .selected_file
-        .clone()
-        .or_else(|| state.config_path.clone());
-    let Some(path) = target else {
-        state.set_toast(text(state.lang, Key::StatusEditorMissing), false);
+    let Some(path) = state.inspector.selected_file.clone() else {
+        state.set_toast(text(state.lang, Key::StatusNoFileSelected), false);
         return;
     };
-    let reload_config = state.config_path.as_deref() == Some(path.as_path());
-    let line = state
-        .inspector
-        .editor
-        .as_ref()
-        .map(|e| e.cursor_line + 1)
-        .or(state.inspector.highlight_line);
+    if state.inspector.editor_dirty() && !state.consume_dirty_confirm(&DirtyConfirmKind::OpenEditor)
+    {
+        state.arm_dirty_confirm(DirtyConfirmKind::OpenEditor);
+        state.set_toast(text(state.lang, Key::StatusUnsavedEditorConfirm), false);
+        return;
+    }
+    let reload_config = state
+        .config_path
+        .as_deref()
+        .is_some_and(|cfg| paths_refer_to_same_file(cfg, &path));
+    let line = match state.inspector.mode {
+        PreviewMode::Source => state
+            .inspector
+            .editor
+            .as_ref()
+            .map(|e| e.cursor_line + 1)
+            .or(state.inspector.highlight_line),
+        PreviewMode::Reading => Some(state.inspector.preview_scroll.saturating_add(1)),
+    };
     state.pending_editor = Some(PendingEditorLaunch {
         path,
         line,

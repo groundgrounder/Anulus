@@ -526,3 +526,36 @@ fn shared_daemon_bidirectional_sync_approval_form_paste_and_detach() {
 
 #[allow(dead_code)]
 fn _path_check(_: &Path) {}
+
+#[test]
+fn host_sync_enters_backoff_on_disconnect_and_skips_immediate_retries() {
+    let mut env = SharedFixture::new();
+    env.start_daemon();
+    let client = env.attach();
+    let mut sync = HostSync::new(client.clone(), None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        true,
+        Some("worker".into()),
+        None,
+    );
+    state.home_dir = Some(env.home_dir.clone());
+    sync.bootstrap(&mut state);
+    assert!(!sync.is_disconnected());
+
+    stop_daemon(&env.config_path, &env.data_dir, Duration::from_secs(5)).unwrap();
+    if let Some(handle) = env.daemon_thread.take() {
+        handle.join().unwrap();
+    }
+
+    assert!(sync.poll(&mut state));
+    assert!(sync.is_disconnected());
+    let first_retry = sync.next_retry_at().expect("backoff retry must be armed");
+    assert!(first_retry > Instant::now());
+    // Subsequent poll before backoff elapses returns false without blocking.
+    let before = Instant::now();
+    assert!(!sync.poll(&mut state));
+    assert!(before.elapsed() < Duration::from_millis(50));
+}

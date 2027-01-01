@@ -1,18 +1,26 @@
 //! Shared-host event subscription and incremental overview synchronization.
 
 use super::state::AppState;
-use crate::i18n::{Key, fmt1};
+use crate::i18n::{Key, fmt1, text};
 use anulus_core::{AnulusHost, HostSessionEvent};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{Arc, mpsc},
+    time::{Duration, Instant},
 };
+
+const BASE_BACKOFF_MS: u64 = 500;
+const MAX_BACKOFF_MS: u64 = 10_000;
 
 /// Maintains per-session event subscriptions driven by host wake callbacks.
 pub struct HostSync {
     host: Arc<AnulusHost>,
     streams: BTreeMap<String, mpsc::Receiver<HostSessionEvent>>,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    disconnected: bool,
+    consecutive_failures: u32,
+    next_retry_at: Option<Instant>,
+    last_error: Option<String>,
 }
 
 impl HostSync {
@@ -21,11 +29,23 @@ impl HostSync {
             host,
             streams: BTreeMap::new(),
             wake,
+            disconnected: false,
+            consecutive_failures: 0,
+            next_retry_at: None,
+            last_error: None,
         }
     }
 
     pub fn host(&self) -> &Arc<AnulusHost> {
         &self.host
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected
+    }
+
+    pub fn next_retry_at(&self) -> Option<Instant> {
+        self.next_retry_at
     }
 
     /// Perform an initial sync of configured tools, overview, session streams, and history.
@@ -39,10 +59,25 @@ impl HostSync {
     /// Refresh overview if its revision changed, reconcile subscriptions, and drain events.
     /// Returns `true` when any visible state changed.
     pub fn poll(&mut self, state: &mut AppState) -> bool {
+        if let Some(retry_at) = self.next_retry_at
+            && Instant::now() < retry_at
+        {
+            return false;
+        }
         let mut changed = false;
+        let mut reconnected = false;
 
         match self.host.overview_if_changed(state.overview_revision) {
             Ok(update) => {
+                if self.disconnected {
+                    self.disconnected = false;
+                    self.consecutive_failures = 0;
+                    self.next_retry_at = None;
+                    self.last_error = None;
+                    reconnected = true;
+                    state.set_toast(text(state.lang, Key::StatusSyncReconnected), false);
+                    changed = true;
+                }
                 state.overview_revision = Some(update.revision);
                 if let Some(overview) = update.overview {
                     state.apply_overview(overview);
@@ -50,12 +85,26 @@ impl HostSync {
                 }
             }
             Err(error) => {
-                state.set_toast(
-                    fmt1(state.lang, Key::StatusSyncError, &error.to_string()),
-                    false,
-                );
-                changed = true;
+                self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                let shift = self.consecutive_failures.saturating_sub(1).min(5);
+                let delay_ms = BASE_BACKOFF_MS
+                    .saturating_mul(1u64 << shift)
+                    .min(MAX_BACKOFF_MS);
+                self.next_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                let err_msg = error.to_string();
+                if !self.disconnected || self.last_error.as_deref() != Some(err_msg.as_str()) {
+                    state.set_toast(fmt1(state.lang, Key::StatusSyncError, &err_msg), false);
+                    self.last_error = Some(err_msg);
+                    changed = true;
+                }
+                self.disconnected = true;
+                return changed;
             }
+        }
+
+        if reconnected {
+            state.configured_engines = self.host.configured_engines().into_keys().collect();
+            self.refresh_history(state);
         }
 
         let live_ids: BTreeSet<String> = state
@@ -120,6 +169,9 @@ impl HostSync {
 
     /// Force-refresh `history_entries` for the currently selected workspace (or all).
     pub fn refresh_history(&self, state: &mut AppState) {
+        if self.disconnected {
+            return;
+        }
         let ws = state.selected_workspace.as_deref();
         match self.host.list_session_history(ws) {
             Ok(entries) => state.history_entries = entries,

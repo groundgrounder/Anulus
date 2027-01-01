@@ -870,3 +870,497 @@ fn vim_modal_keymap_editing_scrolling_search_and_ex_commands() {
     ui::render(&state, &mut buf);
     assert!(render_buffer_plain(&buf).contains("NORMAL"));
 }
+
+#[test]
+fn inspector_fifo_symlinks_outside_readonly_and_bfs_index_work() {
+    use anulus_tui::app::state::SourceModeToggleError;
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let env = TestHostEnv::new("");
+    let ws = env.ws_dir();
+
+    // 1. FIFO open returns readable error in < 200ms without blocking.
+    let fifo = ws.join("pipe.fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut state = env.make_state();
+    let start = Instant::now();
+    state.inspector.open_file_from_tree(fifo.clone());
+    assert!(
+        start.elapsed() < Duration::from_millis(200),
+        "FIFO open took {:?}",
+        start.elapsed()
+    );
+    assert!(
+        state
+            .inspector
+            .preview_error
+            .as_deref()
+            .is_some_and(|e| e.to_lowercase().contains("fifo") || e.to_lowercase().contains("pipe")),
+        "unexpected FIFO error: {:?}",
+        state.inspector.preview_error
+    );
+
+    // 2. Directory symlink shows as dir and expands; cyclic symlink terminates safely.
+    let sub = ws.join("sub_dir");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(sub.join("inside.txt"), "INSIDE_OK\n").unwrap();
+    let link_dir = ws.join("link_dir");
+    symlink(&sub, &link_dir).unwrap();
+    let loop_link = sub.join("loop");
+    symlink("..", &loop_link).unwrap();
+
+    state.inspector.rebuild_tree();
+    let link_row = state
+        .inspector
+        .tree_rows
+        .iter()
+        .find(|r| r.name == "link_dir")
+        .expect("link_dir must appear");
+    assert!(link_row.is_dir, "link_dir must be recognized as directory");
+    state.inspector.toggle_dir(link_dir.clone());
+    assert!(
+        state
+            .inspector
+            .tree_rows
+            .iter()
+            .any(|r| r.name == "inside.txt"),
+        "expanding link_dir must reveal inside.txt"
+    );
+    state.inspector.toggle_dir(loop_link.clone());
+    assert!(state.inspector.tree_rows.len() <= 1000);
+
+    // 3. Outside file & escaping symlink are unified as forced read-only previews.
+    let outside = env.root.join("outside_secret.txt");
+    fs::write(&outside, "OUTSIDE_SECRET\n").unwrap();
+    let escaping_link = ws.join("outside_link.txt");
+    symlink(&outside, &escaping_link).unwrap();
+
+    for target in [&escaping_link, &outside] {
+        state.inspector.open_file_from_tree(target.clone());
+        assert!(state.inspector.preview_error.is_none());
+        assert!(state.inspector.preview_outside_workspace);
+        assert!(state.inspector.preview_lines[0].contains("OUTSIDE_SECRET"));
+        assert!(!state.inspector.can_edit_source());
+        assert_eq!(
+            state.inspector.try_toggle_source_mode(),
+            Err(SourceModeToggleError::OutsideWorkspace)
+        );
+        assert!(matches!(
+            state.inspector.save_editor(true),
+            None | Some(SaveOutcome::Error(_))
+        ));
+    }
+
+    // 4. Forward BFS index covers a_dir/alpha among 1050 files in z_dir and sets truncation flag.
+    let a_dir = ws.join("a_dir");
+    let z_dir = ws.join("z_dir");
+    fs::create_dir_all(&a_dir).unwrap();
+    fs::create_dir_all(&z_dir).unwrap();
+    fs::write(a_dir.join("alpha.rs"), "fn alpha() {}\n").unwrap();
+    for i in 0..1050 {
+        fs::write(z_dir.join(format!("f{i:04}.txt")), "x").unwrap();
+    }
+    let indexed = state.inspector.collect_file_index(1000);
+    assert_eq!(indexed.len(), 1000);
+    assert!(state.inspector.file_index_truncated);
+    assert!(
+        indexed.iter().any(|p| p.ends_with("a_dir/alpha.rs")),
+        "BFS must include a_dir/alpha.rs before z_dir exhausts cap"
+    );
+}
+
+#[test]
+fn source_editor_five_protections_toasts_dirty_guards_and_wq_errors() {
+    use anulus_tui::app::state::SourceModeToggleError;
+    use std::os::unix::fs::symlink;
+
+    let env = TestHostEnv::new("");
+    let ws = env.ws_dir();
+    let mut state = env.make_state();
+    let mut sync = HostSync::new(env.host.clone(), None);
+
+    // 1. Symlink target preserved (no unlinking).
+    let target = ws.join("real_target.txt");
+    fs::write(&target, "ORIG\n").unwrap();
+    let link = ws.join("sym_file.txt");
+    symlink(&target, &link).unwrap();
+    state.inspector.open_file_from_tree(link.clone());
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('X');
+    assert_eq!(state.inspector.save_editor(false), Some(SaveOutcome::Saved));
+    assert!(
+        fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "save must keep symlink intact"
+    );
+    assert_eq!(fs::read_to_string(&target).unwrap(), "XORIG\n");
+
+    // 2. CRLF preserved and undo returns dirty == false.
+    let crlf = ws.join("crlf.txt");
+    fs::write(&crlf, b"line1\r\nline2\r\n").unwrap();
+    state.inspector.open_file_from_tree(crlf.clone());
+    assert!(state.inspector.toggle_source_mode());
+    let ed = state.inspector.editor.as_mut().unwrap();
+    ed.insert_char('Z');
+    assert!(ed.dirty);
+    assert!(ed.undo());
+    assert!(!ed.dirty);
+    ed.redo();
+    assert_eq!(state.inspector.save_editor(false), Some(SaveOutcome::Saved));
+    assert_eq!(fs::read(&crlf).unwrap(), b"Zline1\r\nline2\r\n");
+
+    // 3. Trailing blank lines, empty file, and single newline round-trip losslessly.
+    for (name, bytes) in [
+        ("blank.txt", b"alpha\n\n".as_slice()),
+        ("empty.txt", b"".as_slice()),
+        ("single_nl.txt", b"\n".as_slice()),
+    ] {
+        let p = ws.join(name);
+        fs::write(&p, bytes).unwrap();
+        state.inspector.open_file_from_tree(p.clone());
+        assert!(state.inspector.toggle_source_mode());
+        assert_eq!(state.inspector.save_editor(false), Some(SaveOutcome::Saved));
+        assert_eq!(fs::read(&p).unwrap(), bytes, "mismatch on {name}");
+    }
+
+    // 4. 0444 read-only file cannot enter Source or be overwritten by atomic_write_file.
+    let ro = ws.join("readonly.txt");
+    fs::write(&ro, "RO_ORIG\n").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o444)).unwrap();
+    state.inspector.open_file_from_tree(ro.clone());
+    assert!(state.inspector.preview_read_only);
+    assert_eq!(
+        state.inspector.try_toggle_source_mode(),
+        Err(SourceModeToggleError::ReadOnly)
+    );
+    assert!(
+        anulus_tui::app::editor_state::atomic_write_file(&ro, b"CLOBBER\n").is_err(),
+        "atomic_write_file must refuse 0444 file"
+    );
+    assert_eq!(fs::read_to_string(&ro).unwrap(), "RO_ORIG\n");
+    state.focus = Focus::Files;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert!(state.toast.is_some());
+
+    // 5. Non-UTF-8 file forbids editing to avoid U+FFFD corruption.
+    let latin1 = ws.join("latin1.txt");
+    fs::write(&latin1, b"caf\xe9\n").unwrap();
+    state.inspector.open_file_from_tree(latin1.clone());
+    assert!(state.inspector.preview_non_utf8);
+    assert_eq!(
+        state.inspector.try_toggle_source_mode(),
+        Err(SourceModeToggleError::NonUtf8)
+    );
+    assert_eq!(fs::read(&latin1).unwrap(), b"caf\xe9\n");
+
+    // 6. >2 MiB truncated file shows explicit Toast on Ctrl+E.
+    let big = ws.join("big.txt");
+    fs::write(&big, vec![b'a'; 2 * 1024 * 1024 + 64]).unwrap();
+    state.inspector.open_file_from_tree(big);
+    assert!(state.inspector.preview_truncated);
+    state.toast = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+    );
+    assert!(state.toast.is_some());
+
+    // 7. Dirty guards on quit (q / Ctrl+D / :q), switch file, Ctrl+G, reload (r), and :wq error.
+    let editable = ws.join("notes.md");
+    state.inspector.open_file_from_tree(editable.clone());
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('!');
+    assert!(state.inspector.editor_dirty());
+
+    state.focus = Focus::Composer;
+    state.composer.clear();
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+    );
+    assert!(!state.should_quit);
+    assert!(state.toast.is_some());
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+    );
+    assert!(state.should_quit);
+
+    // Ctrl+G confirm guard.
+    state.should_quit = false;
+    state.dirty_confirm = None;
+    state.pending_editor = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(state.pending_editor.is_none());
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(state.pending_editor.is_some());
+    state.pending_editor = None;
+
+    // :wq on read-only parent dir must surface error toast and remain in Source mode.
+    let ro_dir = ws.join("ro_dir");
+    fs::create_dir_all(&ro_dir).unwrap();
+    let ro_dir_file = ro_dir.join("inside.txt");
+    fs::write(&ro_dir_file, "HELLO\n").unwrap();
+    state.dirty_confirm = None;
+    state.inspector.open_file_from_tree(ro_dir_file);
+    assert!(state.inspector.toggle_source_mode());
+    state.inspector.editor.as_mut().unwrap().insert_char('!');
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    state.keymap_mode = TuiKeymapMode::Vim;
+    state.vim.on_keymap_changed(TuiKeymapMode::Vim);
+    state.focus = Focus::Files;
+    state.toast = None;
+    for ch in [':', 'w', 'q'] {
+        input::handle_key(
+            &mut sync,
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(state.inspector.mode, PreviewMode::Source);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Action failed")),
+        "expected visible error toast from :wq, got {:?}",
+        state.toast
+    );
+
+    // Manual refresh (`r`) in Files tab picks up newly created file.
+    fs::write(ws.join("live_added.txt"), "NEW\n").unwrap();
+    state.keymap_mode = TuiKeymapMode::Default;
+    state.vim.on_keymap_changed(TuiKeymapMode::Default);
+    state.inspector.tab = InspectorTab::Files;
+    state.focus = Focus::Files;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    );
+    assert!(
+        state
+            .inspector
+            .tree_rows
+            .iter()
+            .any(|r| r.name == "live_added.txt")
+    );
+}
+
+#[test]
+fn external_editor_env_probing_precedence_flags_and_no_file_toast() {
+    use anulus_tui::app::{actions, external_editor::resolve_editor_with_env};
+    use std::ffi::OsStr;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let mk = |name: &str, mode: u32| {
+        let p = bin_dir.join(name);
+        fs::write(&p, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(mode)).unwrap();
+        p
+    };
+    let ed_tui = mk("tui-ed", 0o755);
+    let ed_shared = mk("shared-ed", 0o755);
+    let ed_editor = mk("real-editor", 0o755);
+    let _ed_nonexec = mk("nonexec-visual", 0o644);
+    let _ed_code = mk("code", 0o755);
+    let ed_nvim = mk("nvim", 0o755);
+
+    // Invalid $VISUAL (nonexistent or non-executable) falls back to valid $EDITOR.
+    let spec = resolve_editor_with_env(
+        None,
+        None,
+        Some("/nonexistent/visual"),
+        Some(ed_editor.to_str().unwrap()),
+        Some(bin_dir.as_os_str()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(spec.program, ed_editor.to_str().unwrap());
+
+    let spec_nonexec = resolve_editor_with_env(
+        None,
+        None,
+        Some("nonexec-visual"),
+        Some("real-editor"),
+        Some(bin_dir.as_os_str()),
+        false,
+    )
+    .unwrap();
+    assert!(spec_nonexec.program.ends_with("real-editor"));
+
+    // [tui].editor overrides shared external_editor and $VISUAL.
+    let tui_argv = vec![ed_tui.to_str().unwrap().to_owned()];
+    let shared_argv = vec![ed_shared.to_str().unwrap().to_owned()];
+    let spec_tui = resolve_editor_with_env(
+        Some(&tui_argv),
+        Some(&shared_argv),
+        Some("real-editor"),
+        Some("nvim"),
+        Some(bin_dir.as_os_str()),
+        true,
+    )
+    .unwrap();
+    assert_eq!(spec_tui.program, ed_tui.to_str().unwrap());
+
+    // Headless env skips GUI-only shared external_editor and falls back to PATH nvim.
+    let gui_shared = vec!["code".to_owned()];
+    let spec_headless = resolve_editor_with_env(
+        None,
+        Some(&gui_shared),
+        None,
+        None,
+        Some(bin_dir.as_os_str()),
+        false,
+    )
+    .unwrap();
+    assert_eq!(spec_headless.program, ed_nvim.to_str().unwrap());
+
+    // Empty PATH with no valid candidate returns None.
+    assert!(
+        resolve_editor_with_env(
+            None,
+            None,
+            Some("missing"),
+            None,
+            Some(OsStr::new("")),
+            false
+        )
+        .is_none()
+    );
+
+    // GUI --wait auto-append, micro/kate/subl line args, and leading `-` filename guard.
+    assert_eq!(
+        build_command_args(
+            &EditorSpec {
+                program: "code".into(),
+                args: Vec::new()
+            },
+            Path::new("-foo.txt"),
+            Some(9)
+        ),
+        vec!["--wait", "-g", "./-foo.txt:9"]
+    );
+    assert_eq!(
+        build_command_args(
+            &EditorSpec {
+                program: "zed".into(),
+                args: Vec::new()
+            },
+            Path::new("a.rs"),
+            Some(3)
+        ),
+        vec!["--wait", "-g", "a.rs:3"]
+    );
+    assert_eq!(
+        build_command_args(
+            &EditorSpec {
+                program: "kate".into(),
+                args: Vec::new()
+            },
+            Path::new("-bar.md"),
+            Some(7)
+        ),
+        vec!["-l", "7", "--", "-bar.md"]
+    );
+    assert_eq!(
+        build_command_args(
+            &EditorSpec {
+                program: "micro".into(),
+                args: Vec::new()
+            },
+            Path::new("-baz.md"),
+            Some(5)
+        ),
+        vec!["+5", "--", "-baz.md"]
+    );
+    assert_eq!(
+        build_command_args(
+            &EditorSpec {
+                program: "subl".into(),
+                args: Vec::new()
+            },
+            Path::new("-qux.md"),
+            Some(4)
+        ),
+        vec!["./-qux.md:4"]
+    );
+
+    // Ctrl+G with no selected file shows clear toast instead of opening config.toml.
+    let env = TestHostEnv::new("");
+    let mut state = env.make_state();
+    state.inspector.clear_preview();
+    state.toast = None;
+    actions::request_open_editor(&mut state);
+    assert!(state.pending_editor.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Select a file")),
+        "got toast: {:?}",
+        state.toast
+    );
+
+    // Reading mode passes preview_scroll + 1.
+    state
+        .inspector
+        .open_file_from_tree(env.ws_dir().join("src/lib.rs"));
+    state.inspector.preview_scroll = 6;
+    actions::request_open_editor(&mut state);
+    let launch = state.pending_editor.take().unwrap();
+    assert_eq!(launch.line, Some(7));
+    assert!(!launch.reload_config);
+
+    // reload_after_config_edit surfaces theme fallback warning.
+    let cfg_src = fs::read_to_string(&env.config_path).unwrap();
+    fs::write(
+        &env.config_path,
+        format!("{cfg_src}\n[tui]\ntheme = \"nonexistent_theme_xyz\"\n"),
+    )
+    .unwrap();
+    let sync = HostSync::new(env.host.clone(), None);
+    state.theme_override = false;
+    state.toast = None;
+    settings_actions::reload_after_config_edit(&sync, &mut state);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("Theme fallback")),
+        "expected theme warning toast, got {:?}",
+        state.toast
+    );
+}

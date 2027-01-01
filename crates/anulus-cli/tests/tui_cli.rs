@@ -592,3 +592,264 @@ fn pty_external_editor_suspends_updates_file_resumes_and_reloads() {
         "expected reloaded EDITED_BY_MOCK after resume redraw"
     );
 }
+
+#[test]
+fn cli_long_tmpdir_parent_paths_mixed_flags_and_dump_frame_standalone() {
+    let fixture = CliFixture::new();
+    let sub_cwd = fixture.home_dir.join("subcwd");
+    let long_tmp = fixture.home_dir.join(
+        "long-tmpdir-segment-one-0123456789/long-tmpdir-segment-two-0123456789/long-tmpdir-segment-three-0123456789",
+    );
+    fs::create_dir_all(&sub_cwd).unwrap();
+    fs::create_dir_all(&long_tmp).unwrap();
+    assert!(long_tmp.as_os_str().as_encoded_bytes().len() > 96);
+
+    // 1. Long TMPDIR (>96 bytes) still starts Bus and renders frame cleanly.
+    let out_tmp = fixture
+        .cmd()
+        .env("TMPDIR", &long_tmp)
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args(["--standalone", "--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(
+        out_tmp.status.success(),
+        "long TMPDIR failed: {}",
+        String::from_utf8_lossy(&out_tmp.stderr)
+    );
+
+    // 2. Relative `../config.toml`, `ANULUS_CONFIG=../config.toml`, and `XDG_DATA_HOME=../data`.
+    let skills_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../workflow/skills");
+    let out_rel = Command::new(BIN)
+        .current_dir(&sub_cwd)
+        .env("HOME", &fixture.home_dir)
+        .env("ANULUS_SKILLS", &skills_root)
+        .env("XDG_DATA_HOME", "../data")
+        .env_remove("ANULUS_DATA_DIR")
+        .args(["tui", "../config.toml", "--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(
+        out_rel.status.success(),
+        "relative config failed: {}",
+        String::from_utf8_lossy(&out_rel.stderr)
+    );
+
+    let out_env_rel = Command::new(BIN)
+        .current_dir(&sub_cwd)
+        .env("HOME", &fixture.home_dir)
+        .env("ANULUS_SKILLS", &skills_root)
+        .env("ANULUS_CONFIG", "../config.toml")
+        .env("XDG_DATA_HOME", "../data")
+        .env_remove("ANULUS_DATA_DIR")
+        .args(["tui", "--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(
+        out_env_rel.status.success(),
+        "ANULUS_CONFIG=../ failed: {}",
+        String::from_utf8_lossy(&out_env_rel.stderr)
+    );
+
+    // 3. Mixed options and positional config path (`--standalone <cfg>`).
+    let out_mixed = fixture
+        .cmd()
+        .args(["tui", "--standalone"])
+        .arg(&fixture.config_path)
+        .args(["--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(
+        out_mixed.status.success(),
+        "mixed args failed: {}",
+        String::from_utf8_lossy(&out_mixed.stderr)
+    );
+
+    // 4. Unknown single-dash flag `-v` is rejected.
+    let bad_flag = fixture
+        .cmd()
+        .args(["tui", "-v", "--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(!bad_flag.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_flag.stderr).contains("unknown option"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_flag.stderr)
+    );
+
+    // 5. Explicit nonexistent --skills-root is rejected.
+    let bad_skills = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args([
+            "--standalone",
+            "--skills-root",
+            "../nonexistent-skills",
+            "--dump-frame",
+            "100x24",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_skills.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_skills.stderr).contains("skills"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_skills.stderr)
+    );
+
+    // 6. --dump-frame without --standalone must NOT spawn a shared daemon.
+    let dump_shared = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args(["--dump-frame", "100x24"])
+        .output()
+        .unwrap();
+    assert!(
+        dump_shared.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dump_shared.stderr)
+    );
+    let status_out = fixture
+        .cmd()
+        .args(["daemon", "status", "--json"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.home_dir)
+        .output()
+        .unwrap();
+    assert!(status_out.status.success());
+    let status_json: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+    assert_eq!(status_json["running"], false);
+}
+
+#[test]
+fn pty_ctrl_c_in_external_editor_does_not_kill_parent_and_nonzero_exit_reloads() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = CliFixture::new();
+    let sample_file = fixture.home_dir.join("root/sample.txt");
+    fs::write(&sample_file, "BEFORE_CTRL_C\n").unwrap();
+    let flag_file = fixture.home_dir.join("child_sigint.flag");
+
+    let trap_editor = fixture.home_dir.join("trap_editor.sh");
+    fs::write(
+        &trap_editor,
+        format!(
+            "#!/bin/sh\nFLAG={flag_file:?}\nTARGET=\"$1\"\ntrap 'printf \"CHILD_GOT_SIGINT\\n\" > \"$FLAG\"; printf \"AFTER_CTRL_C_RELOAD\\n\" >> \"$TARGET\"; exit 1' INT\nprintf 'EDITOR_READY_TOKEN\\n'\ni=0\nwhile [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\nexit 0\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&trap_editor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 42,
+            cols: 156,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .unwrap();
+
+    let mut cmd = CommandBuilder::new(BIN);
+    cmd.cwd(env!("CARGO_MANIFEST_DIR"));
+    cmd.args(["tui"]);
+    cmd.arg(&fixture.config_path);
+    cmd.args(["--standalone", "--proto", "ascii"]);
+    cmd.env("HOME", &fixture.home_dir);
+    cmd.env("ANULUS_DATA_DIR", &fixture.data_dir);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("VISUAL", &trap_editor);
+    cmd.env_remove("EDITOR");
+
+    let mut child = pair.slave.spawn_command(cmd).unwrap();
+    drop(pair.slave);
+
+    let mut reader = pair.master.try_clone_reader().unwrap();
+    let mut writer = pair.master.take_writer().unwrap();
+
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let reader_thread = thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let wait_for = |needle: &[u8], buf: &mut Vec<u8>, timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if buf.windows(needle.len()).any(|w| w == needle) {
+                return true;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => buf.extend_from_slice(&chunk),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        buf.windows(needle.len()).any(|w| w == needle)
+    };
+
+    let mut captured = Vec::new();
+    assert!(wait_for(
+        b"\x1b[?2026l",
+        &mut captured,
+        Duration::from_secs(5)
+    ));
+    writer.write_all(b"\x10sample.txt\r").unwrap();
+    writer.flush().unwrap();
+    assert!(wait_for(
+        b"BEFORE_CTRL_C",
+        &mut captured,
+        Duration::from_secs(4)
+    ));
+
+    // Launch external editor and wait for child ready token.
+    writer.write_all(b"\x07").unwrap();
+    writer.flush().unwrap();
+    assert!(wait_for(
+        b"EDITOR_READY_TOKEN",
+        &mut captured,
+        Duration::from_secs(5)
+    ));
+
+    // Send Ctrl+C (0x03) on real controlling PTY. Child must trap SIGINT; parent must survive
+    // and reload disk changes even though child exited with status 1.
+    writer.write_all(b"\x03").unwrap();
+    writer.flush().unwrap();
+    assert!(
+        wait_for(
+            b"AFTER_CTRL_C_RELOAD",
+            &mut captured,
+            Duration::from_secs(5)
+        ),
+        "parent did not survive Ctrl+C or failed to reload nonzero-exit disk change"
+    );
+
+    let flag = fs::read_to_string(&flag_file).unwrap();
+    assert!(flag.contains("CHILD_GOT_SIGINT"), "flag: {flag}");
+
+    writer.write_all(b"\x04").unwrap();
+    writer.flush().unwrap();
+    let status = child.wait().unwrap();
+    drop(writer);
+    let _ = reader_thread.join();
+    assert!(
+        status.success(),
+        "parent anulus tui did not survive cleanly: {status:?}"
+    );
+}

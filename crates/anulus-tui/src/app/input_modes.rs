@@ -6,7 +6,10 @@ use super::{
     input_prompts, input_rails,
     overlays::{OverlayState, SettingsTab, StatsExportFormat, StatsTab, StatsWindow},
     settings_actions,
-    state::{AppState, CompactPane, FieldDraft, Focus, InspectorTab, LeftTab, PreviewMode},
+    state::{
+        AppState, CompactPane, DirtyConfirmKind, FieldDraft, Focus, InspectorTab, LeftTab,
+        PreviewMode, SourceModeToggleError,
+    },
     sync::HostSync,
     vim::VimMode,
 };
@@ -374,22 +377,92 @@ fn settings_selected(state: &AppState) -> usize {
     }
 }
 
-pub fn save_inspector_file(state: &mut AppState) -> bool {
-    match state.inspector.save_editor(false) {
-        Some(SaveOutcome::Saved) => {
+pub fn save_inspector_file_outcome(state: &mut AppState) -> Option<SaveOutcome> {
+    let outcome = state.inspector.save_editor(false)?;
+    match &outcome {
+        SaveOutcome::Saved => {
+            state.dirty_confirm = None;
             state.set_toast(text(state.lang, Key::StatusFileSaved), false);
-            true
         }
-        Some(SaveOutcome::Conflict) => {
+        SaveOutcome::Conflict => {
             state.set_toast(text(state.lang, Key::StatusFileConflict), true);
-            true
         }
-        Some(SaveOutcome::Error(err)) => {
-            state.set_toast(fmt1(state.lang, Key::StatusActionFailed, &err), false);
-            true
+        SaveOutcome::Error(err) => {
+            state.set_toast(fmt1(state.lang, Key::StatusActionFailed, err), false);
         }
-        None => false,
     }
+    Some(outcome)
+}
+
+pub fn save_inspector_file(state: &mut AppState) -> bool {
+    save_inspector_file_outcome(state).is_some()
+}
+
+pub fn toggle_inspector_source_with_toast(state: &mut AppState) -> bool {
+    match state.inspector.try_toggle_source_mode() {
+        Ok(_) => true,
+        Err(reason) => {
+            let key = match reason {
+                SourceModeToggleError::NoFile => Key::StatusSourceNoFile,
+                SourceModeToggleError::Binary => Key::StatusSourceBinary,
+                SourceModeToggleError::Truncated => Key::StatusSourceTruncated,
+                SourceModeToggleError::NonUtf8 => Key::StatusSourceNonUtf8,
+                SourceModeToggleError::ReadOnly => Key::StatusSourceReadOnly,
+                SourceModeToggleError::OutsideWorkspace => Key::StatusSourceOutsideWorkspace,
+            };
+            state.set_toast(text(state.lang, key), false);
+            false
+        }
+    }
+}
+
+pub fn reload_inspector_file_guarded(state: &mut AppState) {
+    if state.inspector.selected_file.is_none() {
+        return;
+    }
+    if state.inspector.editor_dirty() && !state.consume_dirty_confirm(&DirtyConfirmKind::ReloadFile)
+    {
+        state.arm_dirty_confirm(DirtyConfirmKind::ReloadFile);
+        state.set_toast(text(state.lang, Key::StatusUnsavedReloadConfirm), false);
+        return;
+    }
+    state.dirty_confirm = None;
+    state.inspector.reload_open_file();
+    state.set_toast(text(state.lang, Key::StatusFileReloaded), false);
+}
+
+fn open_tree_cursor_guarded(state: &mut AppState) {
+    let Some(row) = state
+        .inspector
+        .tree_rows
+        .get(state.inspector.tree_cursor)
+        .cloned()
+    else {
+        return;
+    };
+    if row.is_dir {
+        state.inspector.toggle_dir(row.path);
+    } else {
+        open_tree_file_guarded(state, row.path);
+    }
+}
+
+fn open_tree_file_guarded(state: &mut AppState, path: std::path::PathBuf) {
+    let same_file = state.inspector.selected_file.as_deref() == Some(path.as_path());
+    if state.inspector.editor_dirty()
+        && !same_file
+        && !state.consume_dirty_confirm(&DirtyConfirmKind::OpenFile(path.clone()))
+    {
+        state.arm_dirty_confirm(DirtyConfirmKind::OpenFile(path));
+        state.set_toast(text(state.lang, Key::StatusUnsavedSwitchConfirm), false);
+        return;
+    }
+    if same_file && state.inspector.editor_dirty() {
+        state.inspector.tab = InspectorTab::Preview;
+        return;
+    }
+    state.dirty_confirm = None;
+    state.inspector.open_file_from_tree(path);
 }
 
 pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
@@ -406,7 +479,11 @@ pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
                 state.inspector.move_tree_cursor(1);
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
-                state.inspector.activate_tree_cursor();
+                open_tree_cursor_guarded(state);
+            }
+            KeyCode::Char('r') | KeyCode::F(5) if !ctrl && !alt => {
+                state.inspector.rebuild_tree();
+                state.set_toast(text(state.lang, Key::StatusTreeRefreshed), false);
             }
             KeyCode::Left | KeyCode::Char('h') => {
                 if let Some(row) = state
@@ -458,8 +535,11 @@ pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
             KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') if !ctrl && !alt => {
                 state.inspector.tab = InspectorTab::Files;
             }
+            KeyCode::Char('r') | KeyCode::F(5) if !ctrl && !alt => {
+                reload_inspector_file_guarded(state);
+            }
             KeyCode::Char('e') if !ctrl && !alt && !shift => {
-                state.inspector.toggle_source_mode();
+                toggle_inspector_source_with_toast(state);
             }
             KeyCode::Char('o') if !ctrl && !alt && !shift => {
                 actions::request_open_editor(state);
@@ -473,6 +553,10 @@ pub fn handle_inspector_key(state: &mut AppState, key: KeyEvent) -> bool {
     }
 
     // Source editing mode.
+    if key.code == KeyCode::F(5) && !ctrl && !alt {
+        reload_inspector_file_guarded(state);
+        return true;
+    }
     if ctrl && matches!(key.code, KeyCode::Char('z') | KeyCode::Char('Z')) {
         if let Some(editor) = &mut state.inspector.editor {
             editor.undo();
@@ -569,8 +653,10 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
                         *using_other = false;
                     }
                     Some(FieldDraft::MultiSelect { selected }) if multi => {
-                        if !selected.insert(option) {
+                        if selected.contains(&option) {
                             selected.remove(&option);
+                        } else {
+                            selected.insert(option);
                         }
                     }
                     Some(FieldDraft::Boolean { value }) => {
@@ -614,14 +700,14 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
             state.focus = Focus::Files;
         }
         HitAction::OpenInspectorFile(path) => {
-            state.inspector.open_file_from_tree(path);
+            open_tree_file_guarded(state, path);
             state.focus = Focus::Files;
         }
         HitAction::OpenPath { path, line } => {
             settings_actions::open_inspector_path(state, path, line);
         }
         HitAction::ToggleInspectorSource => {
-            state.inspector.toggle_source_mode();
+            toggle_inspector_source_with_toast(state);
             state.focus = Focus::Files;
         }
         HitAction::OpenExternalEditor => actions::request_open_editor(state),

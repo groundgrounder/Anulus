@@ -29,15 +29,46 @@ use anulus_core::AnulusHost;
 use crossterm::event::{self, Event as TermEvent};
 use ratatui_core::{buffer::Buffer, layout::Rect};
 use std::{
-    io::{self, Write},
+    io::{self, Read, Write},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum FileSnapshot {
+    Bytes(Vec<u8>),
+    Meta {
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+    Missing,
+}
+
+fn read_file_snapshot(path: &Path) -> FileSnapshot {
+    const SNAPSHOT_LIMIT: u64 = 2 * 1024 * 1024;
+    match anulus_core::agent::open_regular_file_nonblocking(path) {
+        Ok(file) => {
+            let meta = file.metadata().ok();
+            let mut buf = Vec::new();
+            if file.take(SNAPSHOT_LIMIT + 1).read_to_end(&mut buf).is_ok()
+                && buf.len() as u64 <= SNAPSHOT_LIMIT
+            {
+                return FileSnapshot::Bytes(buf);
+            }
+            FileSnapshot::Meta {
+                len: meta.as_ref().map_or(0, std::fs::Metadata::len),
+                modified: meta.and_then(|m| m.modified().ok()),
+            }
+        }
+        Err(_) => FileSnapshot::Missing,
+    }
+}
 
 enum LoopMessage {
     Term(TermEvent),
@@ -191,9 +222,18 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
         if let Some(launch) = app_state.pending_editor.take() {
             stop_reader.store(true, Ordering::Release);
             let _ = reader.join();
-            clear_terminal_images(&app_state);
-            let configured = host_sync.host().runtime_settings().external_editor;
-            if let Some(spec) = external_editor::resolve_editor(configured.as_deref()) {
+            let tui_editor = app_state
+                .config_path
+                .as_deref()
+                .zip(app_state.home_dir.as_deref())
+                .and_then(|(cfg_path, home)| anulus_core::Config::load(cfg_path, home).ok())
+                .and_then(|cfg| cfg.tui.editor);
+            let shared_editor = host_sync.host().runtime_settings().external_editor;
+            if let Some(spec) =
+                external_editor::resolve_editor(tui_editor.as_deref(), shared_editor.as_deref())
+            {
+                let before_snapshot = read_file_snapshot(&launch.path);
+                clear_terminal_images(&app_state);
                 guard.suspend_for_child()?;
                 let status = external_editor::run_external_editor(&spec, &launch.path, launch.line);
                 guard.resume_after_child()?;
@@ -204,15 +244,19 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                 if let Ok((w, h)) = crossterm::terminal::size() {
                     cols = w;
                     rows = h;
+                    app_state.viewport_cols = w;
                 }
                 app_state.cell_px = cell_pixel_size();
+                let after_snapshot = read_file_snapshot(&launch.path);
+                let disk_changed = before_snapshot != after_snapshot;
+                let same_file =
+                    app_state.inspector.selected_file.as_deref() == Some(launch.path.as_path());
+                app_state.inspector.rebuild_tree();
                 match status {
                     Ok(st) if st.success() => {
                         if launch.reload_config {
                             settings_actions::reload_after_config_edit(&host_sync, &mut app_state);
-                        } else if app_state.inspector.selected_file.as_deref()
-                            == Some(launch.path.as_path())
-                        {
+                        } else if same_file {
                             app_state.inspector.reload_open_file();
                             app_state
                                 .set_toast(text(app_state.lang, Key::StatusFileReloaded), false);
@@ -223,10 +267,25 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                             || text(app_state.lang, Key::StatusEditorSignal).into(),
                             |c| c.to_string(),
                         );
-                        app_state.set_toast(
-                            fmt1(app_state.lang, Key::StatusEditorFailed, &code_str),
-                            false,
-                        );
+                        if disk_changed {
+                            if launch.reload_config {
+                                settings_actions::reload_after_config_edit(
+                                    &host_sync,
+                                    &mut app_state,
+                                );
+                            } else if same_file {
+                                app_state.inspector.reload_open_file();
+                            }
+                            app_state.set_toast(
+                                fmt1(app_state.lang, Key::StatusEditorFailedReloaded, &code_str),
+                                false,
+                            );
+                        } else {
+                            app_state.set_toast(
+                                fmt1(app_state.lang, Key::StatusEditorFailed, &code_str),
+                                false,
+                            );
+                        }
                     }
                     Err(error) => {
                         app_state.set_toast(

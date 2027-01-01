@@ -4,7 +4,7 @@ pub use super::{
     composer_state::{ComposerState, PastedBlock, next_char_boundary, prev_char_boundary},
     editor_state::{SaveOutcome, SourceEditorState},
     external_editor::PendingEditorLaunch,
-    inspector_state::{InspectorState, InspectorTab, PreviewMode, TreeRow},
+    inspector_state::{InspectorState, InspectorTab, PreviewMode, SourceModeToggleError, TreeRow},
     overlays::{
         CustomThemeEditor, OverlayState, ProbeStatus, QuickJumpItem, QuickJumpKind, QuickJumpState,
         QuickJumpTarget, SettingsState, SettingsTab, StatsExportFormat, StatsState, StatsTab,
@@ -172,6 +172,14 @@ impl SlashCommand {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DirtyConfirmKind {
+    Quit,
+    OpenFile(PathBuf),
+    ReloadFile,
+    OpenEditor,
+}
+
 pub struct AppState {
     pub lang: TuiLanguage,
     pub lang_override: Option<TuiLanguage>,
@@ -206,6 +214,7 @@ pub struct AppState {
     pub stream_target_idx: Option<usize>,
     pub approval_selected: usize,
     pub cancel_armed_until: Option<Instant>,
+    pub dirty_confirm: Option<(DirtyConfirmKind, Instant)>,
     pub viewport_cols: u16,
     pub composer: ComposerState,
     pub picker: Option<PickerState>,
@@ -278,6 +287,7 @@ impl AppState {
             stream_target_idx: None,
             approval_selected: 0,
             cancel_armed_until: None,
+            dirty_confirm: None,
             viewport_cols: 156,
             composer: ComposerState::default(),
             picker: None,
@@ -318,11 +328,34 @@ impl AppState {
     }
 
     pub fn expire_toast(&mut self) -> bool {
+        if let Some((_, deadline)) = &self.dirty_confirm
+            && Instant::now() >= *deadline
+        {
+            self.dirty_confirm = None;
+        }
         if let Some((_, Some(deadline))) = &self.toast
             && Instant::now() >= *deadline
         {
             self.toast = None;
             return true;
+        }
+        false
+    }
+
+    pub fn arm_dirty_confirm(&mut self, kind: DirtyConfirmKind) {
+        self.dirty_confirm = Some((kind, Instant::now() + std::time::Duration::from_secs(5)));
+    }
+
+    pub fn consume_dirty_confirm(&mut self, kind: &DirtyConfirmKind) -> bool {
+        let now = Instant::now();
+        if let Some((armed, deadline)) = &self.dirty_confirm {
+            if armed == kind && now < *deadline {
+                self.dirty_confirm = None;
+                return true;
+            }
+            if now >= *deadline {
+                self.dirty_confirm = None;
+            }
         }
         false
     }

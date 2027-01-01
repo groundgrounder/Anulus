@@ -322,7 +322,7 @@ fn render_preview(
         );
         cx = cx.saturating_add(2);
 
-        if state.inspector.editor.is_some() && !state.inspector.preview_binary {
+        if state.inspector.can_edit_source() {
             let toggle_key = if state.inspector.mode == PreviewMode::Source {
                 Key::InspectorReadingBtn
             } else {
@@ -391,7 +391,45 @@ fn render_preview(
                 text(state.lang, Key::InspectorModifiedTag),
                 Style::default().fg(theme.warn).bg(theme.mantle),
             );
-        } else if state.inspector.preview_truncated {
+        } else if state.inspector.preview_outside_workspace {
+            cx = cx.saturating_add(1);
+            cx = put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                text(state.lang, Key::InspectorExternalTag),
+                Style::default().fg(theme.warn).bg(theme.mantle),
+            );
+            cx = cx.saturating_add(1);
+            put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                text(state.lang, Key::InspectorReadOnlyTag),
+                Style::default().fg(theme.muted).bg(theme.mantle),
+            );
+        } else if state.inspector.preview_non_utf8 {
+            cx = cx.saturating_add(1);
+            cx = put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                text(state.lang, Key::InspectorNonUtf8Tag),
+                Style::default().fg(theme.warn).bg(theme.mantle),
+            );
+            cx = cx.saturating_add(1);
+            put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                text(state.lang, Key::InspectorReadOnlyTag),
+                Style::default().fg(theme.muted).bg(theme.mantle),
+            );
+        } else if state.inspector.preview_truncated || state.inspector.preview_read_only {
             cx = cx.saturating_add(1);
             put_text(
                 buf,

@@ -3,9 +3,10 @@
 use super::editor_state::{SaveOutcome, SourceEditorState};
 use anulus_core::document::syntax::{SyntaxTokenKind, spans_for_path};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, VecDeque},
     fs,
     io::Read,
+    os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
 };
 
@@ -14,6 +15,16 @@ const MAX_DIR_CHILDREN: usize = 200;
 const MAX_TREE_NODES: usize = 1000;
 const MAX_TREE_DEPTH: usize = 12;
 const NOISE_NAMES: &[&str] = &[".git", "target", ".build", "node_modules", ".DS_Store"];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceModeToggleError {
+    NoFile,
+    Binary,
+    Truncated,
+    NonUtf8,
+    ReadOnly,
+    OutsideWorkspace,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum InspectorTab {
@@ -54,8 +65,13 @@ pub struct InspectorState {
     pub highlight_line: Option<usize>,
     pub preview_truncated: bool,
     pub preview_binary: bool,
+    pub preview_non_utf8: bool,
+    pub preview_read_only: bool,
+    pub preview_outside_workspace: bool,
     pub preview_error: Option<String>,
     pub dir_error: bool,
+    pub tree_truncated: bool,
+    pub file_index_truncated: bool,
     pub editor: Option<SourceEditorState>,
     pub search_match_line: Option<usize>,
 }
@@ -76,22 +92,36 @@ impl InspectorState {
     pub fn rebuild_tree(&mut self) {
         self.tree_rows.clear();
         self.dir_error = false;
+        self.tree_truncated = false;
         let Some(root) = self.root.clone() else {
             return;
         };
-        if !root.is_dir() {
+        let Ok(root_meta) = fs::metadata(&root) else {
+            self.dir_error = true;
+            return;
+        };
+        if !root_meta.is_dir() {
             self.dir_error = true;
             return;
         }
+        let mut ancestors = BTreeSet::new();
+        ancestors.insert((root_meta.dev(), root_meta.ino()));
         let mut count = 0usize;
-        self.collect_dir_rows(&root, 0, &mut count);
+        self.collect_dir_rows(&root, 0, &mut count, &mut ancestors);
         if self.tree_cursor >= self.tree_rows.len() {
             self.tree_cursor = self.tree_rows.len().saturating_sub(1);
         }
     }
 
-    fn collect_dir_rows(&mut self, dir: &Path, depth: usize, count: &mut usize) {
+    fn collect_dir_rows(
+        &mut self,
+        dir: &Path,
+        depth: usize,
+        count: &mut usize,
+        ancestors: &mut BTreeSet<(u64, u64)>,
+    ) {
         if depth > MAX_TREE_DEPTH || *count >= MAX_TREE_NODES {
+            self.tree_truncated = true;
             return;
         }
         let Ok(read_dir) = fs::read_dir(dir) else {
@@ -107,13 +137,17 @@ impl InspectorState {
                 continue;
             }
             let path = entry.path();
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            let is_dir = fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
             items.push((name, path, is_dir));
         }
         items.sort_by(|a, b| (!a.2).cmp(&(!b.2)).then_with(|| a.0.cmp(&b.0)));
-        items.truncate(MAX_DIR_CHILDREN);
+        if items.len() > MAX_DIR_CHILDREN {
+            self.tree_truncated = true;
+            items.truncate(MAX_DIR_CHILDREN);
+        }
         for (name, path, is_dir) in items {
             if *count >= MAX_TREE_NODES {
+                self.tree_truncated = true;
                 break;
             }
             let is_expanded = is_dir && self.expanded_dirs.contains(&path);
@@ -125,8 +159,15 @@ impl InspectorState {
                 is_expanded,
             });
             *count += 1;
-            if is_expanded {
-                self.collect_dir_rows(&path, depth + 1, count);
+            if is_expanded
+                && let Ok(meta) = fs::metadata(&path)
+                && meta.is_dir()
+            {
+                let id = (meta.dev(), meta.ino());
+                if ancestors.insert(id) {
+                    self.collect_dir_rows(&path, depth + 1, count, ancestors);
+                    ancestors.remove(&id);
+                }
             }
         }
     }
@@ -164,11 +205,6 @@ impl InspectorState {
     }
 
     pub fn open_file_from_tree(&mut self, path: PathBuf) {
-        if !self.is_path_within_root(&path) {
-            self.preview_error = Some("Path is outside workspace".into());
-            self.tab = InspectorTab::Preview;
-            return;
-        }
         self.open_file_at(path, None);
     }
 
@@ -186,19 +222,15 @@ impl InspectorState {
         }
         let resolved = if path.is_relative() {
             if let Some(root) = &self.root {
-                let joined = root.join(&path);
-                if !self.is_path_within_root(&joined) {
-                    self.preview_error = Some("Invalid path".into());
-                    self.tab = InspectorTab::Preview;
-                    return;
-                }
-                joined
+                root.join(&path)
             } else {
                 path
             }
         } else {
             path
         };
+
+        let outside = self.root.is_some() && !self.is_path_within_root(&resolved);
 
         self.selected_file = Some(resolved.clone());
         self.tab = InspectorTab::Preview;
@@ -207,18 +239,24 @@ impl InspectorState {
         self.preview_line_spans.clear();
         self.preview_truncated = false;
         self.preview_binary = false;
+        self.preview_non_utf8 = false;
+        self.preview_read_only = false;
+        self.preview_outside_workspace = outside;
         self.preview_error = None;
         self.editor = None;
         self.highlight_line = target_line;
         self.search_match_line = None;
 
-        let file = match fs::File::open(&resolved) {
+        let file = match anulus_core::agent::open_regular_file_nonblocking(&resolved) {
             Ok(file) => file,
             Err(error) => {
                 self.preview_error = Some(error.to_string());
                 return;
             }
         };
+        let writable = anulus_core::agent::is_path_writable(&resolved).unwrap_or(false);
+        self.preview_read_only = !writable;
+
         let mut buf = Vec::new();
         if let Err(error) = file
             .take(MAX_INSPECTOR_FILE_BYTES + 1)
@@ -240,10 +278,19 @@ impl InspectorState {
             buf.truncate(end);
             self.preview_truncated = true;
         }
-        let content = String::from_utf8_lossy(&buf).into_owned();
-        self.populate_preview(&resolved, &content);
-        if !truncated {
-            self.editor = Some(SourceEditorState::from_content(&content, buf, target_line));
+        match std::str::from_utf8(&buf) {
+            Ok(content) => {
+                let owned = content.to_owned();
+                self.populate_preview(&resolved, &owned);
+                if !truncated && !outside && writable {
+                    self.editor = Some(SourceEditorState::from_content(&owned, buf, target_line));
+                }
+            }
+            Err(_) => {
+                self.preview_non_utf8 = true;
+                let lossy = String::from_utf8_lossy(&buf).into_owned();
+                self.populate_preview(&resolved, &lossy);
+            }
         }
         if let Some(line) = target_line {
             let max_scroll = self.preview_lines.len().saturating_sub(1);
@@ -267,39 +314,76 @@ impl InspectorState {
         }
     }
 
-    pub fn toggle_source_mode(&mut self) -> bool {
-        if self.selected_file.is_none() || self.preview_binary || self.editor.is_none() {
-            return false;
+    pub fn can_edit_source(&self) -> bool {
+        self.selected_file.is_some()
+            && !self.preview_binary
+            && !self.preview_truncated
+            && !self.preview_non_utf8
+            && !self.preview_outside_workspace
+            && !self.preview_read_only
+            && self.editor.is_some()
+    }
+
+    pub fn try_toggle_source_mode(&mut self) -> Result<PreviewMode, SourceModeToggleError> {
+        if self.selected_file.is_none() {
+            return Err(SourceModeToggleError::NoFile);
         }
-        self.mode = match self.mode {
-            PreviewMode::Reading => {
-                if let Some(editor) = &mut self.editor {
-                    editor.scroll_y = self.preview_scroll;
-                    editor.cursor_line = self
-                        .highlight_line
-                        .map(|l| l.saturating_sub(1))
-                        .unwrap_or(self.preview_scroll)
-                        .min(editor.lines.len().saturating_sub(1));
-                }
-                PreviewMode::Source
+        if self.mode == PreviewMode::Source {
+            if let (Some(path), Some(editor)) = (&self.selected_file, &self.editor) {
+                let content = editor.content();
+                let scroll = editor.scroll_y;
+                let path_clone = path.clone();
+                self.populate_preview(&path_clone, &content);
+                self.preview_scroll = scroll.min(self.preview_lines.len().saturating_sub(1));
             }
-            PreviewMode::Source => {
-                if let (Some(path), Some(editor)) = (&self.selected_file, &self.editor) {
-                    let content = editor.content();
-                    let scroll = editor.scroll_y;
-                    let path_clone = path.clone();
-                    self.populate_preview(&path_clone, &content);
-                    self.preview_scroll = scroll.min(self.preview_lines.len().saturating_sub(1));
-                }
-                PreviewMode::Reading
-            }
+            self.mode = PreviewMode::Reading;
+            self.tab = InspectorTab::Preview;
+            return Ok(PreviewMode::Reading);
+        }
+        if self.preview_binary {
+            return Err(SourceModeToggleError::Binary);
+        }
+        if self.preview_truncated {
+            return Err(SourceModeToggleError::Truncated);
+        }
+        if self.preview_non_utf8 {
+            return Err(SourceModeToggleError::NonUtf8);
+        }
+        if self.preview_outside_workspace {
+            return Err(SourceModeToggleError::OutsideWorkspace);
+        }
+        if self.preview_read_only {
+            return Err(SourceModeToggleError::ReadOnly);
+        }
+        let Some(editor) = &mut self.editor else {
+            return Err(SourceModeToggleError::NoFile);
         };
+        editor.scroll_y = self.preview_scroll;
+        editor.cursor_line = self
+            .highlight_line
+            .map(|l| l.saturating_sub(1))
+            .unwrap_or(self.preview_scroll)
+            .min(editor.lines.len().saturating_sub(1));
+        self.mode = PreviewMode::Source;
         self.tab = InspectorTab::Preview;
-        true
+        Ok(PreviewMode::Source)
+    }
+
+    pub fn toggle_source_mode(&mut self) -> bool {
+        self.try_toggle_source_mode().is_ok()
     }
 
     pub fn save_editor(&mut self, force: bool) -> Option<SaveOutcome> {
         let path = self.selected_file.clone()?;
+        if self.preview_outside_workspace {
+            return Some(SaveOutcome::Error("external file is read-only".into()));
+        }
+        if self.preview_non_utf8 {
+            return Some(SaveOutcome::Error("non-UTF-8 file is read-only".into()));
+        }
+        if self.preview_read_only {
+            return Some(SaveOutcome::Error("file is read-only".into()));
+        }
         let editor = self.editor.as_mut()?;
         let outcome = editor.save(&path, force);
         if outcome == SaveOutcome::Saved {
@@ -321,6 +405,9 @@ impl InspectorState {
         self.highlight_line = None;
         self.preview_truncated = false;
         self.preview_binary = false;
+        self.preview_non_utf8 = false;
+        self.preview_read_only = false;
+        self.preview_outside_workspace = false;
         self.preview_error = None;
         self.editor = None;
         self.mode = PreviewMode::Reading;
@@ -358,49 +445,94 @@ impl InspectorState {
         None
     }
 
-    /// Collect a bounded list of workspace files for `Quick Jump`.
-    pub fn collect_file_index(&self, max_files: usize) -> Vec<PathBuf> {
+    /// Collect a bounded list of workspace files in forward BFS order for `Quick Jump`.
+    pub fn collect_file_index(&mut self, max_files: usize) -> Vec<PathBuf> {
+        let (files, truncated) = self.collect_file_index_with_status(max_files);
+        self.file_index_truncated = truncated;
+        files
+    }
+
+    pub fn collect_file_index_with_status(&self, max_files: usize) -> (Vec<PathBuf>, bool) {
         let Some(root) = &self.root else {
-            return Vec::new();
+            return (Vec::new(), false);
+        };
+        let Ok(root_meta) = fs::metadata(root) else {
+            return (Vec::new(), false);
         };
         let mut results = Vec::new();
-        let mut stack = vec![(root.clone(), 0usize)];
-        while let Some((dir, depth)) = stack.pop() {
-            if results.len() >= max_files || depth > MAX_TREE_DEPTH {
+        let mut truncated = false;
+        let mut visited_dirs = BTreeSet::new();
+        visited_dirs.insert((root_meta.dev(), root_meta.ino()));
+        let mut queue = VecDeque::new();
+        queue.push_back((root.clone(), 0usize));
+
+        while let Some((dir, depth)) = queue.pop_front() {
+            if results.len() >= max_files {
+                truncated = true;
                 break;
+            }
+            if depth > MAX_TREE_DEPTH {
+                truncated = true;
+                continue;
             }
             let Ok(read_dir) = fs::read_dir(&dir) else {
                 continue;
             };
-            let mut entries = Vec::new();
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
             for entry in read_dir.flatten() {
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_noise_name(&name) {
                     continue;
                 }
-                entries.push((
-                    name,
-                    entry.path(),
-                    entry.file_type().is_ok_and(|t| t.is_dir()),
-                ));
-            }
-            entries.sort_by(|a, b| (!a.2).cmp(&(!b.2)).then_with(|| a.0.cmp(&b.0)));
-            for (_, path, is_dir) in entries {
-                if is_dir {
-                    stack.push((path, depth + 1));
+                let path = entry.path();
+                if let Ok(meta) = fs::metadata(&path)
+                    && meta.is_dir()
+                {
+                    dirs.push((name, path, (meta.dev(), meta.ino())));
                 } else {
-                    results.push(path);
-                    if results.len() >= max_files {
-                        break;
+                    files.push((name, path));
+                }
+            }
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, path) in files {
+                if results.len() >= max_files {
+                    truncated = true;
+                    break;
+                }
+                results.push(path);
+            }
+            if results.len() >= max_files {
+                if !dirs.is_empty() || !queue.is_empty() {
+                    truncated = true;
+                }
+                break;
+            }
+            for (_, path, dev_ino) in dirs {
+                if !self.is_path_within_root(&path) {
+                    continue;
+                }
+                if visited_dirs.insert(dev_ino) {
+                    if depth + 1 > MAX_TREE_DEPTH {
+                        truncated = true;
+                    } else {
+                        queue.push_back((path, depth + 1));
                     }
                 }
             }
         }
-        results
+        (results, truncated)
     }
 
     fn populate_preview(&mut self, path: &Path, content: &str) {
-        let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+        let mut lines: Vec<String> = content
+            .strip_suffix("\r\n")
+            .or_else(|| content.strip_suffix('\n'))
+            .unwrap_or(content)
+            .split('\n')
+            .map(|chunk| chunk.strip_suffix('\r').unwrap_or(chunk).to_owned())
+            .collect();
         let mut line_starts = Vec::with_capacity(lines.len() + 1);
         let mut char_cursor = 0usize;
         for chunk in content.split('\n') {

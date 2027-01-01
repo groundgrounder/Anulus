@@ -1,8 +1,13 @@
 //! Lightweight multi-line source editor with bounded undo/redo and conflict-checked atomic save.
 
-use std::{fs, io::Write, path::Path};
+use std::{
+    fs,
+    io::{self, Read, Write},
+    path::Path,
+};
 
 const MAX_UNDO_ENTRIES: usize = 100;
+const MAX_SAVE_CHECK_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct EditorSnapshot {
@@ -27,6 +32,7 @@ pub struct SourceEditorState {
     pub scroll_y: usize,
     pub dirty: bool,
     pub conflict_pending: bool,
+    line_ending: &'static str,
     trailing_newline: bool,
     baseline_bytes: Vec<u8>,
     undo_stack: Vec<EditorSnapshot>,
@@ -39,11 +45,24 @@ impl SourceEditorState {
         baseline_bytes: Vec<u8>,
         target_line: Option<usize>,
     ) -> Self {
-        let trailing_newline = content.ends_with('\n');
-        let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
-        if lines.is_empty() {
-            lines.push(String::new());
-        }
+        let crlf_count = content.matches("\r\n").count();
+        let total_lf = content.matches('\n').count();
+        let line_ending = if crlf_count > 0 && crlf_count * 2 >= total_lf {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let (body, trailing_newline) = if let Some(stripped) = content.strip_suffix("\r\n") {
+            (stripped, true)
+        } else if let Some(stripped) = content.strip_suffix('\n') {
+            (stripped, true)
+        } else {
+            (content, false)
+        };
+        let lines: Vec<String> = body
+            .split('\n')
+            .map(|chunk| chunk.strip_suffix('\r').unwrap_or(chunk).to_owned())
+            .collect();
         let cursor_line = target_line
             .map(|l| l.saturating_sub(1).min(lines.len() - 1))
             .unwrap_or(0);
@@ -54,6 +73,7 @@ impl SourceEditorState {
             scroll_y: cursor_line.saturating_sub(4),
             dirty: false,
             conflict_pending: false,
+            line_ending,
             trailing_newline,
             baseline_bytes,
             undo_stack: Vec::new(),
@@ -61,10 +81,14 @@ impl SourceEditorState {
         }
     }
 
+    pub fn line_ending(&self) -> &'static str {
+        self.line_ending
+    }
+
     pub fn content(&self) -> String {
-        let mut out = self.lines.join("\n");
-        if self.trailing_newline && !out.ends_with('\n') {
-            out.push('\n');
+        let mut out = self.lines.join(self.line_ending);
+        if self.trailing_newline {
+            out.push_str(self.line_ending);
         }
         out
     }
@@ -295,12 +319,23 @@ impl SourceEditorState {
     pub fn save(&mut self, path: &Path, force: bool) -> SaveOutcome {
         let allow_overwrite = force || self.conflict_pending;
         if !allow_overwrite {
-            match fs::read(path) {
+            match read_bounded_regular(path, MAX_SAVE_CHECK_BYTES) {
                 Ok(disk) if disk != self.baseline_bytes => {
                     self.conflict_pending = true;
                     return SaveOutcome::Conflict;
                 }
-                Err(_) if !self.baseline_bytes.is_empty() => {
+                Err(err)
+                    if err.kind() == io::ErrorKind::NotFound && !self.baseline_bytes.is_empty() =>
+                {
+                    self.conflict_pending = true;
+                    return SaveOutcome::Conflict;
+                }
+                Err(err) if err.kind() == io::ErrorKind::InvalidInput => {
+                    return SaveOutcome::Error(err.to_string());
+                }
+                Err(err)
+                    if err.kind() != io::ErrorKind::NotFound && !self.baseline_bytes.is_empty() =>
+                {
                     self.conflict_pending = true;
                     return SaveOutcome::Conflict;
                 }
@@ -320,20 +355,43 @@ impl SourceEditorState {
     }
 }
 
+fn read_bounded_regular(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = anulus_core::agent::open_regular_file_nonblocking(path)?;
+    let mut buf = Vec::new();
+    file.take(limit + 1).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 /// Write `bytes` to `path` via a synced same-directory temporary file and atomic rename.
+/// Preserves symbolic link targets, respects read-only permissions, and avoids cross-device renames.
 pub fn atomic_write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let parent = path
+    let (target, existing_perms) = match fs::symlink_metadata(path) {
+        Ok(_) => {
+            let resolved = fs::canonicalize(path).map_err(|e| e.to_string())?;
+            let meta = fs::metadata(&resolved).map_err(|e| e.to_string())?;
+            if !meta.file_type().is_file() {
+                return Err("cannot overwrite non-regular file".into());
+            }
+            if !anulus_core::agent::is_path_writable(&resolved).map_err(|e| e.to_string())? {
+                return Err("file is read-only".into());
+            }
+            (resolved, Some(meta.permissions()))
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (path.to_path_buf(), None),
+        Err(err) => return Err(err.to_string()),
+    };
+    let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("directory is not writable: {e}"))?;
     staged.write_all(bytes).map_err(|e| e.to_string())?;
     if let Some(perms) = existing_perms {
         let _ = staged.as_file().set_permissions(perms);
     }
     staged.as_file().sync_all().map_err(|e| e.to_string())?;
-    staged.persist(path).map_err(|e| e.error.to_string())?;
+    staged.persist(&target).map_err(|e| e.error.to_string())?;
     if let Ok(dir) = fs::File::open(parent) {
         let _ = dir.sync_all();
     }

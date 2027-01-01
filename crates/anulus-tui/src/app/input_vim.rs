@@ -3,7 +3,10 @@
 use super::{
     actions,
     editor_state::SaveOutcome,
-    input_modes::save_inspector_file,
+    input_modes::{
+        reload_inspector_file_guarded, save_inspector_file, save_inspector_file_outcome,
+        toggle_inspector_source_with_toast,
+    },
     overlays::SettingsTab,
     settings_actions,
     state::{AppState, Focus, InspectorTab, PreviewMode, TurnBlock},
@@ -60,7 +63,13 @@ pub fn handle_vim_prompt_key(sync: &mut HostSync, state: &mut AppState, key: Key
 
 fn execute_ex_command(sync: &mut HostSync, state: &mut AppState, raw: &str) {
     match parse_ex_command(raw) {
-        Some(ExCommand::Quit) => state.should_quit = true,
+        Some(ExCommand::Quit) => {
+            if raw.trim() == "q!" {
+                state.should_quit = true;
+            } else {
+                actions::request_quit(state);
+            }
+        }
         Some(ExCommand::Write) => {
             save_inspector_file(state);
         }
@@ -68,12 +77,11 @@ fn execute_ex_command(sync: &mut HostSync, state: &mut AppState, raw: &str) {
             if state.inspector.selected_file.is_some()
                 && state.inspector.mode == PreviewMode::Source
             {
-                if matches!(state.inspector.save_editor(false), Some(SaveOutcome::Saved)) {
+                if matches!(save_inspector_file_outcome(state), Some(SaveOutcome::Saved)) {
                     state.inspector.mode = PreviewMode::Reading;
-                    state.set_toast(text(state.lang, Key::StatusFileSaved), false);
                 }
             } else {
-                state.should_quit = true;
+                actions::request_quit(state);
             }
         }
         Some(ExCommand::Editor) => actions::request_open_editor(state),
@@ -106,7 +114,7 @@ pub fn handle_vim_normal_key(_sync: &mut HostSync, state: &mut AppState, key: Ke
         match key.code {
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 if shift {
-                    state.should_quit = true;
+                    actions::request_quit(state);
                     return true;
                 }
                 if state.focus == Focus::Files && state.inspector.tab == InspectorTab::Preview {
@@ -121,7 +129,7 @@ pub fn handle_vim_normal_key(_sync: &mut HostSync, state: &mut AppState, key: Ke
                     tr.scroll_from_bottom = tr.scroll_from_bottom.saturating_sub(12);
                     return true;
                 }
-                state.should_quit = true;
+                actions::request_quit(state);
                 return true;
             }
             KeyCode::Char('u') | KeyCode::Char('U') => {
@@ -456,8 +464,11 @@ fn handle_vim_reading_preview_key(
         KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') if !alt => {
             state.inspector.tab = InspectorTab::Files;
         }
+        KeyCode::Char('r') | KeyCode::F(5) if !alt => {
+            reload_inspector_file_guarded(state);
+        }
         KeyCode::Char('e') if !alt && !shift => {
-            state.inspector.toggle_source_mode();
+            toggle_inspector_source_with_toast(state);
         }
         KeyCode::Char('o') if !alt && !shift => {
             actions::request_open_editor(state);

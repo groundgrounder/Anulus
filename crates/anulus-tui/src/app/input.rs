@@ -258,7 +258,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
         && (state.keymap_mode == TuiKeymapMode::Default || state.vim.mode == VimMode::Insert)
     {
-        state.should_quit = true;
+        actions::request_quit(state);
         return true;
     }
 
@@ -268,7 +268,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         return true;
     }
     if ctrl && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
-        if state.inspector.toggle_source_mode() {
+        if input_modes::toggle_inspector_source_with_toast(state) {
             state.right_visible = true;
             state.dual_show_right = true;
             state.compact_pane = CompactPane::Files;
@@ -464,7 +464,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
 
     // `q` in empty composer detaches cleanly.
     if key.code == KeyCode::Char('q') && !ctrl && !alt && state.composer.is_empty() {
-        state.should_quit = true;
+        actions::request_quit(state);
         return true;
     }
 
