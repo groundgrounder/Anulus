@@ -5,6 +5,8 @@ use std::{
     io::{self, Read, Write},
     path::Path,
 };
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 const MAX_UNDO_ENTRIES: usize = 100;
 const MAX_SAVE_CHECK_BYTES: u64 = 2 * 1024 * 1024;
@@ -30,6 +32,7 @@ pub struct SourceEditorState {
     pub cursor_line: usize,
     pub cursor_col: usize,
     pub scroll_y: usize,
+    pub scroll_x: usize,
     pub dirty: bool,
     pub conflict_pending: bool,
     line_ending: &'static str,
@@ -71,6 +74,7 @@ impl SourceEditorState {
             cursor_line,
             cursor_col: 0,
             scroll_y: cursor_line.saturating_sub(4),
+            scroll_x: 0,
             dirty: false,
             conflict_pending: false,
             line_ending,
@@ -110,14 +114,47 @@ impl SourceEditorState {
         self.conflict_pending = false;
     }
 
-    fn byte_index(line: &str, char_col: usize) -> usize {
-        line.char_indices()
-            .nth(char_col)
+    fn byte_index(line: &str, grapheme_col: usize) -> usize {
+        line.grapheme_indices(true)
+            .nth(grapheme_col)
             .map_or(line.len(), |(idx, _)| idx)
     }
 
     fn line_len_chars(line: &str) -> usize {
-        line.chars().count()
+        line.graphemes(true).count()
+    }
+
+    pub fn cursor_display_col(line: &str, grapheme_col: usize) -> usize {
+        let mut col = 0usize;
+        for g in line.graphemes(true).take(grapheme_col) {
+            if g == "\t" {
+                col += 4 - (col % 4);
+            } else {
+                col += UnicodeWidthStr::width(g);
+            }
+        }
+        col
+    }
+
+    pub fn grapheme_col_for_display_col(line: &str, target_col: usize) -> usize {
+        let mut col = 0usize;
+        let mut count = 0usize;
+        for g in line.graphemes(true) {
+            if col >= target_col {
+                return count;
+            }
+            let gw = if g == "\t" {
+                4 - (col % 4)
+            } else {
+                UnicodeWidthStr::width(g)
+            };
+            if col + gw > target_col {
+                return count;
+            }
+            col += gw;
+            count += 1;
+        }
+        count
     }
 
     pub fn insert_char(&mut self, ch: char) {
@@ -129,7 +166,42 @@ impl SourceEditorState {
         let line = &mut self.lines[self.cursor_line];
         let byte = Self::byte_index(line, self.cursor_col);
         line.insert(byte, ch);
-        self.cursor_col += 1;
+        let new_byte = byte + ch.len_utf8();
+        self.cursor_col = Self::line_len_chars(&line[..new_byte]);
+        self.dirty = true;
+    }
+
+    /// Insert a possibly multi-line string (normalizing CRLF/CR to LF) as one undo step.
+    pub fn insert_str(&mut self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        let normalized = value.replace("\r\n", "\n").replace('\r', "\n");
+        let parts: Vec<&str> = normalized.split('\n').collect();
+        self.push_undo();
+        let line = &mut self.lines[self.cursor_line];
+        let byte = Self::byte_index(line, self.cursor_col);
+        let tail = line.split_off(byte);
+        if parts.len() == 1 {
+            line.push_str(parts[0]);
+            let prefix_len = Self::line_len_chars(line);
+            line.push_str(&tail);
+            self.cursor_col = prefix_len;
+        } else {
+            line.push_str(parts[0]);
+            let last_idx = parts.len() - 1;
+            for (offset, middle) in parts[1..last_idx].iter().enumerate() {
+                self.lines
+                    .insert(self.cursor_line + 1 + offset, (*middle).to_owned());
+            }
+            let last_prefix = parts[last_idx];
+            let last_col = Self::line_len_chars(last_prefix);
+            let mut final_line = last_prefix.to_owned();
+            final_line.push_str(&tail);
+            self.cursor_line += last_idx;
+            self.lines.insert(self.cursor_line, final_line);
+            self.cursor_col = last_col;
+        }
         self.dirty = true;
     }
 
@@ -218,17 +290,21 @@ impl SourceEditorState {
 
     pub fn move_up(&mut self) {
         if self.cursor_line > 0 {
+            let target_col =
+                Self::cursor_display_col(&self.lines[self.cursor_line], self.cursor_col);
             self.cursor_line -= 1;
-            let len = Self::line_len_chars(&self.lines[self.cursor_line]);
-            self.cursor_col = self.cursor_col.min(len);
+            self.cursor_col =
+                Self::grapheme_col_for_display_col(&self.lines[self.cursor_line], target_col);
         }
     }
 
     pub fn move_down(&mut self) {
         if self.cursor_line + 1 < self.lines.len() {
+            let target_col =
+                Self::cursor_display_col(&self.lines[self.cursor_line], self.cursor_col);
             self.cursor_line += 1;
-            let len = Self::line_len_chars(&self.lines[self.cursor_line]);
-            self.cursor_col = self.cursor_col.min(len);
+            self.cursor_col =
+                Self::grapheme_col_for_display_col(&self.lines[self.cursor_line], target_col);
         }
     }
 
@@ -241,12 +317,12 @@ impl SourceEditorState {
     }
 
     pub fn move_word_forward(&mut self) {
-        let chars: Vec<char> = self.lines[self.cursor_line].chars().collect();
-        let mut idx = self.cursor_col.min(chars.len());
-        while idx < chars.len() && !chars[idx].is_whitespace() {
+        let graphemes: Vec<&str> = self.lines[self.cursor_line].graphemes(true).collect();
+        let mut idx = self.cursor_col.min(graphemes.len());
+        while idx < graphemes.len() && !graphemes[idx].chars().all(char::is_whitespace) {
             idx += 1;
         }
-        while idx < chars.len() && chars[idx].is_whitespace() {
+        while idx < graphemes.len() && graphemes[idx].chars().all(char::is_whitespace) {
             idx += 1;
         }
         if idx == self.cursor_col && self.cursor_line + 1 < self.lines.len() {
@@ -258,17 +334,17 @@ impl SourceEditorState {
     }
 
     pub fn move_word_backward(&mut self) {
-        let chars: Vec<char> = self.lines[self.cursor_line].chars().collect();
-        let mut idx = self.cursor_col.min(chars.len());
+        let graphemes: Vec<&str> = self.lines[self.cursor_line].graphemes(true).collect();
+        let mut idx = self.cursor_col.min(graphemes.len());
         if idx == 0 && self.cursor_line > 0 {
             self.cursor_line -= 1;
             self.cursor_col = Self::line_len_chars(&self.lines[self.cursor_line]);
             return;
         }
-        while idx > 0 && chars[idx - 1].is_whitespace() {
+        while idx > 0 && graphemes[idx - 1].chars().all(char::is_whitespace) {
             idx -= 1;
         }
-        while idx > 0 && !chars[idx - 1].is_whitespace() {
+        while idx > 0 && !graphemes[idx - 1].chars().all(char::is_whitespace) {
             idx -= 1;
         }
         self.cursor_col = idx;
@@ -312,6 +388,19 @@ impl SourceEditorState {
             self.scroll_y = self.cursor_line;
         } else if self.cursor_line >= self.scroll_y + h {
             self.scroll_y = self.cursor_line + 1 - h;
+        }
+    }
+
+    pub fn ensure_cursor_visible_with_cols(&mut self, viewport_rows: usize, viewport_cols: usize) {
+        self.ensure_cursor_visible(viewport_rows);
+        if viewport_cols == 0 {
+            return;
+        }
+        let cx = Self::cursor_display_col(&self.lines[self.cursor_line], self.cursor_col);
+        if cx < self.scroll_x {
+            self.scroll_x = cx;
+        } else if cx >= self.scroll_x + viewport_cols {
+            self.scroll_x = cx + 1 - viewport_cols;
         }
     }
 

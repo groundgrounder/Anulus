@@ -220,8 +220,8 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         }
     }
 
-    // Ctrl+C single-key layered close / immediate turn stop / clear draft / detach hint.
-    if pure_ctrl && key.code == KeyCode::Char('c') {
+    // Ctrl+C single-key layered close / immediate turn stop / clear draft / detach hint (CapsLock safe).
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('c' | 'C')) {
         return handle_ctrl_c(sync, state);
     }
 
@@ -248,7 +248,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         settings_actions::open_stats(sync, state);
         return true;
     }
-    if ctrl && matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
+    if ctrl && matches!(key.code, KeyCode::Char('o' | 'O' | 'm' | 'M')) {
         actions::open_model_picker(state);
         return true;
     }
@@ -284,18 +284,65 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     }
 
     // Pane visibility toggles and direct focus jumps.
-    if ctrl && matches!(key.code, KeyCode::Char('b') | KeyCode::Char('B')) {
-        state.left_visible = !state.left_visible;
-        if !state.left_visible && state.focus == Focus::Sidebar {
-            state.focus = Focus::Composer;
+    if (ctrl && matches!(key.code, KeyCode::Char('b' | 'B'))) || key.code == KeyCode::F(4) {
+        match Breakpoint::for_width(state.viewport_cols) {
+            Breakpoint::Wide => {
+                state.left_visible = !state.left_visible;
+                if !state.left_visible && state.focus == Focus::Sidebar {
+                    state.focus = Focus::Composer;
+                }
+            }
+            Breakpoint::Dual => {
+                if state.dual_show_right {
+                    state.dual_show_right = false;
+                    state.left_visible = true;
+                } else {
+                    state.left_visible = !state.left_visible;
+                    if !state.left_visible && state.focus == Focus::Sidebar {
+                        state.focus = Focus::Composer;
+                    }
+                }
+            }
+            Breakpoint::Compact => {
+                if state.compact_pane == CompactPane::Workspaces {
+                    state.compact_pane = CompactPane::Session;
+                    state.focus = Focus::Composer;
+                } else {
+                    state.left_visible = true;
+                    state.compact_pane = CompactPane::Workspaces;
+                    state.focus = Focus::Sidebar;
+                }
+            }
         }
         return true;
     }
     if ctrl && key.code == KeyCode::Char('\\') {
-        state.right_visible = !state.right_visible;
-        state.dual_show_right = !state.dual_show_right;
-        if !state.right_visible && state.focus == Focus::Files {
-            state.focus = Focus::Composer;
+        match Breakpoint::for_width(state.viewport_cols) {
+            Breakpoint::Wide => {
+                state.right_visible = !state.right_visible;
+                if !state.right_visible && state.focus == Focus::Files {
+                    state.focus = Focus::Composer;
+                }
+            }
+            Breakpoint::Dual => {
+                let next = !state.dual_show_right;
+                state.dual_show_right = next;
+                if next {
+                    state.right_visible = true;
+                } else if state.focus == Focus::Files {
+                    state.focus = Focus::Composer;
+                }
+            }
+            Breakpoint::Compact => {
+                if state.compact_pane == CompactPane::Files {
+                    state.compact_pane = CompactPane::Session;
+                    state.focus = Focus::Composer;
+                } else {
+                    state.right_visible = true;
+                    state.compact_pane = CompactPane::Files;
+                    state.focus = Focus::Files;
+                }
+            }
         }
         return true;
     }
@@ -377,6 +424,44 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     let in_source_edit = state.focus == Focus::Files
         && state.inspector.tab == InspectorTab::Preview
         && state.inspector.mode == PreviewMode::Source;
+
+    // Vim Normal `:` ex-command entry works across all four panes (including Sidebar/Stream/Files tree).
+    if state.keymap_mode == TuiKeymapMode::Vim
+        && state.vim.mode == VimMode::Normal
+        && !ctrl
+        && !alt
+        && key.code == KeyCode::Char(':')
+    {
+        state.vim.command_input = Some(String::new());
+        return true;
+    }
+
+    // Compact pane switching via plain `1`/`2`/`3` outside text-input focus (safe when WM steals Alt).
+    if Breakpoint::for_width(state.viewport_cols) == Breakpoint::Compact
+        && state.focus != Focus::Composer
+        && !in_source_edit
+        && !ctrl
+        && !alt
+        && !shift
+    {
+        match key.code {
+            KeyCode::Char('1') => {
+                state.left_visible = true;
+                apply_focus(state, Focus::Sidebar);
+                return true;
+            }
+            KeyCode::Char('2') => {
+                apply_focus(state, Focus::Composer);
+                return true;
+            }
+            KeyCode::Char('3') => {
+                state.right_visible = true;
+                apply_focus(state, Focus::Files);
+                return true;
+            }
+            _ => {}
+        }
+    }
     let is_plain_tab = key.code == KeyCode::Tab && !shift && !ctrl && !alt;
     let is_backtab = key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && shift);
 
@@ -447,19 +532,19 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         return true;
     }
 
-    // Vim modal handling inside Composer.
-    if state.keymap_mode == TuiKeymapMode::Vim && state.vim.mode == VimMode::Normal {
-        return input_vim::handle_vim_normal_key(sync, state, key);
-    }
-
-    // Pending approval quick keys & arrows when composer is empty.
+    // Pending approval quick keys & arrows take precedence over Vim Normal when composer is empty.
     if input_prompts::handle_approval_key(sync, state, key) {
         return true;
     }
 
-    // Active multi-question user input prompt takes precedence over the composer.
+    // Active multi-question user input prompt takes precedence over Vim Normal and composer.
     if state.history_preview.is_none() && input_prompts::has_pending_user_input(state) {
         return input_prompts::handle_user_input_key(sync, state, key);
+    }
+
+    // Vim modal handling inside Composer.
+    if state.keymap_mode == TuiKeymapMode::Vim && state.vim.mode == VimMode::Normal {
+        return input_vim::handle_vim_normal_key(sync, state, key);
     }
 
     // `q` in empty composer detaches cleanly.
@@ -490,6 +575,10 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     }
 
     // Composer editing & submission.
+    if ctrl && !alt && matches!(key.code, KeyCode::Char('j' | 'J')) {
+        state.composer.insert_newline();
+        return true;
+    }
     match key.code {
         KeyCode::Enter if shift || alt => {
             state.composer.insert_newline();
@@ -497,6 +586,14 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         }
         KeyCode::Enter => {
             actions::submit_composer(sync, state);
+            true
+        }
+        KeyCode::Up if state.composer.text.contains('\n') => {
+            state.composer.move_up();
+            true
+        }
+        KeyCode::Down if state.composer.text.contains('\n') => {
+            state.composer.move_down();
             true
         }
         KeyCode::Backspace => {
@@ -535,11 +632,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
 }
 
 pub fn handle_paste(state: &mut AppState, raw: &str) -> bool {
-    if state.focus != Focus::Composer || state.is_composer_disabled() {
-        return false;
-    }
-    state.composer.handle_paste(raw);
-    true
+    super::paste::handle_paste(state, raw)
 }
 
 pub fn handle_mouse(

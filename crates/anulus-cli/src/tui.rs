@@ -14,7 +14,7 @@ use std::{
     sync::Arc,
 };
 
-const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--standalone] [--workspace <id>] [--session <id>] [--skills-root <dir>] [--dump-frame <COLS>x<ROWS>]";
+const USAGE: &str = "Usage:\n  anulus tui [config.toml] [--lang <en|zh>] [--theme <name|ansi|path.toml>] [--keymap <default|vim>] [--proto <auto|kitty_unicode|ascii>] [--no-mouse] [--standalone] [--workspace <id>] [--session <id>] [--skills-root <dir>] [--dump-frame <COLS>x<ROWS>]";
 
 const VALUED_OPTIONS: &[&str] = &[
     "--lang",
@@ -26,7 +26,7 @@ const VALUED_OPTIONS: &[&str] = &[
     "--skills-root",
     "--dump-frame",
 ];
-const SWITCH_OPTIONS: &[&str] = &["--standalone"];
+const SWITCH_OPTIONS: &[&str] = &["--no-mouse", "--standalone"];
 
 pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
     let (explicit_config, mut opts) =
@@ -56,6 +56,7 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         .remove("--proto")
         .map(|raw| parse_proto_arg(&raw))
         .transpose()?;
+    let no_mouse = opts.remove("--no-mouse").is_some();
     let standalone_flag = opts.remove("--standalone").is_some();
     let workspace_hint = opts.remove("--workspace");
     let session_hint = opts.remove("--session");
@@ -107,6 +108,8 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         proto: proto_override.unwrap_or(config.tui.graphics_protocol),
         keymap_override,
         config_keymap: config.tui.keymap,
+        mouse_override: no_mouse,
+        mouse_enabled: if no_mouse { false } else { config.tui.mouse },
         workspace_hint,
         session_hint,
     };

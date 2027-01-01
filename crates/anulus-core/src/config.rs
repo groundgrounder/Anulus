@@ -148,6 +148,10 @@ pub enum TuiGraphicsProtocol {
     Ascii,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TuiConfig {
@@ -155,6 +159,8 @@ pub struct TuiConfig {
     pub theme: String,
     pub keymap: TuiKeymapMode,
     pub graphics_protocol: TuiGraphicsProtocol,
+    #[serde(default = "default_true")]
+    pub mouse: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<Vec<String>>,
 }
@@ -166,6 +172,7 @@ impl Default for TuiConfig {
             theme: "catppuccin_mocha".into(),
             keymap: TuiKeymapMode::Default,
             graphics_protocol: TuiGraphicsProtocol::Auto,
+            mouse: true,
             editor: None,
         }
     }
@@ -1122,6 +1129,7 @@ impl Config {
                 table.set("theme", toml_edit::Value::from(tui.theme.as_str()));
                 table.set("keymap", toml_edit::Value::from(keymap));
                 table.set("graphics_protocol", toml_edit::Value::from(proto));
+                table.set("mouse", toml_edit::Value::from(tui.mouse));
                 if let Some(editor) = &tui.editor {
                     let mut array = toml_edit::Array::new();
                     for part in editor {
@@ -2332,6 +2340,7 @@ graphics_protocol = "auto"
             theme: "tokyonight_night".into(),
             keymap: TuiKeymapMode::Vim,
             graphics_protocol: TuiGraphicsProtocol::KittyUnicode,
+            mouse: true,
             editor: None,
         };
         let after_tui = loaded.save_tui_settings(next_tui.clone(), &path).unwrap();

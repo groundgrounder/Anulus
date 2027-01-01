@@ -16,13 +16,7 @@ use crate::{
 use anulus_core::{
     TurnOrigin,
     agent::{ApprovalDisposition, SessionState, TurnStatus},
-    document::{
-        location::{
-            ResolvedLinkTarget, encode_plain_path_for_markdown, find_paths, location,
-            merge_detected_paths, resolve_markdown_link_target,
-        },
-        markdown_parser::{ParsedBlock, RichTextBlock, parse_document},
-    },
+    document::location::{find_paths, location},
 };
 use ratatui_core::{
     buffer::{Buffer, CellDiffOption},
@@ -314,24 +308,16 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
     let focused_target = (state.focus == Focus::Stream)
         .then_some(state.stream_target_idx)
         .flatten();
-    let mut target_cursor = 0usize;
     let mut rows: Vec<StreamRow> = Vec::new();
-    for (turn_idx, block) in transcript.turns.iter().enumerate() {
-        if turn_idx > 0 {
-            rows.push(StreamRow::from_rendered(RenderedLine::empty()));
-        }
-        build_turn_rows(
-            turn_idx,
-            block,
-            content_w,
-            theme,
-            state.lang,
-            &md_ctx,
-            &mut target_cursor,
-            focused_target,
-            &mut rows,
-        );
-    }
+    build_all_rows(
+        transcript,
+        content_w,
+        theme,
+        state.lang,
+        &md_ctx,
+        focused_target,
+        &mut rows,
+    );
 
     let view_h = area.height as usize;
     let total = rows.len();
@@ -381,6 +367,99 @@ fn render_stream_body(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
             hits.push(Rect::new(content_x, ry, content_w as u16, 1), hit.clone());
         }
     }
+}
+
+fn build_all_rows(
+    transcript: &crate::app::state::SessionTranscript,
+    content_w: usize,
+    theme: &Theme,
+    lang: TuiLanguage,
+    md_ctx: &MarkdownContext<'_>,
+    focused_target: Option<usize>,
+    rows: &mut Vec<StreamRow>,
+) {
+    let mut target_cursor = 0usize;
+    for (turn_idx, block) in transcript.turns.iter().enumerate() {
+        if turn_idx > 0 {
+            rows.push(StreamRow::from_rendered(RenderedLine::empty()));
+        }
+        build_turn_rows(
+            turn_idx,
+            block,
+            content_w,
+            theme,
+            lang,
+            md_ctx,
+            &mut target_cursor,
+            focused_target,
+            rows,
+        );
+    }
+}
+
+/// Find rendered row indices matching `query` across messages, thoughts, and tool traces.
+pub(crate) fn stream_match_rows(state: &AppState, query: &str) -> (Vec<usize>, usize, usize) {
+    let Some(transcript) = state.active_transcript() else {
+        return (Vec::new(), 0, 0);
+    };
+    let areas = super::layout::WorkbenchAreas::compute_responsive(
+        Rect::new(
+            0,
+            0,
+            state.viewport_cols.max(20),
+            state.viewport_rows.max(8),
+        ),
+        state.left_visible,
+        state.right_visible,
+        state.dual_show_right,
+        state.compact_pane,
+    );
+    let width = areas
+        .center
+        .map_or(state.viewport_cols.max(20), |r| r.width);
+    let pad_x = if width >= 68 { 3u16 } else { 1u16 };
+    let content_w = width.saturating_sub(pad_x.saturating_mul(2)).clamp(12, 92) as usize;
+    let cwd_owned = state.active_session_cwd();
+    let md_ctx = MarkdownContext {
+        cwd: cwd_owned.as_deref(),
+        home_dir: state.home_dir.as_deref(),
+        protocol: crate::diagram::EffectiveProtocol::Ascii,
+        cell_px: state.cell_px,
+        diagram_cache: None,
+        image_registry: None,
+    };
+    let mut rows = Vec::new();
+    build_all_rows(
+        transcript,
+        content_w,
+        &state.theme,
+        state.lang,
+        &md_ctx,
+        None,
+        &mut rows,
+    );
+    let needle = query.to_lowercase();
+    let matches = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let s: String = r
+                .rendered
+                .segments
+                .iter()
+                .map(|seg| seg.text.as_str())
+                .collect();
+            s.to_lowercase().contains(&needle).then_some(idx)
+        })
+        .collect();
+    let view_h = areas
+        .center
+        .map_or(state.viewport_rows.saturating_sub(6), |r| {
+            r.height
+                .saturating_sub(composer_height(state, r.height) + 1)
+        })
+        .max(1) as usize;
+    (matches, rows.len(), view_h)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -688,99 +767,6 @@ fn build_turn_rows(
             }
         }
     }
-}
-
-fn collect_rich_path_hits(
-    rich: &RichTextBlock,
-    cwd: Option<&Path>,
-    home: &Path,
-    out: &mut Vec<HitAction>,
-) {
-    let mut links = rich.links.clone();
-    let detected = find_paths(&rich.text, cwd);
-    merge_detected_paths(&mut links, detected, encode_plain_path_for_markdown);
-    let char_len = rich.text.chars().count();
-    let mut prev: Option<(usize, PathBuf, Option<usize>)> = None;
-    for link in &links {
-        let start = link.start.min(char_len);
-        let end = link.end.min(char_len);
-        if start >= end {
-            continue;
-        }
-        if let Some(ResolvedLinkTarget::LocalPath(loc)) =
-            resolve_markdown_link_target(&link.destination, cwd, home)
-        {
-            let is_adjacent_dup = prev
-                .as_ref()
-                .is_some_and(|(pe, pp, pl)| *pe == start && *pp == loc.path && *pl == loc.line);
-            if !is_adjacent_dup {
-                out.push(HitAction::OpenPath {
-                    path: loc.path.clone(),
-                    line: loc.line,
-                });
-            }
-            prev = Some((end, loc.path, loc.line));
-        }
-    }
-}
-
-/// Collect interactive targets inside conversation turns in exact visual order.
-pub(crate) fn collect_stream_turn_targets(state: &AppState) -> Vec<HitAction> {
-    let Some(transcript) = state.active_transcript() else {
-        return Vec::new();
-    };
-    let cwd_owned = state.active_session_cwd();
-    let cwd = cwd_owned.as_deref();
-    let home = state.home_dir.as_deref().unwrap_or_else(|| Path::new("."));
-    let path_cwd = cwd.unwrap_or_else(|| Path::new("."));
-    let mut out = Vec::new();
-
-    for (turn_idx, block) in transcript.turns.iter().enumerate() {
-        let TurnBlock::Assistant {
-            thoughts,
-            tools,
-            text: body,
-            ..
-        } = block
-        else {
-            continue;
-        };
-        for t_idx in 0..thoughts.len() {
-            out.push(HitAction::ToggleThought {
-                turn: turn_idx,
-                thought: t_idx,
-            });
-        }
-        for tool in tools {
-            if let Some(output) = &tool.output {
-                for line in output.lines().take(3) {
-                    for cand in find_paths(line, cwd) {
-                        if let Some(loc) = location(&cand.raw, path_cwd, home) {
-                            out.push(HitAction::OpenPath {
-                                path: loc.path,
-                                line: loc.line,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        if !body.is_empty() {
-            let doc = parse_document(body, false);
-            for parsed in &doc.blocks {
-                match parsed {
-                    ParsedBlock::RichText(rich) => {
-                        collect_rich_path_hits(rich, cwd, home, &mut out);
-                    }
-                    ParsedBlock::Callout(callout) => {
-                        collect_rich_path_hits(&callout.body, cwd, home, &mut out);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    out
 }
 
 fn render_welcome(state: &AppState, area: Rect, buf: &mut Buffer) {

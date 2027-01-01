@@ -52,7 +52,7 @@ pub fn render(state: &AppState, buf: &mut Buffer) -> (HitMap, Option<(u16, u16)>
     let right_cursor = areas
         .right
         .and_then(|right| render_inspector(state, right, buf, &mut hits));
-    render_statusline(state, areas.status, buf, &mut hits);
+    let status_cursor = render_statusline(state, areas.status, buf, &mut hits);
 
     if state.overlay.is_some() {
         let mut overlay_hits = HitMap::default();
@@ -61,7 +61,7 @@ pub fn render(state: &AppState, buf: &mut Buffer) -> (HitMap, Option<(u16, u16)>
     }
 
     let cursor = if state.vim.prompt_text().is_some() {
-        center_cursor
+        center_cursor.or(status_cursor)
     } else {
         match state.focus {
             Focus::Files
@@ -89,18 +89,14 @@ fn render_compact_nav(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         (
             crate::app::state::CompactPane::Workspaces,
             Key::WorkspacesTab,
-            " Alt+1",
+            " 1",
         ),
         (
             crate::app::state::CompactPane::Session,
             Key::SessionTab,
-            " Alt+2",
+            " 2",
         ),
-        (
-            crate::app::state::CompactPane::Files,
-            Key::FilesTab,
-            " Alt+3",
-        ),
+        (crate::app::state::CompactPane::Files, Key::FilesTab, " 3"),
     ]
     .into_iter()
     .enumerate()

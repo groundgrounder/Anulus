@@ -15,7 +15,7 @@ pub use super::{
         ApprovalRecord, FieldDraft, HistoryPreview, SessionTranscript, SubmitAttempt, ThoughtBlock,
         ToolBlock, TurnBlock, UserInputFormState,
     },
-    vim::{ExCommand, VimMode, VimState},
+    vim::{CursorShape, ExCommand, VimMode, VimState},
 };
 
 use crate::{
@@ -99,6 +99,8 @@ pub enum SlashCommand {
     Settings,
     Editor,
     History,
+    Copy,
+    Mouse,
     Cancel,
     Withdraw,
     Detach,
@@ -116,6 +118,8 @@ impl SlashCommand {
         Self::Settings,
         Self::Editor,
         Self::History,
+        Self::Copy,
+        Self::Mouse,
         Self::Cancel,
         Self::Withdraw,
         Self::Detach,
@@ -133,6 +137,8 @@ impl SlashCommand {
             Self::Settings => "/settings",
             Self::Editor => "/editor",
             Self::History => "/history",
+            Self::Copy => "/copy",
+            Self::Mouse => "/mouse",
             Self::Cancel => "/cancel",
             Self::Withdraw => "/withdraw",
             Self::Detach => "/detach",
@@ -151,6 +157,8 @@ impl SlashCommand {
             Self::Settings => Key::SlashCmdSettingsDesc,
             Self::Editor => Key::SlashCmdEditorDesc,
             Self::History => Key::SlashCmdHistoryDesc,
+            Self::Copy => Key::SlashCmdCopyDesc,
+            Self::Mouse => Key::SlashCmdMouseDesc,
             Self::Cancel => Key::SlashCmdCancelDesc,
             Self::Withdraw => Key::SlashCmdWithdrawDesc,
             Self::Detach => Key::SlashCmdDetachDesc,
@@ -190,6 +198,8 @@ pub struct AppState {
     pub proto_override: bool,
     pub keymap_mode: TuiKeymapMode,
     pub keymap_override: Option<TuiKeymapMode>,
+    pub mouse_enabled: bool,
+    pub mouse_override: bool,
     pub vim: VimState,
     pub config_dir: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
@@ -216,6 +226,7 @@ pub struct AppState {
     pub cancel_armed_until: Option<Instant>,
     pub dirty_confirm: Option<(DirtyConfirmKind, Instant)>,
     pub viewport_cols: u16,
+    pub viewport_rows: u16,
     pub composer: ComposerState,
     pub picker: Option<PickerState>,
     pub overlay: Option<OverlayState>,
@@ -226,6 +237,7 @@ pub struct AppState {
     pub last_session_workspace: Option<String>,
     pub initial_session_hint: Option<String>,
     pub pending_editor: Option<PendingEditorLaunch>,
+    pub pending_clipboard: Option<String>,
     pub probe_tx: Option<mpsc::Sender<ProbeOutcomeMessage>>,
     pub effective_protocol: EffectiveProtocol,
     pub dump_frame_mode: bool,
@@ -254,6 +266,8 @@ impl AppState {
             proto_override: false,
             keymap_mode: TuiKeymapMode::Default,
             keymap_override: None,
+            mouse_enabled: true,
+            mouse_override: false,
             vim: VimState::for_keymap(TuiKeymapMode::Default),
             config_dir: None,
             config_path: None,
@@ -289,6 +303,7 @@ impl AppState {
             cancel_armed_until: None,
             dirty_confirm: None,
             viewport_cols: 156,
+            viewport_rows: 36,
             composer: ComposerState::default(),
             picker: None,
             overlay: None,
@@ -299,6 +314,7 @@ impl AppState {
             last_session_workspace: None,
             initial_session_hint: session_hint,
             pending_editor: None,
+            pending_clipboard: None,
             probe_tx: None,
             effective_protocol: EffectiveProtocol::Ascii,
             dump_frame_mode: false,
@@ -389,6 +405,42 @@ impl AppState {
             return false;
         };
         session.protocol.state == SessionState::Exited || session.protocol.exit.is_some()
+    }
+
+    /// True when the active focus owns an editable text buffer (Composer or Source editor).
+    pub fn is_editable_focus(&self) -> bool {
+        match self.focus {
+            Focus::Composer => !self.is_composer_disabled(),
+            Focus::Files => {
+                self.inspector.tab == InspectorTab::Preview
+                    && self.inspector.mode == PreviewMode::Source
+                    && self.inspector.editor.is_some()
+            }
+            Focus::Sidebar | Focus::Stream => false,
+        }
+    }
+
+    /// Return the honest terminal cursor shape for the active input context.
+    pub fn effective_cursor_shape(&self) -> CursorShape {
+        let prompt_or_modal_input = matches!(self.overlay, Some(OverlayState::QuickJump(_)))
+            || matches!(
+                &self.overlay,
+                Some(OverlayState::Settings(s)) if s.custom_theme_editor.is_some()
+            )
+            || self.vim.prompt_text().is_some();
+        if prompt_or_modal_input {
+            return CursorShape::Bar;
+        }
+        if self.keymap_mode != TuiKeymapMode::Vim {
+            return CursorShape::Default;
+        }
+        if !self.is_editable_focus() {
+            return CursorShape::Default;
+        }
+        match self.vim.mode {
+            VimMode::Normal => CursorShape::Block,
+            VimMode::Insert => CursorShape::Bar,
+        }
     }
 
     pub fn current_permission_mode(&self) -> ProtocolPermissionMode {

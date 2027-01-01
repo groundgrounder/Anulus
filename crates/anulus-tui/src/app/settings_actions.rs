@@ -276,6 +276,7 @@ pub fn open_settings(sync: &HostSync, state: &mut AppState, tab: SettingsTab) {
                 theme: state.theme_spec.clone(),
                 keymap: state.keymap_mode,
                 graphics_protocol: state.proto,
+                mouse: state.mouse_enabled,
                 editor: None,
             },
             HostDaemonConfig {
@@ -331,6 +332,7 @@ where
             theme: state.theme_spec.clone(),
             keymap: state.keymap_mode,
             graphics_protocol: state.proto,
+            mouse: state.mouse_enabled,
             editor: None,
         },
     };
@@ -662,6 +664,9 @@ pub fn reload_after_config_edit(sync: &HostSync, state: &mut AppState) {
     }
     if !state.proto_override {
         state.proto = loaded.tui.graphics_protocol;
+    }
+    if !state.mouse_override {
+        state.mouse_enabled = loaded.tui.mouse;
     }
     state.keymap_mode = state.keymap_override.unwrap_or(loaded.tui.keymap);
     state.vim.on_keymap_changed(state.keymap_mode);

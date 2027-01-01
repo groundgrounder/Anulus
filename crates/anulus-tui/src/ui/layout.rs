@@ -13,7 +13,8 @@ use ratatui_core::{
     style::{Color, Style},
 };
 use std::path::PathBuf;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 pub const THREE_PANE_MIN_COLS: u16 = 132;
 pub const TWO_PANE_MIN_COLS: u16 = 92;
@@ -335,6 +336,7 @@ pub fn fill_rect(buf: &mut Buffer, rect: Rect, bg: Color, fg: Color) {
 }
 
 /// Draw a single-line styled span starting at `(x, y)` without exceeding `max_x`.
+/// Expands `\t` to 4-column tab stops and preserves full grapheme clusters.
 /// Returns the next column index after the written text.
 pub fn put_text(buf: &mut Buffer, x: u16, y: u16, max_x: u16, text: &str, style: Style) -> u16 {
     if y >= buf.area.bottom() || x >= max_x || x >= buf.area.right() {
@@ -342,30 +344,46 @@ pub fn put_text(buf: &mut Buffer, x: u16, y: u16, max_x: u16, text: &str, style:
     }
     let limit = max_x.min(buf.area.right());
     let mut cx = x;
-    for ch in text.chars() {
-        if ch == '\n' || ch == '\r' {
+    let mut tab_col = 0usize;
+    for g in text.graphemes(true) {
+        if g == "\n" || g == "\r" || g == "\r\n" {
             break;
         }
-        let w = ch.width().unwrap_or(0) as u16;
+        if g == "\t" {
+            let spaces = 4 - (tab_col % 4);
+            for _ in 0..spaces {
+                if cx >= limit {
+                    return cx;
+                }
+                let cell = &mut buf[(cx, y)];
+                cell.set_symbol(" ");
+                cell.set_style(style);
+                cell.set_diff_option(CellDiffOption::None);
+                cx = cx.saturating_add(1);
+                tab_col += 1;
+            }
+            continue;
+        }
+        let w = UnicodeWidthStr::width(g);
         if w == 0 {
             continue;
         }
-        if cx.saturating_add(w) > limit {
+        let cell_w = w.min(2) as u16;
+        if cx.saturating_add(cell_w) > limit {
             break;
         }
-        let mut encoded = [0u8; 4];
-        let sym = ch.encode_utf8(&mut encoded);
         let cell = &mut buf[(cx, y)];
-        cell.set_symbol(sym);
+        cell.set_symbol(g);
         cell.set_style(style);
         cell.set_diff_option(CellDiffOption::None);
-        if w == 2 && cx + 1 < limit {
+        if cell_w == 2 && cx + 1 < limit {
             let tail = &mut buf[(cx + 1, y)];
             tail.set_symbol("");
             tail.set_style(style);
             tail.set_diff_option(CellDiffOption::Skip);
         }
-        cx = cx.saturating_add(w);
+        cx = cx.saturating_add(cell_w);
+        tab_col += cell_w as usize;
     }
     cx
 }
@@ -385,9 +403,72 @@ pub fn put_rule(buf: &mut Buffer, x: u16, y: u16, width: u16, fg: Color, bg: Col
     }
 }
 
-/// Compute display column width of a string.
+/// Compute display column width of a string, expanding `\t` on 4-column tab stops.
 pub fn display_width(text: &str) -> usize {
-    UnicodeWidthStr::width(text)
+    if !text.contains('\t') {
+        return UnicodeWidthStr::width(text);
+    }
+    let mut col = 0usize;
+    for g in text.graphemes(true) {
+        if g == "\t" {
+            col += 4 - (col % 4);
+        } else {
+            col += UnicodeWidthStr::width(g);
+        }
+    }
+    col
+}
+
+/// Slice a single line horizontally starting at display column `scroll_x` for up to `max_cols`.
+/// Expands `\t` to 4-column tab stops before slicing and never splits grapheme clusters.
+pub fn slice_from_display_col(line: &str, scroll_x: usize, max_cols: usize) -> String {
+    if max_cols == 0 {
+        return String::new();
+    }
+    let end_col = scroll_x.saturating_add(max_cols);
+    let mut col = 0usize;
+    let mut out = String::new();
+    for g in line.graphemes(true) {
+        if g == "\n" || g == "\r" || g == "\r\n" {
+            break;
+        }
+        if g == "\t" {
+            let spaces = 4 - (col % 4);
+            for _ in 0..spaces {
+                if col >= scroll_x && col < end_col {
+                    out.push(' ');
+                }
+                col += 1;
+                if col >= end_col {
+                    return out;
+                }
+            }
+            continue;
+        }
+        let gw = UnicodeWidthStr::width(g);
+        if gw == 0 {
+            continue;
+        }
+        let next_col = col + gw;
+        if next_col <= scroll_x {
+            col = next_col;
+            continue;
+        }
+        if col < scroll_x {
+            // Wide glyph straddles the left viewport edge: emit a pad space.
+            if next_col <= end_col {
+                out.push(' ');
+            }
+            col = next_col;
+            continue;
+        }
+        if next_col > end_col {
+            break;
+        }
+        out.push_str(g);
+        col = next_col;
+    }
+    out
 }
 
 /// Truncate `text` to fit within `max_cols`, appending `…` when trimmed.
@@ -401,12 +482,23 @@ pub fn truncate_width(text: &str, max_cols: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
     let budget = max_cols.saturating_sub(1);
-    for ch in text.chars() {
-        let w = ch.width().unwrap_or(0);
+    for g in text.graphemes(true) {
+        if g == "\t" {
+            let spaces = 4 - (used % 4);
+            if used + spaces > budget {
+                break;
+            }
+            for _ in 0..spaces {
+                out.push(' ');
+            }
+            used += spaces;
+            continue;
+        }
+        let w = UnicodeWidthStr::width(g);
         if used + w > budget {
             break;
         }
-        out.push(ch);
+        out.push_str(g);
         used += w;
     }
     out.push('…');
@@ -424,13 +516,25 @@ pub fn wrap_text(text: &str, max_cols: usize) -> Vec<String> {
         }
         let mut current = String::new();
         let mut used = 0usize;
-        for ch in raw.chars() {
-            let cw = ch.width().unwrap_or(0);
+        for g in raw.graphemes(true) {
+            if g == "\t" {
+                let spaces = 4 - (used % 4);
+                if used + spaces > width && !current.is_empty() {
+                    lines.push(std::mem::take(&mut current));
+                    used = 0;
+                }
+                for _ in 0..spaces.min(width) {
+                    current.push(' ');
+                }
+                used += spaces.min(width);
+                continue;
+            }
+            let cw = UnicodeWidthStr::width(g);
             if used + cw > width && !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
                 used = 0;
             }
-            current.push(ch);
+            current.push_str(g);
             used += cw;
         }
         lines.push(current);

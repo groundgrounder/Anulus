@@ -119,6 +119,14 @@ pub fn execute_slash_line(sync: &mut HostSync, state: &mut AppState, line: &str)
             sync.refresh_history(state);
             true
         }
+        "/copy" => {
+            copy_active_message(state);
+            true
+        }
+        "/mouse" => {
+            toggle_mouse(state);
+            true
+        }
         "/cancel" => {
             cancel_turn(sync, state);
             true
@@ -159,6 +167,8 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
             state.compact_pane = CompactPane::Workspaces;
             sync.refresh_history(state);
         }
+        SlashCommand::Copy => copy_active_message(state),
+        SlashCommand::Mouse => toggle_mouse(state),
         SlashCommand::Cancel => cancel_turn(sync, state),
         SlashCommand::Withdraw => withdraw_latest_queued_turn(sync, state),
         SlashCommand::Detach => {
@@ -166,6 +176,31 @@ pub fn run_slash_command(sync: &mut HostSync, state: &mut AppState, cmd: SlashCo
         }
         SlashCommand::Help => state.set_toast(text(state.lang, Key::HelpToast), false),
     }
+}
+
+pub fn copy_active_message(state: &mut AppState) {
+    let Some(body) = super::input_rails::extract_copy_text(state) else {
+        state.set_toast(text(state.lang, Key::StatusCopyEmpty), false);
+        return;
+    };
+    let key = if body.len() > crate::tty::clipboard::MAX_OSC52_BYTES {
+        Key::StatusCopiedTruncated
+    } else {
+        Key::StatusCopied
+    };
+    state.pending_clipboard = Some(body);
+    state.set_toast(text(state.lang, key), false);
+}
+
+pub fn toggle_mouse(state: &mut AppState) {
+    state.mouse_enabled = !state.mouse_enabled;
+    state.mouse_override = true;
+    let key = if state.mouse_enabled {
+        Key::StatusMouseEnabled
+    } else {
+        Key::StatusMouseDisabled
+    };
+    state.set_toast(text(state.lang, key), false);
 }
 
 pub fn request_quit(state: &mut AppState) {

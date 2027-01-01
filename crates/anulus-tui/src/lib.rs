@@ -28,6 +28,8 @@ pub struct TuiLaunchOptions {
     pub proto_override: bool,
     pub keymap_override: Option<TuiKeymapMode>,
     pub config_keymap: TuiKeymapMode,
+    pub mouse_override: bool,
+    pub mouse_enabled: bool,
     pub workspace_hint: Option<String>,
     pub session_hint: Option<String>,
 }

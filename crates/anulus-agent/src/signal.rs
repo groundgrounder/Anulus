@@ -10,8 +10,8 @@ mod imp {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::sync::{Mutex, MutexGuard};
 
     const SIGNALS: [libc::c_int; 3] = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
     static TERMINATION_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -25,12 +25,11 @@ mod imp {
     /// Restores previous signal dispositions when dropped.
     pub struct TerminationSignalGuard {
         previous: Vec<(libc::c_int, libc::sigaction)>,
-        _lock: MutexGuard<'static, ()>,
     }
 
     impl TerminationSignalGuard {
         pub fn install() -> io::Result<Self> {
-            let lock = INSTALL_LOCK
+            let _lock = INSTALL_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             TERMINATION_SIGNAL.store(0, Ordering::SeqCst);
@@ -46,6 +45,22 @@ mod imp {
             for signal in SIGNALS {
                 // SAFETY: zeroed sigaction receives the previous disposition.
                 let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+                // SAFETY: querying current disposition with a null new action is safe.
+                if signal == libc::SIGHUP {
+                    if unsafe { libc::sigaction(signal, std::ptr::null(), &mut old) } != 0 {
+                        let error = io::Error::last_os_error();
+                        for (installed, old_action) in previous.into_iter().rev() {
+                            // SAFETY: restoring previously saved valid sigaction.
+                            unsafe {
+                                libc::sigaction(installed, &old_action, std::ptr::null_mut());
+                            }
+                        }
+                        return Err(error);
+                    }
+                    if old.sa_sigaction == libc::SIG_IGN {
+                        continue;
+                    }
+                }
                 // SAFETY: handle_termination_signal only performs a lock-free atomic store.
                 if unsafe { libc::sigaction(signal, &action, &mut old) } != 0 {
                     let error = io::Error::last_os_error();
@@ -59,10 +74,7 @@ mod imp {
                 }
                 previous.push((signal, old));
             }
-            Ok(Self {
-                previous,
-                _lock: lock,
-            })
+            Ok(Self { previous })
         }
 
         pub fn triggered(&self) -> bool {
@@ -73,10 +85,46 @@ mod imp {
             let signal = TERMINATION_SIGNAL.load(Ordering::Acquire);
             (signal != 0).then_some(signal)
         }
+
+        /// Return the pending termination signal observed by the installed handler, if any.
+        pub fn pending() -> Option<i32> {
+            let signal = TERMINATION_SIGNAL.load(Ordering::Acquire);
+            (signal != 0).then_some(signal)
+        }
+
+        /// Wait up to `timeout_ms` for `stdin` readability while detecting hangup/EOF directly.
+        /// Returns `Ok(Some(true))` when readable, `Ok(Some(false))` on timeout/`EINTR`,
+        /// and `Ok(None)` when `stdin` reports `POLLHUP`, `POLLERR`, or `POLLNVAL`.
+        pub fn wait_stdin_ready(timeout_ms: i32) -> io::Result<Option<bool>> {
+            let mut pfd = libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: pfd points to a valid single initialized pollfd struct.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    return Ok(Some(false));
+                }
+                return Err(err);
+            }
+            if rc == 0 {
+                return Ok(Some(false));
+            }
+            if (pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                return Ok(None);
+            }
+            Ok(Some((pfd.revents & libc::POLLIN) != 0))
+        }
     }
 
     impl Drop for TerminationSignalGuard {
         fn drop(&mut self) {
+            let _lock = INSTALL_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             for (signal, old_action) in self.previous.drain(..).rev() {
                 // SAFETY: restoring previously saved valid sigaction.
                 unsafe {
@@ -231,6 +279,14 @@ mod imp {
 
         pub fn signal(&self) -> Option<i32> {
             None
+        }
+
+        pub fn pending() -> Option<i32> {
+            None
+        }
+
+        pub fn wait_stdin_ready(_timeout_ms: i32) -> io::Result<Option<bool>> {
+            Ok(Some(true))
         }
     }
 

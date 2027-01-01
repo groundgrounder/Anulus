@@ -1,13 +1,16 @@
 //! Frameless `❯` composer, live plan/queue strips, upward inline pickers, and flat statusline.
 
 use super::{
-    layout::{HitAction, HitMap, display_width, fill_rect, put_rule, put_text, truncate_width},
+    layout::{
+        Breakpoint, HitAction, HitMap, display_width, fill_rect, put_rule, put_text,
+        slice_from_display_col, truncate_width,
+    },
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
     app::{
         input_rails::count_stream_turn_targets,
-        state::{AppState, Focus, NewSessionStep, PickerState, SlashCommand, VimMode},
+        state::{AppState, CompactPane, Focus, NewSessionStep, PickerState, SlashCommand, VimMode},
     },
     i18n::{Key, fmt1, role_badge, text},
 };
@@ -294,16 +297,37 @@ pub fn render_composer(
                 }
             } else {
                 let lines: Vec<&str> = state.composer.text.split('\n').collect();
-                let input_rows = meta_y.saturating_sub(y) as usize;
-                let start_idx = lines.len().saturating_sub(input_rows);
-                for (offset, line) in lines[start_idx..].iter().enumerate() {
+                let input_rows = meta_y.saturating_sub(y).max(1) as usize;
+                let before =
+                    &state.composer.text[..state.composer.cursor.min(state.composer.text.len())];
+                let line_idx = before.matches('\n').count();
+                let col_str = before.rsplit('\n').next().unwrap_or("");
+                let cursor_col_w = display_width(col_str);
+                let mut start_idx = lines.len().saturating_sub(input_rows);
+                if line_idx < start_idx {
+                    start_idx = line_idx;
+                } else if line_idx >= start_idx + input_rows {
+                    start_idx = line_idx + 1 - input_rows;
+                }
+                let scroll_x = if inner_w > 0 && cursor_col_w >= inner_w {
+                    cursor_col_w + 1 - inner_w
+                } else {
+                    0
+                };
+                for (offset, line) in lines[start_idx..].iter().take(input_rows).enumerate() {
                     let ry = y + offset as u16;
+                    let line_scroll_x = if start_idx + offset == line_idx {
+                        scroll_x
+                    } else {
+                        0
+                    };
+                    let visible = slice_from_display_col(line, line_scroll_x, inner_w);
                     put_text(
                         buf,
                         area.left() + 4,
                         ry,
                         max_x,
-                        &truncate_width(line, inner_w),
+                        &visible,
                         Style::default().fg(theme.fg).bg(theme.base),
                     );
                 }
@@ -314,17 +338,11 @@ pub fn render_composer(
                         .active_transcript()
                         .is_none_or(|t| t.pending_user_inputs.is_empty())
                 {
-                    let before = &state.composer.text
-                        [..state.composer.cursor.min(state.composer.text.len())];
-                    let line_idx = before.matches('\n').count();
-                    let col_str = before.rsplit('\n').next().unwrap_or("");
-                    if line_idx >= start_idx && (line_idx - start_idx) < input_rows {
-                        let cy = y + (line_idx - start_idx) as u16;
-                        let cx = (area.left() + 4)
-                            .saturating_add(display_width(col_str) as u16)
-                            .min(max_x);
-                        cursor_pos = Some((cx, cy));
-                    }
+                    let cy = y + line_idx.saturating_sub(start_idx) as u16;
+                    let cx = (area.left() + 4)
+                        .saturating_add(cursor_col_w.saturating_sub(scroll_x) as u16)
+                        .min(max_x);
+                    cursor_pos = Some((cx, cy));
                 }
             }
         }
@@ -576,21 +594,56 @@ fn render_picker(
 }
 
 /// Render the flat single-row `crust` statusline with interactive overlay shortcuts.
-pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitMap) {
+/// Returns a cursor position when showing an active Vim prompt line in Compact non-session panes.
+pub fn render_statusline(
+    state: &AppState,
+    area: Rect,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) -> Option<(u16, u16)> {
     let theme = &state.theme;
     if area.height == 0 {
-        return;
+        return None;
     }
     fill_rect(buf, area, theme.crust, theme.muted);
     let y = area.top();
     let max_x = area.right().saturating_sub(1);
     let mut cx = area.left().saturating_add(1);
 
-    // Vim modal indicator when Vim keymap is enabled
+    // Compact mode without center pane renders active Vim `:`/`/` prompt directly on statusline.
+    if Breakpoint::for_width(buf.area.width) == Breakpoint::Compact
+        && state.compact_pane != CompactPane::Session
+        && let Some(vim_prompt) = state.vim.prompt_text()
+    {
+        let budget = max_x.saturating_sub(cx) as usize;
+        let prompt_w = display_width(&vim_prompt);
+        let scroll_x = if budget > 0 && prompt_w >= budget {
+            prompt_w + 1 - budget
+        } else {
+            0
+        };
+        let visible = slice_from_display_col(&vim_prompt, scroll_x, budget);
+        let end = put_text(
+            buf,
+            cx,
+            y,
+            max_x,
+            &visible,
+            Style::default()
+                .fg(theme.accent)
+                .bg(theme.crust)
+                .add_modifier(Modifier::BOLD),
+        );
+        return Some((end.min(max_x), y));
+    }
+
+    // Vim modal indicator when Vim keymap is enabled (never mislabels non-editable panes as INSERT).
     if state.keymap_mode == TuiKeymapMode::Vim {
-        let (mode_key, mode_fg, mode_bg) = match state.vim.mode {
-            VimMode::Normal => (Key::VimNormalLabel, theme.accent_on_fill, theme.accent),
-            VimMode::Insert => (Key::VimInsertLabel, theme.accent_on_fill, theme.ok),
+        let show_insert = state.vim.mode == VimMode::Insert && state.is_editable_focus();
+        let (mode_key, mode_fg, mode_bg) = if show_insert {
+            (Key::VimInsertLabel, theme.accent_on_fill, theme.ok)
+        } else {
+            (Key::VimNormalLabel, theme.accent_on_fill, theme.accent)
         };
         let badge = format!(" {} ", text(state.lang, mode_key));
         cx = put_text(
@@ -760,4 +813,5 @@ pub fn render_statusline(state: &AppState, area: Rect, buf: &mut Buffer, hits: &
             );
         }
     }
+    None
 }

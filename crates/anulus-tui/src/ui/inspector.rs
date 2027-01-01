@@ -1,7 +1,8 @@
 //! Right-side frameless inspector rail: directory tree, syntax reader, and lightweight editor.
 
 use super::layout::{
-    HitAction, HitMap, display_width, fill_rect, put_rule, put_text, truncate_width,
+    HitAction, HitMap, display_width, fill_rect, put_rule, put_text, slice_from_display_col,
+    truncate_width,
 };
 use crate::{
     app::state::{AppState, Focus, InspectorTab, PreviewMode},
@@ -578,17 +579,23 @@ fn render_source_editor(
     }
 
     let body_rows = bottom.saturating_sub(y) as usize;
-    let mut scroll = editor.scroll_y;
-    if editor.cursor_line < scroll {
-        scroll = editor.cursor_line;
-    } else if body_rows > 0 && editor.cursor_line >= scroll + body_rows {
-        scroll = editor.cursor_line + 1 - body_rows;
-    }
+    let prefix_w = 6u16; // leading margin (1) + "{:>4} " (5)
+    let rem = max_x.saturating_sub(area.left().saturating_add(prefix_w)) as usize;
+    let mut view_editor = editor.clone();
+    view_editor.ensure_cursor_visible_with_cols(body_rows, rem);
+    let scroll_y = view_editor.scroll_y;
+    let scroll_x = view_editor.scroll_x;
 
     let mut cursor_pos = None;
-    for (offset, line) in editor.lines.iter().skip(scroll).take(body_rows).enumerate() {
+    for (offset, line) in editor
+        .lines
+        .iter()
+        .skip(scroll_y)
+        .take(body_rows)
+        .enumerate()
+    {
         let ry = y + offset as u16;
-        let idx = scroll + offset;
+        let idx = scroll_y + offset;
         let is_cur = idx == editor.cursor_line;
         let bg = if is_cur { theme.surface } else { theme.mantle };
         fill_rect(buf, Rect::new(area.left(), ry, area.width, 1), bg, theme.fg);
@@ -603,18 +610,24 @@ fn render_source_editor(
                 .fg(if is_cur { theme.accent } else { theme.muted })
                 .bg(bg),
         );
-        let rem = max_x.saturating_sub(pe) as usize;
+        let row_rem = max_x.saturating_sub(pe) as usize;
+        let visible = slice_from_display_col(line, scroll_x, row_rem);
         put_text(
             buf,
             pe,
             ry,
             max_x,
-            &truncate_width(line, rem),
+            &visible,
             Style::default().fg(theme.fg).bg(bg),
         );
         if is_cur && state.focus == Focus::Files {
-            let before: String = line.chars().take(editor.cursor_col).collect();
-            let cx = pe.saturating_add(display_width(&before) as u16).min(max_x);
+            let col_w = crate::app::editor_state::SourceEditorState::cursor_display_col(
+                line,
+                editor.cursor_col,
+            );
+            let cx = pe
+                .saturating_add(col_w.saturating_sub(scroll_x) as u16)
+                .min(max_x);
             cursor_pos = Some((cx, ry));
         }
     }

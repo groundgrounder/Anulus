@@ -37,6 +37,7 @@ pub struct VimState {
     pub command_input: Option<String>,
     pub search_input: Option<String>,
     pub last_search: Option<String>,
+    pub last_stream_match_row: Option<usize>,
 }
 
 impl VimState {

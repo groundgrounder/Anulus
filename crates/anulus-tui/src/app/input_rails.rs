@@ -2,12 +2,23 @@
 
 use super::{
     actions, settings_actions,
-    state::{AppState, CompactPane, Focus, LeftTab},
+    state::{AppState, CompactPane, Focus, LeftTab, TurnBlock},
     sync::HostSync,
 };
-use crate::ui::{layout::HitAction, stream::collect_stream_turn_targets};
-use anulus_core::{Role, SessionHistoryEntry, agent::SessionState};
+use crate::ui::layout::HitAction;
+use anulus_core::{
+    Role, SessionHistoryEntry,
+    agent::SessionState,
+    document::{
+        location::{
+            ResolvedLinkTarget, encode_plain_path_for_markdown, find_paths, location,
+            merge_detected_paths, resolve_markdown_link_target,
+        },
+        markdown_parser::{ParsedBlock, RichTextBlock, parse_document},
+    },
+};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub enum SidebarItem {
@@ -261,6 +272,98 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
     true
 }
 
+fn collect_rich_path_hits(
+    rich: &RichTextBlock,
+    cwd: Option<&Path>,
+    home: &Path,
+    out: &mut Vec<HitAction>,
+) {
+    let mut links = rich.links.clone();
+    let detected = find_paths(&rich.text, cwd);
+    merge_detected_paths(&mut links, detected, encode_plain_path_for_markdown);
+    let char_len = rich.text.chars().count();
+    let mut prev: Option<(usize, PathBuf, Option<usize>)> = None;
+    for link in &links {
+        let start = link.start.min(char_len);
+        let end = link.end.min(char_len);
+        if start >= end {
+            continue;
+        }
+        if let Some(ResolvedLinkTarget::LocalPath(loc)) =
+            resolve_markdown_link_target(&link.destination, cwd, home)
+        {
+            let is_adjacent_dup = prev
+                .as_ref()
+                .is_some_and(|(pe, pp, pl)| *pe == start && *pp == loc.path && *pl == loc.line);
+            if !is_adjacent_dup {
+                out.push(HitAction::OpenPath {
+                    path: loc.path.clone(),
+                    line: loc.line,
+                });
+            }
+            prev = Some((end, loc.path, loc.line));
+        }
+    }
+}
+
+fn collect_stream_turn_targets(state: &AppState) -> Vec<HitAction> {
+    let Some(transcript) = state.active_transcript() else {
+        return Vec::new();
+    };
+    let cwd_owned = state.active_session_cwd();
+    let cwd = cwd_owned.as_deref();
+    let home = state.home_dir.as_deref().unwrap_or_else(|| Path::new("."));
+    let path_cwd = cwd.unwrap_or_else(|| Path::new("."));
+    let mut out = Vec::new();
+
+    for (turn_idx, block) in transcript.turns.iter().enumerate() {
+        let TurnBlock::Assistant {
+            thoughts,
+            tools,
+            text: body,
+            ..
+        } = block
+        else {
+            continue;
+        };
+        for t_idx in 0..thoughts.len() {
+            out.push(HitAction::ToggleThought {
+                turn: turn_idx,
+                thought: t_idx,
+            });
+        }
+        for tool in tools {
+            if let Some(output) = &tool.output {
+                for line in output.lines().take(3) {
+                    for cand in find_paths(line, cwd) {
+                        if let Some(loc) = location(&cand.raw, path_cwd, home) {
+                            out.push(HitAction::OpenPath {
+                                path: loc.path,
+                                line: loc.line,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if !body.is_empty() {
+            let doc = parse_document(body, false);
+            for parsed in &doc.blocks {
+                match parsed {
+                    ParsedBlock::RichText(rich) => {
+                        collect_rich_path_hits(rich, cwd, home, &mut out);
+                    }
+                    ParsedBlock::Callout(callout) => {
+                        collect_rich_path_hits(&callout.body, cwd, home, &mut out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Count interactive targets rendered inside conversation turns (before queued turn strips).
 pub fn count_stream_turn_targets(state: &AppState) -> usize {
     collect_stream_turn_targets(state).len()
@@ -277,6 +380,49 @@ pub fn collect_stream_targets(state: &AppState) -> Vec<HitAction> {
         }
     }
     targets
+}
+
+/// Extract the focused stream target text or latest assistant reply for clipboard copy.
+pub(crate) fn extract_copy_text(state: &AppState) -> Option<String> {
+    let transcript = state.active_transcript()?;
+    if state.focus == Focus::Stream
+        && let Some(idx) = state.stream_target_idx
+        && let Some(target) = collect_stream_targets(state).get(idx)
+    {
+        match target {
+            HitAction::ToggleThought { turn, thought } => {
+                if let Some(TurnBlock::Assistant { thoughts, .. }) = transcript.turns.get(*turn)
+                    && let Some(block) = thoughts.get(*thought)
+                    && !block.text.is_empty()
+                {
+                    return Some(block.text.clone());
+                }
+            }
+            HitAction::WithdrawQueued(id) => {
+                if let Some(queued) = transcript.queued_turns.iter().find(|q| q.id == *id)
+                    && !queued.text.is_empty()
+                {
+                    return Some(queued.text.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    for turn in transcript.turns.iter().rev() {
+        if let TurnBlock::Assistant { text, .. } = turn
+            && !text.is_empty()
+        {
+            return Some(text.clone());
+        }
+    }
+    for turn in transcript.turns.iter().rev() {
+        if let TurnBlock::User { text, .. } = turn
+            && !text.is_empty()
+        {
+            return Some(text.clone());
+        }
+    }
+    None
 }
 
 pub(crate) fn handle_stream_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> bool {
@@ -328,6 +474,9 @@ pub(crate) fn handle_stream_key(sync: &mut HostSync, state: &mut AppState, key: 
                     None => len - 1,
                 });
             }
+        }
+        KeyCode::Char('y') => {
+            actions::copy_active_message(state);
         }
         KeyCode::Enter | KeyCode::Char(' ') => {
             let targets = collect_stream_targets(state);

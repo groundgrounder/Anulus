@@ -11,6 +11,7 @@ pub mod input_rails;
 mod input_vim;
 mod inspector_state;
 pub mod overlays;
+pub mod paste;
 pub mod settings_actions;
 pub mod state;
 pub mod sync;
@@ -25,7 +26,7 @@ use crate::{
     tty::{FrameWriter, TerminalGuard, TerminalMode, render_buffer_plain},
     ui,
 };
-use anulus_core::AnulusHost;
+use anulus_core::{AnulusHost, agent::TerminationSignalGuard};
 use crossterm::event::{self, Event as TermEvent};
 use ratatui_core::{buffer::Buffer, layout::Rect};
 use std::{
@@ -74,6 +75,8 @@ enum LoopMessage {
     Term(TermEvent),
     HostWake,
     ProbeDone(settings_actions::ProbeOutcomeMessage),
+    Terminate,
+    InputClosed,
 }
 
 fn build_initial_state(
@@ -99,6 +102,8 @@ fn build_initial_state(
     app_state.proto_override = options.proto_override;
     app_state.keymap_mode = keymap;
     app_state.keymap_override = options.keymap_override;
+    app_state.mouse_enabled = options.mouse_enabled;
+    app_state.mouse_override = options.mouse_override;
     app_state.vim = vim::VimState::for_keymap(keymap);
     app_state.config_dir = options.config_dir.clone();
     app_state.config_path = options.config_path.clone();
@@ -124,22 +129,131 @@ fn spawn_input_reader(
     let handle = thread::Builder::new()
         .name("anulus-tui-input".into())
         .spawn(move || {
+            let mut last_size = crossterm::terminal::size().ok();
+            let poll_wait = if cfg!(unix) {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(50)
+            };
             while !reader_flag.load(Ordering::Acquire) {
-                match event::poll(Duration::from_millis(50)) {
-                    Ok(true) => match event::read() {
-                        Ok(ev) => {
-                            if tx.send(LoopMessage::Term(ev)).is_err() {
-                                break;
+                if TerminationSignalGuard::pending().is_some() {
+                    let _ = tx.send(LoopMessage::Terminate);
+                    break;
+                }
+                let ready = match TerminationSignalGuard::wait_stdin_ready(50) {
+                    Ok(Some(ready)) => ready,
+                    Ok(None) => {
+                        if !reader_flag.load(Ordering::Acquire) {
+                            let _ = tx.send(LoopMessage::InputClosed);
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if !reader_flag.load(Ordering::Acquire) {
+                            let _ = tx.send(LoopMessage::InputClosed);
+                        }
+                        break;
+                    }
+                };
+                if TerminationSignalGuard::pending().is_some() {
+                    let _ = tx.send(LoopMessage::Terminate);
+                    break;
+                }
+                let current_size = crossterm::terminal::size().ok();
+                if current_size != last_size {
+                    last_size = current_size;
+                    if let Some((w, h)) = current_size
+                        && tx.send(LoopMessage::Term(TermEvent::Resize(w, h))).is_err()
+                    {
+                        break;
+                    }
+                }
+                if !ready {
+                    continue;
+                }
+                loop {
+                    if reader_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if matches!(TerminationSignalGuard::wait_stdin_ready(0), Ok(None)) {
+                        if !reader_flag.load(Ordering::Acquire) {
+                            let _ = tx.send(LoopMessage::InputClosed);
+                        }
+                        return;
+                    }
+                    match event::poll(poll_wait) {
+                        Ok(true) => match event::read() {
+                            Ok(ev) => {
+                                if tx.send(LoopMessage::Term(ev)).is_err() {
+                                    return;
+                                }
+                            }
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                if TerminationSignalGuard::pending().is_some() {
+                                    let _ = tx.send(LoopMessage::Terminate);
+                                    return;
+                                }
+                            }
+                            Err(_) => {
+                                if !reader_flag.load(Ordering::Acquire) {
+                                    let _ = tx.send(LoopMessage::InputClosed);
+                                }
+                                return;
+                            }
+                        },
+                        Ok(false) => break,
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                            if TerminationSignalGuard::pending().is_some() {
+                                let _ = tx.send(LoopMessage::Terminate);
+                                return;
                             }
                         }
-                        Err(_) => break,
-                    },
-                    Ok(false) => {}
-                    Err(_) => break,
+                        Err(_) => {
+                            if !reader_flag.load(Ordering::Acquire) {
+                                let _ = tx.send(LoopMessage::InputClosed);
+                            }
+                            return;
+                        }
+                    }
                 }
             }
         })?;
     Ok((stop_reader, handle))
+}
+
+struct LoopThreadsGuard {
+    stop_reader: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
+    probe_stop: Arc<AtomicBool>,
+    probe_fwd: Option<JoinHandle<()>>,
+}
+
+impl LoopThreadsGuard {
+    fn stop_reader(&mut self) {
+        self.stop_reader.store(true, Ordering::Release);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn replace_reader(&mut self, stop_reader: Arc<AtomicBool>, reader: JoinHandle<()>) {
+        self.stop_reader();
+        self.stop_reader = stop_reader;
+        self.reader = Some(reader);
+    }
+}
+
+impl Drop for LoopThreadsGuard {
+    fn drop(&mut self) {
+        self.stop_reader.store(true, Ordering::Release);
+        self.probe_stop.store(true, Ordering::Release);
+        if let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.probe_fwd.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn clear_terminal_images(app_state: &state::AppState) {
@@ -149,6 +263,7 @@ fn clear_terminal_images(app_state: &state::AppState) {
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(CLEAR_ALL_IMAGES_SEQ);
         let _ = stdout.flush();
+        crate::tty::mark_images_emitted(false);
     }
 }
 
@@ -179,12 +294,14 @@ pub fn dump_frame(
 /// Run the interactive terminal workbench until the user detaches (`q` / `Ctrl+D` / `/detach` / `:q`).
 pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io::Result<()> {
     let mode = TerminalMode::from_env();
-    let mut guard = TerminalGuard::enter(mode.dumb)?;
+    let kitty_kb = !mode.dumb && crate::tty::supports_kitty_keyboard();
+    let mut guard = TerminalGuard::enter_with_options(mode.dumb, options.mouse_enabled, kitty_kb)?;
+    let mut signals_guard = Some(TerminationSignalGuard::install()?);
     let stdout = io::stdout();
     let mut writer = FrameWriter::new(stdout.lock(), mode);
 
     let (tx, rx) = mpsc::channel::<LoopMessage>();
-    let (mut stop_reader, mut reader) = spawn_input_reader(tx.clone())?;
+    let (stop_reader, reader) = spawn_input_reader(tx.clone())?;
 
     let (probe_tx, probe_rx) = mpsc::channel::<settings_actions::ProbeOutcomeMessage>();
     let probe_fwd_tx = tx.clone();
@@ -204,7 +321,21 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
             }
-        })?;
+        });
+    let probe_fwd = match probe_fwd {
+        Ok(handle) => handle,
+        Err(err) => {
+            stop_reader.store(true, Ordering::Release);
+            let _ = reader.join();
+            return Err(err);
+        }
+    };
+    let mut threads = LoopThreadsGuard {
+        stop_reader,
+        reader: Some(reader),
+        probe_stop,
+        probe_fwd: Some(probe_fwd),
+    };
 
     let wake_tx = tx.clone();
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -218,16 +349,41 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
 
     let (mut cols, mut rows) = crossterm::terminal::size().unwrap_or((120, 36));
     app_state.viewport_cols = cols;
+    app_state.viewport_rows = rows;
     let mut hits = ui::layout::HitMap::default();
     let mut dirty = true;
+    let mut input_closed = false;
 
     loop {
+        if signals_guard
+            .as_ref()
+            .is_some_and(TerminationSignalGuard::triggered)
+        {
+            break;
+        }
         if app_state.expire_toast() {
             dirty = true;
         }
+        if let Some(payload) = app_state.pending_clipboard.take() {
+            match crate::tty::clipboard::copy_to_clipboard(&payload, mode.dumb) {
+                Ok(true) => {
+                    app_state.set_toast(text(app_state.lang, Key::StatusCopiedTruncated), false);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    app_state.set_toast(
+                        fmt1(app_state.lang, Key::StatusActionFailed, &err.to_string()),
+                        false,
+                    );
+                }
+            }
+            dirty = true;
+        }
+        if guard.is_mouse_enabled() != app_state.mouse_enabled {
+            let _ = guard.set_mouse_enabled(app_state.mouse_enabled);
+        }
         if let Some(launch) = app_state.pending_editor.take() {
-            stop_reader.store(true, Ordering::Release);
-            let _ = reader.join();
+            threads.stop_reader();
             let tui_editor = app_state
                 .config_path
                 .as_deref()
@@ -240,9 +396,11 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
             {
                 let before_snapshot = read_file_snapshot(&launch.path);
                 clear_terminal_images(&app_state);
+                drop(signals_guard.take());
                 guard.suspend_for_child()?;
                 let status = external_editor::run_external_editor(&spec, &launch.path, launch.line);
                 guard.resume_after_child()?;
+                signals_guard = Some(TerminationSignalGuard::install()?);
                 if let Ok(mut reg) = app_state.image_registry.lock() {
                     reg.clear();
                 }
@@ -251,6 +409,7 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                     cols = w;
                     rows = h;
                     app_state.viewport_cols = w;
+                    app_state.viewport_rows = h;
                 }
                 app_state.cell_px = cell_pixel_size();
                 let after_snapshot = read_file_snapshot(&launch.path);
@@ -305,8 +464,7 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                 process_pending_editor_missing(&mut app_state, &mut stdout);
             }
             let (next_stop, next_reader) = spawn_input_reader(tx.clone())?;
-            stop_reader = next_stop;
-            reader = next_reader;
+            threads.replace_reader(next_stop, next_reader);
             dirty = true;
         }
         if dirty {
@@ -314,15 +472,18 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
             let mut buffer = Buffer::empty(Rect::new(0, 0, cols.max(20), rows.max(8)));
             let (next_hits, cursor) = ui::render(&app_state, &mut buffer);
             hits = next_hits;
-            let pending_apc = app_state
+            let (pending_apc, emitted) = app_state
                 .image_registry
                 .lock()
-                .map(|mut reg| reg.take_pending_apc())
+                .map(|mut reg| (reg.take_pending_apc(), reg.has_emitted()))
                 .unwrap_or_default();
+            if emitted {
+                crate::tty::mark_images_emitted(true);
+            }
             let cursor_shape = if mode.dumb {
                 None
             } else {
-                Some(app_state.vim.cursor_shape(app_state.keymap_mode))
+                Some(app_state.effective_cursor_shape())
             };
             writer.present_with_graphics(&buffer, cursor, &pending_apc, cursor_shape)?;
             dirty = false;
@@ -331,6 +492,11 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
             break;
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(LoopMessage::Terminate) => break,
+            Ok(LoopMessage::InputClosed) => {
+                input_closed = true;
+                break;
+            }
             Ok(LoopMessage::Term(TermEvent::Key(key))) => {
                 if input::handle_key(&mut host_sync, &mut app_state, key) {
                     dirty = true;
@@ -350,6 +516,7 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                 cols = w;
                 rows = h;
                 app_state.viewport_cols = w;
+                app_state.viewport_rows = h;
                 app_state.cell_px = cell_pixel_size();
                 dirty = true;
             }
@@ -367,13 +534,15 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
         }
     }
 
-    stop_reader.store(true, Ordering::Release);
-    probe_stop.store(true, Ordering::Release);
     drop(app_state.probe_tx.take());
-    let _ = reader.join();
-    let _ = probe_fwd.join();
+    drop(threads);
     clear_terminal_images(&app_state);
-    guard.restore()?;
+    drop(signals_guard.take());
+    if input_closed {
+        let _ = guard.restore();
+    } else {
+        guard.restore()?;
+    }
     Ok(())
 }
 

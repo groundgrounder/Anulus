@@ -1,5 +1,9 @@
 //! Multi-line UTF-8 composer buffer and burst paste folding state.
 
+use crate::ui::layout::display_width;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PastedBlock {
     pub id: u64,
@@ -72,7 +76,7 @@ impl ComposerState {
             return;
         }
         self.push_undo();
-        let prev = prev_char_boundary(&self.text, self.cursor);
+        let prev = prev_grapheme_boundary(&self.text, self.cursor);
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
     }
@@ -82,7 +86,7 @@ impl ComposerState {
             return;
         }
         self.push_undo();
-        let next = next_char_boundary(&self.text, self.cursor);
+        let next = next_grapheme_boundary(&self.text, self.cursor);
         self.text.drain(self.cursor..next);
     }
 
@@ -102,11 +106,11 @@ impl ComposerState {
     }
 
     pub fn move_left(&mut self) {
-        self.cursor = prev_char_boundary(&self.text, self.cursor);
+        self.cursor = prev_grapheme_boundary(&self.text, self.cursor);
     }
 
     pub fn move_right(&mut self) {
-        self.cursor = next_char_boundary(&self.text, self.cursor);
+        self.cursor = next_grapheme_boundary(&self.text, self.cursor);
     }
 
     pub fn move_up(&mut self) {
@@ -115,14 +119,11 @@ impl ComposerState {
         if line_start == 0 {
             return;
         }
-        let col_chars = self.text[line_start..cur].chars().count();
+        let target_col = display_width(&self.text[line_start..cur]);
         let prev_end = line_start - 1;
         let prev_start = self.text[..prev_end].rfind('\n').map_or(0, |p| p + 1);
-        self.cursor = prev_start
-            + self.text[prev_start..prev_end]
-                .char_indices()
-                .nth(col_chars)
-                .map_or(prev_end - prev_start, |(off, _)| off);
+        self.cursor =
+            prev_start + byte_offset_for_display_col(&self.text[prev_start..prev_end], target_col);
     }
 
     pub fn move_down(&mut self) {
@@ -131,16 +132,13 @@ impl ComposerState {
         let Some(rel_nl) = self.text[cur..].find('\n') else {
             return;
         };
-        let col_chars = self.text[line_start..cur].chars().count();
+        let target_col = display_width(&self.text[line_start..cur]);
         let next_start = cur + rel_nl + 1;
         let next_end = self.text[next_start..]
             .find('\n')
             .map_or(self.text.len(), |off| next_start + off);
-        self.cursor = next_start
-            + self.text[next_start..next_end]
-                .char_indices()
-                .nth(col_chars)
-                .map_or(next_end - next_start, |(off, _)| off);
+        self.cursor =
+            next_start + byte_offset_for_display_col(&self.text[next_start..next_end], target_col);
     }
 
     pub fn move_word_forward(&mut self) {
@@ -230,6 +228,41 @@ impl ComposerState {
         self.cursor = 0;
         parts.join("\n")
     }
+}
+
+pub fn prev_grapheme_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    s[..clamped]
+        .grapheme_indices(true)
+        .next_back()
+        .map_or(0, |(pos, _)| pos)
+}
+
+pub fn next_grapheme_boundary(s: &str, idx: usize) -> usize {
+    let clamped = idx.min(s.len());
+    s[clamped..]
+        .graphemes(true)
+        .next()
+        .map_or(clamped, |g| clamped + g.len())
+}
+
+fn byte_offset_for_display_col(line: &str, target_col: usize) -> usize {
+    let mut col = 0usize;
+    for (idx, g) in line.grapheme_indices(true) {
+        if col >= target_col {
+            return idx;
+        }
+        let gw = if g == "\t" {
+            4 - (col % 4)
+        } else {
+            UnicodeWidthStr::width(g)
+        };
+        if col + gw > target_col {
+            return idx;
+        }
+        col += gw;
+    }
+    line.len()
 }
 
 pub fn prev_char_boundary(s: &str, idx: usize) -> usize {

@@ -46,7 +46,11 @@ pub fn handle_vim_prompt_key(sync: &mut HostSync, state: &mut AppState, key: Key
             }
             KeyCode::Enter => {
                 if !query.is_empty() {
+                    let reset_match = state.vim.last_search.as_deref() != Some(query.as_str());
                     state.vim.last_search = Some(query.clone());
+                    if reset_match {
+                        state.vim.last_stream_match_row = None;
+                    }
                     run_search(state, &query, true);
                 }
             }
@@ -111,10 +115,29 @@ pub fn handle_vim_normal_key(_sync: &mut HostSync, state: &mut AppState, key: Ke
         && state.inspector.editor.is_some();
 
     if ctrl {
+        let view_rows = state.viewport_rows.saturating_sub(6).max(1) as usize;
         match key.code {
             KeyCode::Char('d') | KeyCode::Char('D') => {
                 if shift {
                     actions::request_quit(state);
+                    return true;
+                }
+                if editing_source {
+                    if let Some(ed) = &mut state.inspector.editor {
+                        let target_col = super::editor_state::SourceEditorState::cursor_display_col(
+                            &ed.lines[ed.cursor_line],
+                            ed.cursor_col,
+                        );
+                        let max_line = ed.lines.len().saturating_sub(1);
+                        ed.cursor_line = ed.cursor_line.saturating_add(12).min(max_line);
+                        ed.cursor_col =
+                            super::editor_state::SourceEditorState::grapheme_col_for_display_col(
+                                &ed.lines[ed.cursor_line],
+                                target_col,
+                            );
+                        ed.scroll_y = ed.scroll_y.saturating_add(12).min(max_line);
+                        ed.ensure_cursor_visible(view_rows);
+                    }
                     return true;
                 }
                 if state.focus == Focus::Files && state.inspector.tab == InspectorTab::Preview {
@@ -133,11 +156,34 @@ pub fn handle_vim_normal_key(_sync: &mut HostSync, state: &mut AppState, key: Ke
                 return true;
             }
             KeyCode::Char('u') | KeyCode::Char('U') => {
-                if state.focus == Focus::Files && state.inspector.tab == InspectorTab::Preview {
+                if editing_source {
+                    if let Some(ed) = &mut state.inspector.editor {
+                        let target_col = super::editor_state::SourceEditorState::cursor_display_col(
+                            &ed.lines[ed.cursor_line],
+                            ed.cursor_col,
+                        );
+                        ed.cursor_line = ed.cursor_line.saturating_sub(12);
+                        ed.cursor_col =
+                            super::editor_state::SourceEditorState::grapheme_col_for_display_col(
+                                &ed.lines[ed.cursor_line],
+                                target_col,
+                            );
+                        ed.scroll_y = ed.scroll_y.saturating_sub(12);
+                        ed.ensure_cursor_visible(view_rows);
+                    }
+                } else if state.focus == Focus::Files
+                    && state.inspector.tab == InspectorTab::Preview
+                {
                     state.inspector.preview_scroll =
                         state.inspector.preview_scroll.saturating_sub(12);
                 } else if let Some(tr) = state.active_transcript_mut() {
                     tr.scroll_from_bottom = tr.scroll_from_bottom.saturating_add(12);
+                }
+                return true;
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') if editing_source => {
+                if let Some(ed) = &mut state.inspector.editor {
+                    ed.redo();
                 }
                 return true;
             }
@@ -488,20 +534,47 @@ fn run_search(state: &mut AppState, query: &str, forward: bool) {
         }
         return;
     }
-    let needle = query.to_ascii_lowercase();
-    let Some(tr) = state.active_transcript_mut() else {
-        return;
-    };
-    let found = tr.turns.iter().any(|turn| match turn {
-        TurnBlock::User { text, .. } => text.to_ascii_lowercase().contains(&needle),
-        TurnBlock::Assistant { text, .. } => text.to_ascii_lowercase().contains(&needle),
-        TurnBlock::Notice { text, .. } => text.to_ascii_lowercase().contains(&needle),
-    });
-    if !found {
+    let needle = query.to_lowercase();
+    if let Some(tr) = state.active_transcript_mut() {
+        for turn in &mut tr.turns {
+            if let TurnBlock::Assistant { thoughts, .. } = turn {
+                for thought in thoughts {
+                    if !thought.expanded && thought.text.to_lowercase().contains(&needle) {
+                        thought.expanded = true;
+                    }
+                }
+            }
+        }
+    }
+    let (matches, total, view_h) = crate::ui::stream::stream_match_rows(state, query);
+    if matches.is_empty() {
+        state.vim.last_stream_match_row = None;
         state.set_toast(text(state.lang, Key::StatusSearchNotFound), false);
-    } else if forward {
-        tr.scroll_from_bottom = tr.scroll_from_bottom.saturating_add(4);
-    } else {
-        tr.scroll_from_bottom = tr.scroll_from_bottom.saturating_sub(4);
+        return;
+    }
+    let chosen_row = match state.vim.last_stream_match_row {
+        Some(prev) if forward => matches
+            .iter()
+            .copied()
+            .find(|&row| row > prev)
+            .unwrap_or(matches[0]),
+        Some(prev) => matches
+            .iter()
+            .rev()
+            .copied()
+            .find(|&row| row < prev)
+            .unwrap_or(matches[matches.len() - 1]),
+        None if forward => matches[0],
+        None => matches[matches.len() - 1],
+    };
+    state.vim.last_stream_match_row = Some(chosen_row);
+    let max_scroll = total.saturating_sub(view_h);
+    let target_end = chosen_row
+        .saturating_add(view_h / 2)
+        .saturating_add(1)
+        .min(total);
+    let scroll = total.saturating_sub(target_end).min(max_scroll);
+    if let Some(tr) = state.active_transcript_mut() {
+        tr.scroll_from_bottom = scroll;
     }
 }
