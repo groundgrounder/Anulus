@@ -10,6 +10,10 @@ use anulus_core::{
         SubagentInfo as AgentSubagentInfo, ThoughtLevelOption, TurnStatus, TurnUsage, UsageScope,
         UserInputAnswer, UserInputDisposition, UserInputFieldKind, UserInputRequest,
     },
+    daemon::{
+        HostHello, PairedClientInfo as CorePairedClientInfo, PairingBundle, RemoteDirEntry,
+        RemoteDirListing, RemoteEntryKind, RemoteFileContent,
+    },
     engines::Observability,
     guardrails::WorkspaceLock,
     ledger::{DerivedTaskState, TaskStatus},
@@ -829,6 +833,165 @@ impl From<anulus_core::Usage> for LedgerUsageInfo {
             reasoning_tokens: value.reasoning_tokens,
             cost_usd: value.cost_usd,
             cost_estimated: value.cost_estimated,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct HostHelloInfo {
+    pub protocol_version: u32,
+    pub app_version: String,
+    pub host_id: String,
+    pub os: String,
+    pub arch: String,
+    pub capabilities: Vec<String>,
+    pub workspaces: Vec<String>,
+    pub repos: Vec<String>,
+}
+
+impl From<HostHello> for HostHelloInfo {
+    fn from(value: HostHello) -> Self {
+        Self {
+            protocol_version: value.protocol_version,
+            app_version: value.app_version,
+            host_id: value.host_id,
+            os: value.os,
+            arch: value.arch,
+            capabilities: value.capabilities,
+            workspaces: value.workspaces,
+            repos: value.repos,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PeerEntryInfo {
+    pub peer_id: String,
+    pub transport: String,
+    pub target: String,
+}
+
+mapped_enum!(
+    RemoteEntryKindInfo,
+    RemoteEntryKind,
+    File,
+    Directory,
+    Symlink,
+    Other
+);
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteDirEntryInfo {
+    pub name: String,
+    pub rel_path: String,
+    pub kind: RemoteEntryKindInfo,
+    pub size_bytes: u64,
+    pub read_only: bool,
+}
+
+impl From<RemoteDirEntry> for RemoteDirEntryInfo {
+    fn from(value: RemoteDirEntry) -> Self {
+        Self {
+            name: value.name,
+            rel_path: value.rel_path,
+            kind: value.kind.into(),
+            size_bytes: value.size_bytes,
+            read_only: value.read_only,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteDirListingInfo {
+    pub session_id: String,
+    pub rel_path: String,
+    pub entries: Vec<RemoteDirEntryInfo>,
+    pub truncated: bool,
+}
+
+impl From<RemoteDirListing> for RemoteDirListingInfo {
+    fn from(value: RemoteDirListing) -> Self {
+        Self {
+            session_id: value.session_id,
+            rel_path: value.rel_path,
+            entries: value.entries.into_iter().map(Into::into).collect(),
+            truncated: value.truncated,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct RemoteFileContentInfo {
+    pub session_id: String,
+    pub rel_path: String,
+    pub content: Option<String>,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub total_bytes: u64,
+}
+
+impl RemoteFileContentInfo {
+    pub(crate) fn from_core(value: RemoteFileContent, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            session_id: value.session_id,
+            rel_path: value.rel_path,
+            content: value.content.map(|text| filter.text(text)),
+            is_binary: value.is_binary,
+            truncated: value.truncated,
+            total_bytes: value.total_bytes,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
+pub struct PairingBundleInfo {
+    pub host_id: String,
+    pub address: String,
+    pub cert_fingerprint: String,
+    pub client_id: String,
+    pub token: String,
+}
+
+impl std::fmt::Debug for PairingBundleInfo {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairingBundleInfo")
+            .field("host_id", &self.host_id)
+            .field("address", &self.address)
+            .field("cert_fingerprint", &self.cert_fingerprint)
+            .field("client_id", &self.client_id)
+            .field("token", &"[redacted]")
+            .finish()
+    }
+}
+
+impl From<PairingBundle> for PairingBundleInfo {
+    fn from(value: PairingBundle) -> Self {
+        Self {
+            host_id: value.host_id,
+            address: value.listen,
+            cert_fingerprint: value.cert_sha256,
+            client_id: value.client_id,
+            token: value.token,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PairedClientInfo {
+    pub client_id: String,
+    pub label: String,
+    pub created_at: String,
+    pub revoked: bool,
+}
+
+impl From<CorePairedClientInfo> for PairedClientInfo {
+    fn from(value: CorePairedClientInfo) -> Self {
+        Self {
+            client_id: value.client_id,
+            label: value.label,
+            created_at: value.created_at,
+            revoked: value.revoked,
         }
     }
 }

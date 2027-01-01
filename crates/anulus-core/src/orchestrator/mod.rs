@@ -1175,6 +1175,21 @@ impl AnulusHost {
         self.remote.is_some()
     }
 
+    /// Returns `true` when attached to a remote SSH/TLS peer daemon rather than a local host or
+    /// local shared daemon socket.
+    pub fn is_remote_peer(&self) -> bool {
+        self.remote
+            .as_deref()
+            .is_some_and(crate::daemon::DaemonClient::is_remote_peer)
+    }
+
+    /// Returns the configured peer ID when attached to a remote peer daemon.
+    pub fn remote_peer_id(&self) -> Option<&str> {
+        self.remote
+            .as_deref()
+            .and_then(crate::daemon::DaemonClient::remote_peer_id)
+    }
+
     /// Gracefully stop the connected shared daemon process (or request shutdown for a local host).
     pub fn shutdown_shared_daemon(&self) -> Result<()> {
         if let Some(remote) = &self.remote {

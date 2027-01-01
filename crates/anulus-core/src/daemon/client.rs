@@ -82,6 +82,7 @@ struct ActiveLease {
 /// Transparent client handle connected to a local or remote shared host daemon.
 pub struct DaemonClient {
     transport: DaemonTransport,
+    peer_id: Option<String>,
     daemon_pid: u32,
     client_id: String,
     pub(super) home_dir: PathBuf,
@@ -299,6 +300,7 @@ impl DaemonClient {
         };
         let client = Arc::new(Self {
             transport,
+            peer_id: None,
             daemon_pid: endpoint.pid,
             client_id,
             home_dir,
@@ -333,7 +335,12 @@ impl DaemonClient {
         data_dir: Option<&Path>,
     ) -> Result<Arc<Self>, HostError> {
         let transport = DaemonTransport::from_peer(peer_id, config, data_dir)?;
-        Self::connect_transport(transport, config.home_dir().to_path_buf(), false)
+        Self::connect_transport(
+            transport,
+            config.home_dir().to_path_buf(),
+            false,
+            Some(peer_id.to_owned()),
+        )
     }
 
     /// Attach to a configured remote peer with a live lease and verified `Hello` handshake.
@@ -343,7 +350,12 @@ impl DaemonClient {
         data_dir: Option<&Path>,
     ) -> Result<Arc<Self>, HostError> {
         let transport = DaemonTransport::from_peer(peer_id, config, data_dir)?;
-        Self::connect_transport(transport, config.home_dir().to_path_buf(), true)
+        Self::connect_transport(
+            transport,
+            config.home_dir().to_path_buf(),
+            true,
+            Some(peer_id.to_owned()),
+        )
     }
 
     /// Attach directly via an explicit `DaemonTransport` (for tests or custom bridge wrappers).
@@ -352,13 +364,14 @@ impl DaemonClient {
         home_dir: PathBuf,
         with_lease: bool,
     ) -> Result<Arc<Self>, HostError> {
-        Self::connect_transport(transport, home_dir, with_lease)
+        Self::connect_transport(transport, home_dir, with_lease, None)
     }
 
     fn connect_transport(
         transport: DaemonTransport,
         home_dir: PathBuf,
         with_lease: bool,
+        peer_id: Option<String>,
     ) -> Result<Arc<Self>, HostError> {
         let client_id = random_hex::<16>().map_err(HostError::operation)?;
         let lease = if with_lease {
@@ -368,6 +381,7 @@ impl DaemonClient {
         };
         let client = Arc::new(Self {
             transport,
+            peer_id,
             daemon_pid: 0,
             client_id,
             home_dir,
@@ -389,6 +403,17 @@ impl DaemonClient {
 
     pub fn daemon_pid(&self) -> u32 {
         self.daemon_pid
+    }
+
+    /// Returns `true` when attached to a remote peer over SSH bridge or TLS rather than a local
+    /// shared daemon socket.
+    pub fn is_remote_peer(&self) -> bool {
+        self.peer_id.is_some()
+    }
+
+    /// Returns the configured peer ID when attached to a remote peer host.
+    pub fn remote_peer_id(&self) -> Option<&str> {
+        self.peer_id.as_deref()
     }
 
     pub fn bus_address(&self) -> String {

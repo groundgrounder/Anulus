@@ -1,18 +1,20 @@
 use crate::{
     AnulusFfiError, CapabilitiesInfo, EngineCatalogEntryInfo, EngineConfigEntryInfo, EventKindInfo,
-    HostOverviewInfo, HostOverviewUpdateInfo, ObservabilityInfo, PermissionModeInfo,
-    ProfileConfigEntryInfo, ProtocolKindInfo, ProtocolSessionOverviewInfo, ReplayedEntryInfo,
+    HostHelloInfo, HostOverviewInfo, HostOverviewUpdateInfo, ObservabilityInfo, PairedClientInfo,
+    PairingBundleInfo, PeerEntryInfo, PermissionModeInfo, ProfileConfigEntryInfo, ProtocolKindInfo,
+    ProtocolSessionOverviewInfo, RemoteDirListingInfo, RemoteFileContentInfo, ReplayedEntryInfo,
     RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo,
     SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo,
     UserInputAnswerInput, UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version,
     settings::load_config,
 };
 use anulus_core::{
-    AnulusHost, StackCandidate, StatsReport,
+    AnulusHost, PeerTransport, StackCandidate, StatsReport,
     agent::{
         Adapter, ApprovalDecision, ApprovalId, EngineSessionId, UserInputId, UserInputResponse,
     },
     config::proxy::ProxyOverride,
+    daemon::{list_paired_clients, pair_client, revoke_paired_client},
     orchestrator::{HostError, HostOptions, RuntimeOutputFilter, SessionRequest},
     routing::{ProfileDescriptions, Profiles},
     stats::{export_csv, export_json, export_markdown},
@@ -113,6 +115,8 @@ struct OpenHost {
     host: AnulusHost,
     config_path: PathBuf,
     home_dir: PathBuf,
+    data_dir: Option<PathBuf>,
+    host_id: String,
     filter: Arc<RuntimeOutputFilter>,
 }
 
@@ -197,9 +201,10 @@ impl AnulusHostHandle {
             .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
         let home_dir = PathBuf::from(home_dir);
         let config = load_config(&config_path, &home_dir)?;
-        let mut options = HostOptions::new(host_id, mcp_program.into(), skills_root.into());
-        if let Some(data_dir) = data_dir {
-            options = options.with_data_dir(data_dir.into());
+        let data_dir_path = data_dir.map(PathBuf::from);
+        let mut options = HostOptions::new(host_id.clone(), mcp_program.into(), skills_root.into());
+        if let Some(dir) = &data_dir_path {
+            options = options.with_data_dir(dir.clone());
         }
         if let Some(path) = path_env {
             options = options.with_path_env(path.into());
@@ -216,6 +221,8 @@ impl AnulusHostHandle {
                 host,
                 config_path,
                 home_dir,
+                data_dir: data_dir_path,
+                host_id,
                 filter,
             }))),
             streams: Mutex::new(Vec::new()),
@@ -236,9 +243,10 @@ impl AnulusHostHandle {
             .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
         let home_dir = PathBuf::from(home_dir);
         let config = load_config(&config_path, &home_dir)?;
-        let mut options = HostOptions::new(host_id, mcp_program.into(), skills_root.into());
-        if let Some(data_dir) = data_dir {
-            options = options.with_data_dir(data_dir.into());
+        let data_dir_path = data_dir.map(PathBuf::from);
+        let mut options = HostOptions::new(host_id.clone(), mcp_program.into(), skills_root.into());
+        if let Some(dir) = &data_dir_path {
+            options = options.with_data_dir(dir.clone());
         }
         if let Some(path) = path_env {
             options = options.with_path_env(path.into());
@@ -257,6 +265,44 @@ impl AnulusHostHandle {
                 host,
                 config_path,
                 home_dir,
+                data_dir: data_dir_path,
+                host_id,
+                filter,
+            }))),
+            streams: Mutex::new(Vec::new()),
+        }))
+    }
+
+    #[uniffi::constructor]
+    pub fn open_peer(
+        config_path: String,
+        home_dir: String,
+        peer_id: String,
+        data_dir: Option<String>,
+    ) -> Result<Arc<Self>, AnulusFfiError> {
+        let config_path = std::path::absolute(config_path)
+            .map_err(|_| AnulusFfiError::invalid("invalid config_path"))?;
+        let home_dir = PathBuf::from(home_dir);
+        let config = load_config(&config_path, &home_dir)?;
+        let data_dir_path = data_dir.map(PathBuf::from);
+        let host_id = config.effective_host_id("remote").to_owned();
+        let host = AnulusHost::attach_peer(&peer_id, &config, data_dir_path.as_deref()).map_err(
+            |error| match error {
+                HostError::Invalid(message) => AnulusFfiError::invalid(message),
+                HostError::Operation(message) => AnulusFfiError::operation(message),
+                HostError::Guardrail(_) => {
+                    AnulusFfiError::operation("could not connect to the remote peer")
+                }
+            },
+        )?;
+        let filter = host.runtime_output_filter();
+        Ok(Arc::new(Self {
+            inner: RwLock::new(Some(Arc::new(OpenHost {
+                host,
+                config_path,
+                home_dir,
+                data_dir: data_dir_path,
+                host_id,
                 filter,
             }))),
             streams: Mutex::new(Vec::new()),
@@ -265,6 +311,125 @@ impl AnulusHostHandle {
 
     pub fn is_shared_daemon(&self) -> bool {
         self.with_host(|host| Ok(host.is_remote())).unwrap_or(false)
+    }
+
+    pub fn is_remote_peer(&self) -> bool {
+        self.with_host(|host| Ok(host.is_remote_peer()))
+            .unwrap_or(false)
+    }
+
+    pub fn remote_peer_id(&self) -> Option<String> {
+        self.with_open(|open| Ok(open.host.remote_peer_id().map(str::to_owned)))
+            .ok()
+            .flatten()
+    }
+
+    pub fn host_hello(&self) -> Result<HostHelloInfo, AnulusFfiError> {
+        self.with_host(|host| host.hello()).map(Into::into)
+    }
+
+    pub fn configured_peers(&self) -> Vec<PeerEntryInfo> {
+        let Ok(open) = self.open_handle() else {
+            return Vec::new();
+        };
+        let Ok(config) = load_config(&open.config_path, &open.home_dir) else {
+            return Vec::new();
+        };
+        config
+            .peers
+            .into_iter()
+            .map(|(peer_id, peer)| {
+                let (transport, target) = match peer.transport {
+                    PeerTransport::Ssh => ("ssh", peer.ssh_target.unwrap_or_default()),
+                    PeerTransport::Tls => ("tls", peer.address.unwrap_or_default()),
+                };
+                PeerEntryInfo {
+                    peer_id,
+                    transport: transport.to_owned(),
+                    target,
+                }
+            })
+            .collect()
+    }
+
+    pub fn list_session_dir(
+        &self,
+        session_id: String,
+        rel_path: String,
+        max_entries: u32,
+    ) -> Result<RemoteDirListingInfo, AnulusFfiError> {
+        self.with_host(|host| host.list_session_dir(&session_id, &rel_path, max_entries as usize))
+            .map(Into::into)
+    }
+
+    pub fn read_session_file(
+        &self,
+        session_id: String,
+        rel_path: String,
+        max_bytes: u64,
+    ) -> Result<RemoteFileContentInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            let limit = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+            open.host
+                .read_session_file(&session_id, &rel_path, limit)
+                .map(|content| RemoteFileContentInfo::from_core(content, &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
+    pub fn pair_remote_client(&self, label: String) -> Result<PairingBundleInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            if open.host.is_remote_peer() {
+                return Err(AnulusFfiError::invalid(
+                    "client pairing is only available on the local host",
+                ));
+            }
+            let data_dir = open.data_dir.as_deref().ok_or_else(|| {
+                AnulusFfiError::invalid("data_dir is required for client pairing")
+            })?;
+            let config = load_config(&open.config_path, &open.home_dir)?;
+            let bundle = pair_client(&open.config_path, &config, data_dir, &open.host_id, &label)
+                .map_err(|error| match error.kind() {
+                std::io::ErrorKind::InvalidInput => AnulusFfiError::invalid(error.to_string()),
+                _ => AnulusFfiError::operation(error.to_string()),
+            })?;
+            Ok(bundle.into())
+        })
+    }
+
+    pub fn list_paired_clients(&self) -> Result<Vec<PairedClientInfo>, AnulusFfiError> {
+        self.with_open(|open| {
+            if open.host.is_remote_peer() {
+                return Err(AnulusFfiError::invalid(
+                    "paired client listing is only available on the local host",
+                ));
+            }
+            let data_dir = open.data_dir.as_deref().ok_or_else(|| {
+                AnulusFfiError::invalid("data_dir is required for paired client listing")
+            })?;
+            let clients = list_paired_clients(data_dir)
+                .map_err(|error| AnulusFfiError::operation(error.to_string()))?;
+            Ok(clients.into_iter().map(Into::into).collect())
+        })
+    }
+
+    pub fn revoke_paired_client(&self, client_id: String) -> Result<bool, AnulusFfiError> {
+        self.with_open(|open| {
+            if open.host.is_remote_peer() {
+                return Err(AnulusFfiError::invalid(
+                    "paired client revocation is only available on the local host",
+                ));
+            }
+            let data_dir = open.data_dir.as_deref().ok_or_else(|| {
+                AnulusFfiError::invalid("data_dir is required for paired client revocation")
+            })?;
+            let trimmed = client_id.trim();
+            if trimmed.is_empty() {
+                return Err(AnulusFfiError::invalid("client_id must be non-empty"));
+            }
+            revoke_paired_client(data_dir, trimmed)
+                .map_err(|error| AnulusFfiError::operation(error.to_string()))
+        })
     }
 
     pub fn shutdown_shared_daemon(&self) -> Result<(), AnulusFfiError> {

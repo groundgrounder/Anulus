@@ -2426,3 +2426,238 @@ fn open_shared_detaches_without_killing_and_supports_explicit_shutdown() {
     server.join().unwrap();
     assert!(!query_status(&config_path, &data_dir).unwrap().running);
 }
+
+#[test]
+fn ffi_open_peer_tls_hello_remote_fs_and_pairing_lifecycle() {
+    use anulus_core::{
+        Config,
+        daemon::{DaemonServeOptions, query_status, serve_daemon},
+        orchestrator::HostOptions,
+    };
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+
+    let fixture = Fixture::new();
+    let ws_dir = fixture.root.join(WORKSPACE);
+    fs::create_dir_all(ws_dir.join("notes")).unwrap();
+    fs::write(ws_dir.join("notes/hello.md"), "# Remote Hello\n").unwrap();
+    fs::write(ws_dir.join("notes/blob.bin"), [0u8, 1, 2, 3]).unwrap();
+
+    let server_config_path = fixture.root.join("config.toml");
+    let server_config_raw = format!(
+        "{}\n[host]\nid = \"ffi-tls-node\"\n\n[host.network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        fs::read_to_string(&server_config_path).unwrap()
+    );
+    fs::write(&server_config_path, server_config_raw).unwrap();
+
+    let data_dir = fixture.root.join("data");
+    let skills_dir = fixture.root.join("skills");
+    let home_dir = fixture.root.clone();
+    let server_config = Config::load(&server_config_path, &home_dir).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let cfg_path_thread = server_config_path.clone();
+    let home_thread = home_dir.clone();
+    let data_thread = data_dir.clone();
+    let server = thread::spawn(move || {
+        serve_daemon(
+            DaemonServeOptions {
+                config_path: cfg_path_thread,
+                home_dir: home_thread,
+                config: server_config,
+                options: HostOptions::new(
+                    "ffi-tls-fallback",
+                    PathBuf::from("/usr/bin/false"),
+                    skills_dir,
+                )
+                .with_data_dir(data_thread),
+                idle_timeout: Duration::from_secs(30),
+            },
+            || stop_flag.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap();
+    });
+
+    eventually(|| {
+        query_status(&server_config_path, &data_dir)
+            .is_ok_and(|status| status.running && status.tls_listen_addr.is_some())
+    });
+    let status = query_status(&server_config_path, &data_dir).unwrap();
+    let listen = status.tls_listen_addr.clone().unwrap();
+    let cert_fp = status.tls_cert_sha256.clone().unwrap();
+
+    let path = |name| {
+        fixture
+            .root
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+
+    // Local shared handle owns pairing / listing / revoking.
+    let local = AnulusHostHandle::open_shared(
+        path("config.toml"),
+        path(""),
+        "ffi-tls-fallback".into(),
+        "/usr/bin/false".into(),
+        path("skills"),
+        Some(path("data")),
+        None,
+    )
+    .unwrap();
+    assert!(local.is_shared_daemon());
+    assert!(!local.is_remote_peer());
+    assert_eq!(local.remote_peer_id(), None);
+    let local_hello = local.host_hello().unwrap();
+    assert_eq!(local_hello.host_id, "ffi-tls-node");
+    assert!(
+        local_hello
+            .capabilities
+            .iter()
+            .any(|c| c == "tls_transport")
+    );
+
+    let bundle = local.pair_remote_client("desktop-test".into()).unwrap();
+    assert_eq!(bundle.host_id, "ffi-tls-node");
+    assert_eq!(bundle.address, listen);
+    assert_eq!(bundle.cert_fingerprint, cert_fp);
+    assert!(!bundle.token.is_empty());
+    assert!(!format!("{bundle:?}").contains(&bundle.token));
+    let clients_json = fs::read_to_string(data_dir.join("daemon/clients.json")).unwrap();
+    assert!(!clients_json.contains(&bundle.token));
+
+    let listed = local.list_paired_clients().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].client_id, bundle.client_id);
+    assert_eq!(listed[0].label, "desktop-test");
+    assert!(!listed[0].revoked);
+
+    // Open a session on the local daemon so the remote peer can inspect its workspace.
+    let session = local.open_session(Fixture::request()).unwrap();
+    wait_state(&local, &session, SessionStateInfo::Ready);
+
+    // Configure client TOML pointing to the loopback TLS daemon.
+    let token_dir = data_dir.join("daemon/peer-tokens");
+    fs::create_dir_all(&token_dir).unwrap();
+    let token_path = token_dir.join("loopback.token");
+    fs::write(&token_path, &bundle.token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let client_config_path = fixture.root.join("client.toml");
+    let client_config_raw = format!(
+        r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "{WORKSPACE}"
+path = "{WORKSPACE}"
+
+[engines.example]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "example" }}]
+
+[peers.loopback]
+transport = "tls"
+address = "{listen}"
+cert_sha256 = "{cert_fp}"
+token_file = "daemon/peer-tokens/loopback.token"
+"#
+    );
+    fs::write(&client_config_path, client_config_raw).unwrap();
+
+    let peer = AnulusHostHandle::open_peer(
+        path("client.toml"),
+        path(""),
+        "loopback".into(),
+        Some(path("data")),
+    )
+    .unwrap();
+    assert!(peer.is_shared_daemon());
+    assert!(peer.is_remote_peer());
+    assert_eq!(peer.remote_peer_id().as_deref(), Some("loopback"));
+    let peers = peer.configured_peers();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].peer_id, "loopback");
+    assert_eq!(peers[0].transport, "tls");
+    assert_eq!(peers[0].target, listen);
+
+    let peer_hello = peer.host_hello().unwrap();
+    assert_eq!(peer_hello.host_id, "ffi-tls-node");
+    assert_eq!(peer_hello.protocol_version, 1);
+
+    let dir = peer
+        .list_session_dir(session.clone(), "notes".into(), 100)
+        .unwrap();
+    assert_eq!(dir.session_id, session);
+    assert_eq!(dir.rel_path, "notes");
+    assert!(
+        dir.entries
+            .iter()
+            .any(|entry| entry.name == "hello.md" && entry.kind == RemoteEntryKindInfo::File)
+    );
+    assert!(
+        dir.entries
+            .iter()
+            .any(|entry| entry.name == "blob.bin" && entry.kind == RemoteEntryKindInfo::File)
+    );
+
+    let text_file = peer
+        .read_session_file(session.clone(), "notes/hello.md".into(), 1024)
+        .unwrap();
+    assert!(!text_file.is_binary);
+    assert!(!text_file.truncated);
+    assert_eq!(text_file.content.as_deref(), Some("# Remote Hello\n"));
+
+    let bin_file = peer
+        .read_session_file(session.clone(), "notes/blob.bin".into(), 1024)
+        .unwrap();
+    assert!(bin_file.is_binary);
+    assert_eq!(bin_file.content, None);
+
+    assert!(
+        peer.list_session_dir(session.clone(), "../escape".into(), 50)
+            .is_err()
+    );
+    assert!(matches!(
+        peer.pair_remote_client("blocked".into()),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.list_paired_clients(),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.revoke_paired_client(bundle.client_id.clone()),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+
+    peer.close_host();
+
+    assert!(
+        local
+            .revoke_paired_client(bundle.client_id.clone())
+            .unwrap()
+    );
+    assert!(!local.revoke_paired_client("missing-client".into()).unwrap());
+    let after_revoke = local.list_paired_clients().unwrap();
+    assert!(after_revoke[0].revoked);
+
+    // Revoked client token can no longer open a peer handle.
+    assert!(
+        AnulusHostHandle::open_peer(
+            path("client.toml"),
+            path(""),
+            "loopback".into(),
+            Some(path("data")),
+        )
+        .is_err()
+    );
+
+    local.shutdown_shared_daemon().unwrap();
+    local.close_host();
+    server.join().unwrap();
+}
