@@ -965,44 +965,87 @@ elif mode == "no_mouse":
 
     // 2. SIGTERM and SIGHUP emit complete EXIT_SEQ and restore cooked termios.
     let sig_script = r#"
-import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+import fcntl, json, os, pty, select, shutil, signal, subprocess, sys, tempfile, termios, time
 bin_path, cfg_path, home_dir, data_dir, sig_name = sys.argv[1:]
 sig = getattr(signal, sig_name)
+leader_src = r'''
+import fcntl, json, os, signal, subprocess, sys, termios
+bin_path, cfg_path, home_dir, data_dir, pid_path, result_path = sys.argv[1:]
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+def child_setup():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+def write_atomic(path, payload):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+proc = subprocess.Popen(
+    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+    stdin=0, stdout=1, stderr=2, preexec_fn=child_setup, close_fds=True
+)
+write_atomic(pid_path, json.dumps({"tui_pid": proc.pid}))
+rc = proc.wait()
+lflag = termios.tcgetattr(0)[3]
+write_atomic(result_path, json.dumps({
+    "rc": rc,
+    "icanon": bool(lflag & termios.ICANON),
+    "echo": bool(lflag & termios.ECHO),
+    "isig": bool(lflag & termios.ISIG),
+}))
+'''
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x24\x00\x78\x00\x00\x00\x00\x00")
 env = os.environ.copy()
 env["HOME"] = home_dir
 env["ANULUS_DATA_DIR"] = data_dir
 env["TERM"] = "xterm-256color"
-def child_setup():
-    os.setsid()
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    signal.signal(signal.SIGHUP, signal.SIG_DFL)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-proc = subprocess.Popen(
-    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
-    stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+tmpdir = tempfile.mkdtemp(prefix="anulus-pty-")
+pid_path = os.path.join(tmpdir, "tui.pid")
+result_path = os.path.join(tmpdir, "result.json")
+lead = subprocess.Popen(
+    [sys.executable, "-c", leader_src, bin_path, cfg_path, home_dir, data_dir, pid_path, result_path],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
 )
+os.close(slave)
 buf = bytearray()
 deadline = time.monotonic() + 5.0
 while time.monotonic() < deadline:
-    r, _, _ = select.select([master], [], [], 0.05)
-    if r:
-        buf.extend(os.read(master, 4096))
-        if b"\x1b[?2026l" in buf:
-            break
-assert b"\x1b[?2026l" in buf, "initial frame missing"
-os.kill(proc.pid, sig)
-deadline = time.monotonic() + 5.0
-while proc.poll() is None and time.monotonic() < deadline:
     r, _, _ = select.select([master], [], [], 0.05)
     if r:
         try:
             chunk = os.read(master, 4096)
         except OSError:
             break
-        if chunk:
-            buf.extend(chunk)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"\x1b[?2026l" in buf:
+            break
+assert b"\x1b[?2026l" in buf, "initial frame missing"
+deadline = time.monotonic() + 5.0
+while not os.path.exists(pid_path) and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert os.path.exists(pid_path), "session leader did not publish tui pid"
+with open(pid_path) as f:
+    tui_pid = json.load(f)["tui_pid"]
+os.kill(tui_pid, sig)
+deadline = time.monotonic() + 5.0
+while lead.poll() is None and time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
 deadline2 = time.monotonic() + 0.5
 while time.monotonic() < deadline2:
     r, _, _ = select.select([master], [], [], 0.05)
@@ -1015,17 +1058,19 @@ while time.monotonic() < deadline2:
     if not chunk:
         break
     buf.extend(chunk)
-attrs = termios.tcgetattr(slave)
-lflag = attrs[3]
-os.close(slave)
 os.close(master)
-rc = proc.wait(timeout=3)
+lead_rc = lead.wait(timeout=3)
+assert lead_rc == 0, f"{sig_name}: session leader rc={lead_rc}"
+assert os.path.exists(result_path), f"{sig_name}: session leader did not publish result"
+with open(result_path) as f:
+    result = json.load(f)
+shutil.rmtree(tmpdir, ignore_errors=True)
 exit_seq = b"\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[?25h\x1b[?1049l"
 assert exit_seq in buf, f"{sig_name}: missing complete EXIT_SEQ in {buf[-200:]!r}"
-assert lflag & termios.ICANON, f"{sig_name}: ICANON not restored"
-assert lflag & termios.ECHO, f"{sig_name}: ECHO not restored"
-assert lflag & termios.ISIG, f"{sig_name}: ISIG not restored"
-assert rc == 0, f"{sig_name}: unexpected rc={rc}"
+assert result["icanon"] is True, f"{sig_name}: ICANON not restored"
+assert result["echo"] is True, f"{sig_name}: ECHO not restored"
+assert result["isig"] is True, f"{sig_name}: ISIG not restored"
+assert result["rc"] == 0, f"{sig_name}: unexpected rc={result['rc']}"
 "#;
     for sig in ["SIGTERM", "SIGHUP"] {
         let out = run_py_pty(
@@ -1107,8 +1152,39 @@ assert rc == 0, f"EOF exit rc={rc}"
     fs::set_permissions(&trap_editor, fs::Permissions::from_mode(0o755)).unwrap();
 
     let combo_script = r#"
-import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+import fcntl, json, os, pty, select, shutil, signal, subprocess, sys, tempfile, termios, time
 bin_path, cfg_path, home_dir, data_dir, editor_path = sys.argv[1:]
+leader_src = r'''
+import fcntl, json, os, signal, subprocess, sys, termios
+bin_path, cfg_path, home_dir, data_dir, pid_path, result_path = sys.argv[1:]
+os.setsid()
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+def child_setup():
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+def write_atomic(path, payload):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(payload)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+proc = subprocess.Popen(
+    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+    stdin=0, stdout=1, stderr=2, preexec_fn=child_setup, close_fds=True
+)
+write_atomic(pid_path, json.dumps({"tui_pid": proc.pid}))
+rc = proc.wait()
+lflag = termios.tcgetattr(0)[3]
+write_atomic(result_path, json.dumps({
+    "rc": rc,
+    "icanon": bool(lflag & termios.ICANON),
+    "echo": bool(lflag & termios.ECHO),
+    "isig": bool(lflag & termios.ISIG),
+}))
+'''
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x2a\x00\x9c\x00\x00\x00\x00\x00")
 env = os.environ.copy()
@@ -1117,15 +1193,29 @@ env["ANULUS_DATA_DIR"] = data_dir
 env["TERM"] = "xterm-256color"
 env["VISUAL"] = editor_path
 env.pop("EDITOR", None)
-def child_setup():
-    os.setsid()
-    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-    signal.signal(signal.SIGTERM, signal.SIG_DFL)
-proc = subprocess.Popen(
-    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
-    stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+tmpdir = tempfile.mkdtemp(prefix="anulus-pty-")
+pid_path = os.path.join(tmpdir, "tui.pid")
+result_path = os.path.join(tmpdir, "result.json")
+lead = subprocess.Popen(
+    [sys.executable, "-c", leader_src, bin_path, cfg_path, home_dir, data_dir, pid_path, result_path],
+    stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True
 )
-def wait_for(needle, buf, timeout=5.0):
+os.close(slave)
+buf = bytearray()
+def drain(timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if not r:
+            continue
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            return
+        if not chunk:
+            return
+        buf.extend(chunk)
+def wait_for(needle, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if needle in buf:
@@ -1136,17 +1226,17 @@ def wait_for(needle, buf, timeout=5.0):
                 chunk = os.read(master, 4096)
             except OSError:
                 break
-            if chunk:
-                buf.extend(chunk)
+            if not chunk:
+                break
+            buf.extend(chunk)
     return needle in buf
-buf = bytearray()
-assert wait_for(b"\x1b[?2026l", buf), "no initial frame"
+assert wait_for(b"\x1b[?2026l"), "no initial frame"
 os.write(master, b"\x10sample.txt\r")
-assert wait_for(b"SIGNAL_TEST_FILE", buf), "file preview missing"
+assert wait_for(b"SIGNAL_TEST_FILE"), "file preview missing"
 os.write(master, b"\x07")
-assert wait_for(b"READY_FOR_SIGINT", buf), "editor did not launch"
+assert wait_for(b"READY_FOR_SIGINT"), "editor did not launch"
 os.write(master, b"\x03")
-assert wait_for(b"CHILD_EXIT_OK", buf), f"child did not trap SIGINT: {buf[-300:]!r}"
+assert wait_for(b"CHILD_EXIT_OK"), f"child did not trap SIGINT: {buf[-300:]!r}"
 # Wait for resume alt screen after editor returns.
 first_exit = buf.find(b"\x1b[?1049l")
 assert first_exit != -1, "missing suspend exit"
@@ -1156,29 +1246,44 @@ while time.monotonic() < deadline:
         break
     r, _, _ = select.select([master], [], [], 0.05)
     if r:
-        buf.extend(os.read(master, 4096))
-assert b"\x1b[?1049h" in buf[first_exit + 8:], "missing resume enter"
-resume_end = len(buf)
-os.kill(proc.pid, signal.SIGTERM)
-deadline = time.monotonic() + 5.0
-while proc.poll() is None and time.monotonic() < deadline:
-    r, _, _ = select.select([master], [], [], 0.05)
-    if r:
         try:
             chunk = os.read(master, 4096)
         except OSError:
             break
         if chunk:
             buf.extend(chunk)
-attrs = termios.tcgetattr(slave)
-lflag = attrs[3]
-os.close(slave)
+assert b"\x1b[?1049h" in buf[first_exit + 8:], "missing resume enter"
+resume_end = len(buf)
+deadline = time.monotonic() + 5.0
+while not os.path.exists(pid_path) and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert os.path.exists(pid_path), "session leader did not publish tui pid"
+with open(pid_path) as f:
+    tui_pid = json.load(f)["tui_pid"]
+os.kill(tui_pid, signal.SIGTERM)
+deadline = time.monotonic() + 5.0
+while lead.poll() is None and time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+drain(0.5)
 os.close(master)
-rc = proc.wait(timeout=3)
+lead_rc = lead.wait(timeout=3)
+assert lead_rc == 0, f"session leader rc={lead_rc}"
+assert os.path.exists(result_path), "session leader did not publish result"
+with open(result_path) as f:
+    result = json.load(f)
+shutil.rmtree(tmpdir, ignore_errors=True)
 exit_seq = b"\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[?25h\x1b[?1049l"
 assert exit_seq in buf[resume_end:], "missing final EXIT_SEQ after SIGTERM"
-assert (lflag & termios.ICANON) and (lflag & termios.ECHO) and (lflag & termios.ISIG), "termios not cooked"
-assert rc == 0, f"rc={rc}"
+assert result["icanon"] is True and result["echo"] is True and result["isig"] is True, "termios not cooked"
+assert result["rc"] == 0, f"rc={result['rc']}"
 "#;
     let combo_out = run_py_pty(
         combo_script,
