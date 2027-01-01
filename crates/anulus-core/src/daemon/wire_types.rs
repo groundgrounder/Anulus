@@ -357,13 +357,70 @@ pub struct WireMetrics {
     pub cost: WireCostTotals,
 }
 
+mod wire_u128 {
+    use serde::{
+        Deserializer, Serializer,
+        de::{self, Visitor},
+    };
+    use std::fmt;
+
+    pub fn serialize<S: Serializer>(value: &u128, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Ok(small) = u64::try_from(*value) {
+            serializer.serialize_u64(small)
+        } else {
+            serializer.serialize_str(&value.to_string())
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u128, D::Error> {
+        struct WireU128Visitor;
+
+        impl Visitor<'_> for WireU128Visitor {
+            type Value = u128;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter
+                    .write_str("a non-negative integer or decimal digit string fitting in u128")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(u128::from(value))
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                u128::try_from(value)
+                    .map_err(|_| E::custom("token count must be a non-negative integer"))
+            }
+
+            fn visit_u128<E: de::Error>(self, value: u128) -> Result<Self::Value, E> {
+                Ok(value)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(E::custom(
+                        "token count string must contain only ASCII digits",
+                    ));
+                }
+                value.parse::<u128>().map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_any(WireU128Visitor)
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct WireTokenTotals {
+    #[serde(with = "wire_u128")]
     pub input: u128,
+    #[serde(with = "wire_u128")]
     pub output: u128,
+    #[serde(with = "wire_u128")]
     pub cache_read: u128,
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_zero", with = "wire_u128")]
     pub cache_write: u128,
+    #[serde(with = "wire_u128")]
     pub reasoning: u128,
 }
 
@@ -637,6 +694,270 @@ impl From<WireStatsReport> for StatsReport {
                     tech_bug_rework_rate: q.tech_bug_rework_rate,
                 })
                 .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::protocol::RpcResponse;
+    use serde_json::json;
+
+    fn sample_metrics(tokens: WireTokenTotals) -> WireMetrics {
+        WireMetrics {
+            total_runs: 2,
+            deliveries: 1,
+            verify_passed: 1,
+            verify_rework: 0,
+            rework_rate: Some(0.0),
+            tech_bug_rework_rate: Some(0.0),
+            reason_codes: BTreeMap::from([(ReasonCode::Ok, 1)]),
+            failures: 0,
+            env_issues: 0,
+            mean_duration_sec: Some(12.5),
+            median_duration_sec: Some(12.5),
+            p90_duration_sec: Some(20),
+            tokens,
+            cache_hit_rate: Some(0.25),
+            cost: WireCostTotals {
+                actual_usd: 0.42,
+                estimated_usd: 0.18,
+                actual_samples: 1,
+                estimated_samples: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn stats_report_roundtrips_full_wire_structure() {
+        let tokens = WireTokenTotals {
+            input: 1_200,
+            output: 300,
+            cache_read: 400,
+            cache_write: 55,
+            reasoning: 90,
+        };
+        let metrics = sample_metrics(tokens);
+        let ts = Timestamp::parse_from_rfc3339("2027-01-01T00:00:00+00:00").unwrap();
+        let report = WireStatsReport {
+            overall: metrics.clone(),
+            by_model_family: vec![WireFamilyStats {
+                name: "alpha".into(),
+                metrics: metrics.clone(),
+                models: vec![WireModelStats {
+                    name: Some("alpha-1".into()),
+                    metrics: metrics.clone(),
+                }],
+            }],
+            by_model: vec![WireModelStats {
+                name: Some("alpha-1".into()),
+                metrics: metrics.clone(),
+            }],
+            by_engine: vec![WireGroupStats {
+                name: Some("example".into()),
+                metrics: metrics.clone(),
+            }],
+            by_profile: vec![WireGroupStats {
+                name: Some("general".into()),
+                metrics: metrics.clone(),
+            }],
+            by_workspace: vec![WireGroupStats {
+                name: Some("area".into()),
+                metrics,
+            }],
+            runs: vec![WireRun {
+                workspace: "area".into(),
+                host: "host-a".into(),
+                task_id: "TASK-1".into(),
+                job_id: Some("job_1".into()),
+                brief_version: Some(BriefVersion::FIRST),
+                event_id: "evt_1".into(),
+                ts,
+                latest_event: EventKind::Delivered,
+                role: Role::L3,
+                engine: Some("example".into()),
+                model: Some("alpha-1".into()),
+                model_family: Some("alpha".into()),
+                profile: Some("general".into()),
+                duration_sec: Some(15),
+                reason_code: Some(ReasonCode::Ok),
+                usage: Some(Usage {
+                    input_tokens: Some(1_200),
+                    output_tokens: Some(300),
+                    cache_read_tokens: Some(400),
+                    cache_write_tokens: Some(55),
+                    reasoning_tokens: Some(90),
+                    cost_usd: Some(0.42),
+                    cost_estimated: false,
+                }),
+                summary: Some("ok".into()),
+            }],
+            l3_attributed_quality: vec![WireAttributedQuality {
+                model_family: "alpha".into(),
+                model: Some("alpha-1".into()),
+                verify_passed: 1,
+                verify_rework: 0,
+                tech_bug: 0,
+                rework_rate: 0.0,
+                tech_bug_rework_rate: 0.0,
+            }],
+        };
+
+        let encoded = serde_json::to_vec(&RpcResponse::StatsReport {
+            value: report.clone(),
+        })
+        .unwrap();
+        let decoded: RpcResponse = serde_json::from_slice(&encoded).unwrap();
+        match decoded {
+            RpcResponse::StatsReport { value } => assert_eq!(value, report),
+            other => panic!("expected stats_report response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_integer_tokens_and_missing_cache_write_default_to_zero() {
+        let legacy = json!({
+            "input": 42,
+            "output": 17,
+            "cache_read": 9,
+            "reasoning": 3
+        });
+        let decoded: WireTokenTotals = serde_json::from_value(legacy).unwrap();
+        assert_eq!(
+            decoded,
+            WireTokenTotals {
+                input: 42,
+                output: 17,
+                cache_read: 9,
+                cache_write: 0,
+                reasoning: 3,
+            }
+        );
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(
+            encoded,
+            json!({
+                "input": 42,
+                "output": 17,
+                "cache_read": 9,
+                "reasoning": 3
+            })
+        );
+    }
+
+    #[test]
+    fn tokens_above_u64_max_roundtrip_as_decimal_strings() {
+        let over_u64 = u128::from(u64::MAX) + 1;
+        let tokens = WireTokenTotals {
+            input: u128::from(u64::MAX),
+            output: over_u64,
+            cache_read: u128::MAX,
+            cache_write: over_u64 + 99,
+            reasoning: 0,
+        };
+        let encoded = serde_json::to_value(&tokens).unwrap();
+        assert_eq!(encoded["input"], json!(u64::MAX));
+        assert_eq!(encoded["output"], json!(over_u64.to_string()));
+        assert_eq!(encoded["cache_read"], json!(u128::MAX.to_string()));
+        assert_eq!(encoded["cache_write"], json!((over_u64 + 99).to_string()));
+        assert_eq!(encoded["reasoning"], json!(0));
+
+        let decoded: WireTokenTotals = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, tokens);
+
+        let wrapped = RpcResponse::StatsReport {
+            value: WireStatsReport {
+                overall: sample_metrics(tokens.clone()),
+                by_model_family: Vec::new(),
+                by_model: vec![WireModelStats {
+                    name: Some("alpha-1".into()),
+                    metrics: sample_metrics(tokens.clone()),
+                }],
+                by_engine: Vec::new(),
+                by_profile: Vec::new(),
+                by_workspace: Vec::new(),
+                runs: Vec::new(),
+                l3_attributed_quality: Vec::new(),
+            },
+        };
+        let raw = serde_json::to_string(&wrapped).unwrap();
+        match serde_json::from_str::<RpcResponse>(&raw).unwrap() {
+            RpcResponse::StatsReport { value } => {
+                assert_eq!(value.overall.tokens, tokens);
+                assert_eq!(value.by_model[0].metrics.tokens, tokens);
+            }
+            other => panic!("expected stats_report response, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn negative_and_invalid_string_tokens_fail_deserialization() {
+        let overflow = format!("{}0", u128::MAX);
+        for bad in [
+            json!(-1),
+            json!(""),
+            json!("+12"),
+            json!("-12"),
+            json!("12a"),
+            json!(" 12"),
+            json!(overflow),
+        ] {
+            let direct = json!({
+                "input": bad.clone(),
+                "output": 0,
+                "cache_read": 0,
+                "reasoning": 0
+            });
+            assert!(
+                serde_json::from_value::<WireTokenTotals>(direct).is_err(),
+                "expected direct rejection for {bad}"
+            );
+
+            let flattened = json!({
+                "type": "stats_report",
+                "value": {
+                    "overall": sample_metrics(WireTokenTotals::default()),
+                    "by_model_family": [],
+                    "by_model": [{
+                        "name": "m",
+                        "total_runs": 0,
+                        "deliveries": 0,
+                        "verify_passed": 0,
+                        "verify_rework": 0,
+                        "rework_rate": null,
+                        "tech_bug_rework_rate": null,
+                        "reason_codes": {},
+                        "failures": 0,
+                        "env_issues": 0,
+                        "mean_duration_sec": null,
+                        "median_duration_sec": null,
+                        "p90_duration_sec": null,
+                        "tokens": {
+                            "input": bad.clone(),
+                            "output": 0,
+                            "cache_read": 0,
+                            "reasoning": 0
+                        },
+                        "cache_hit_rate": null,
+                        "cost": {
+                            "actual_usd": 0.0,
+                            "estimated_usd": 0.0,
+                            "actual_samples": 0,
+                            "estimated_samples": 0
+                        }
+                    }],
+                    "by_engine": [],
+                    "by_profile": [],
+                    "by_workspace": [],
+                    "runs": [],
+                    "l3_attributed_quality": []
+                }
+            });
+            assert!(
+                serde_json::from_str::<RpcResponse>(&flattened.to_string()).is_err(),
+                "expected flattened rejection for {bad}"
+            );
         }
     }
 }

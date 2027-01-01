@@ -27,6 +27,7 @@ use subtle::ConstantTimeEq;
 pub(crate) const LIMIT: u64 = 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DISPATCH_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(3600);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_DELAY: Duration = Duration::from_millis(5);
 const MAX_CONNECTIONS: usize = 32;
@@ -148,6 +149,11 @@ pub fn invoke(
         .filter(|path| path.starts_with('/'))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid Anulus bus address"))?;
     let stream = connect(Path::new(path))?;
+    let timeout = match tool {
+        Tool::AnulusDispatch | Tool::AnulusHandoff => DISPATCH_TIMEOUT,
+        _ => TIMEOUT,
+    };
+    let _ = stream.set_read_timeout(Some(timeout));
     write_frame(
         &stream,
         &Request {
@@ -156,10 +162,6 @@ pub fn invoke(
             arguments,
         },
     )?;
-    let timeout = match tool {
-        Tool::AnulusDispatch | Tool::AnulusHandoff => DISPATCH_TIMEOUT,
-        _ => TIMEOUT,
-    };
     read_frame(&stream, timeout)
 }
 
@@ -392,6 +394,17 @@ fn frame_io(
     }
 }
 
+fn set_timeout_ignoring_closed(
+    apply: impl FnOnce(Option<Duration>) -> io::Result<()>,
+    timeout: Duration,
+) -> io::Result<()> {
+    let bounded = timeout.min(MAX_SOCKET_TIMEOUT);
+    match apply(Some(bounded)) {
+        Err(error) if !bounded.is_zero() && error.kind() == io::ErrorKind::InvalidInput => Ok(()),
+        result => result,
+    }
+}
+
 fn read_frame<T: serde::de::DeserializeOwned>(
     mut stream: &UnixStream,
     timeout: Duration,
@@ -401,7 +414,7 @@ fn read_frame<T: serde::de::DeserializeOwned>(
     let deadline = Instant::now() + timeout;
     loop {
         let count = frame_io(deadline, |remaining| {
-            stream.set_read_timeout(Some(remaining))?;
+            set_timeout_ignoring_closed(|value| stream.set_read_timeout(value), remaining)?;
             stream.read(&mut buffer)
         })?;
         let delimiter = buffer[..count].iter().position(|byte| *byte == b'\n');
@@ -433,7 +446,7 @@ fn write_frame(mut stream: &UnixStream, value: &impl Serialize) -> io::Result<()
     let mut pending = frame.as_slice();
     while !pending.is_empty() {
         let count = frame_io(deadline, |remaining| {
-            stream.set_write_timeout(Some(remaining))?;
+            set_timeout_ignoring_closed(|value| stream.set_write_timeout(value), remaining)?;
             stream.write(pending)
         })?;
         if count == 0 {
@@ -557,5 +570,24 @@ mod tests {
         drop(bus);
         assert!(started.elapsed() < CONNECT_TIMEOUT);
         assert!(matches!(idle.read(&mut [0]), Ok(0)));
+    }
+
+    #[test]
+    fn read_frame_drains_large_frame_after_peer_shutdown() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let payload = json!({ "payload": "a".repeat(80 * 1024) });
+        let mut line = serde_json::to_vec(&payload).unwrap();
+        assert!(line.len() > 64 * 1024);
+        line.push(b'\n');
+
+        let writer = thread::spawn(move || {
+            server.write_all(&line).unwrap();
+            server.shutdown(Shutdown::Both).unwrap();
+            drop(server);
+        });
+
+        let decoded: Value = read_frame(&client, TIMEOUT).unwrap();
+        writer.join().unwrap();
+        assert_eq!(decoded, payload);
     }
 }

@@ -228,6 +228,7 @@ pub(crate) fn rpc_call(
     timeout: Duration,
 ) -> Result<RpcResponse, HostError> {
     let mut stream = connect_socket(&endpoint.socket_path).map_err(HostError::operation)?;
+    let _ = stream.set_read_timeout(Some(timeout));
     let envelope = AuthEnvelope {
         token: endpoint.token.clone(),
         request,

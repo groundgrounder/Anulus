@@ -1,8 +1,11 @@
 use anulus_core::{
-    AnulusHost, Config, HostSessionEvent, Role,
+    AnulusHost, BriefVersion, Config, Event, EventKind, HostSessionEvent, ReasonCode, Role,
+    StatsFilter, StatsReport, Usage,
     agent::{AgentEvent, ApprovalDecision, SessionState, UserInputAnswer, UserInputResponse},
     daemon::{DaemonServeOptions, instance_key, query_status, serve_daemon, stop_daemon},
+    ledger::append_event,
     orchestrator::{HostOptions, SessionRequest},
+    stats::{AttributedQuality, CostTotals, FamilyStats, GroupStats, Metrics, ModelStats},
 };
 use serde_json::json;
 use std::{
@@ -579,5 +582,578 @@ fn dual_clients_sync_events_approvals_inputs_redaction_detach_and_idle_exit() {
                 .unwrap()
                 .running
     });
+    handle.join().unwrap();
+}
+
+fn parse_ts(raw: &str) -> chrono::DateTime<chrono::FixedOffset> {
+    chrono::DateTime::parse_from_rfc3339(raw).unwrap()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_event(
+    event_id: &str,
+    ts: &str,
+    host: &str,
+    task_id: &str,
+    job_id: Option<&str>,
+    parent_job_id: Option<&str>,
+    role: Role,
+    kind: EventKind,
+    engine: &str,
+    model: &str,
+    model_family: &str,
+    profile: &str,
+    duration_sec: Option<u64>,
+    reason_code: Option<ReasonCode>,
+    usage: Option<Usage>,
+    summary: &str,
+) -> Event {
+    let mut event = Event::new(host.into(), task_id.into(), role, kind).unwrap();
+    event.event_id = event_id.into();
+    event.ts = parse_ts(ts);
+    event.job_id = job_id.map(Into::into);
+    event.parent_job_id = parent_job_id.map(Into::into);
+    event.brief_version = Some(BriefVersion::FIRST);
+    event.engine = Some(engine.into());
+    event.model = Some(model.into());
+    event.model_family = Some(model_family.into());
+    event.profile = Some(profile.into());
+    event.duration_sec = duration_sec;
+    event.reason_code = reason_code;
+    event.usage = usage;
+    event.summary = Some(summary.into());
+    event
+}
+
+fn assert_f64_close(left: f64, right: f64, context: &str) {
+    assert!(
+        (left - right).abs() <= 1e-15,
+        "{context}: left={left:?}, right={right:?}"
+    );
+}
+
+fn assert_opt_f64_close(left: Option<f64>, right: Option<f64>, context: &str) {
+    match (left, right) {
+        (Some(a), Some(b)) => assert_f64_close(a, b, context),
+        (None, None) => {}
+        _ => panic!("{context}: left={left:?}, right={right:?}"),
+    }
+}
+
+fn assert_cost_eq(left: &CostTotals, right: &CostTotals, context: &str) {
+    // serde_json without float_roundtrip may shift summed f64 costs by 1 ULP across JSON IPC.
+    assert_f64_close(
+        left.actual_usd,
+        right.actual_usd,
+        &format!("{context}.actual_usd"),
+    );
+    assert_f64_close(
+        left.estimated_usd,
+        right.estimated_usd,
+        &format!("{context}.estimated_usd"),
+    );
+    assert_eq!(
+        left.actual_samples, right.actual_samples,
+        "{context}.actual_samples"
+    );
+    assert_eq!(
+        left.estimated_samples, right.estimated_samples,
+        "{context}.estimated_samples"
+    );
+}
+
+fn assert_metrics_eq(left: &Metrics, right: &Metrics, context: &str) {
+    assert_eq!(left.total_runs, right.total_runs, "{context}.total_runs");
+    assert_eq!(left.deliveries, right.deliveries, "{context}.deliveries");
+    assert_eq!(
+        left.verify_passed, right.verify_passed,
+        "{context}.verify_passed"
+    );
+    assert_eq!(
+        left.verify_rework, right.verify_rework,
+        "{context}.verify_rework"
+    );
+    assert_opt_f64_close(
+        left.rework_rate,
+        right.rework_rate,
+        &format!("{context}.rework_rate"),
+    );
+    assert_opt_f64_close(
+        left.tech_bug_rework_rate,
+        right.tech_bug_rework_rate,
+        &format!("{context}.tech_bug_rework_rate"),
+    );
+    assert_eq!(
+        left.reason_codes, right.reason_codes,
+        "{context}.reason_codes"
+    );
+    assert_eq!(left.failures, right.failures, "{context}.failures");
+    assert_eq!(left.env_issues, right.env_issues, "{context}.env_issues");
+    assert_opt_f64_close(
+        left.mean_duration_sec,
+        right.mean_duration_sec,
+        &format!("{context}.mean_duration_sec"),
+    );
+    assert_opt_f64_close(
+        left.median_duration_sec,
+        right.median_duration_sec,
+        &format!("{context}.median_duration_sec"),
+    );
+    assert_eq!(
+        left.p90_duration_sec, right.p90_duration_sec,
+        "{context}.p90_duration_sec"
+    );
+    assert_eq!(left.tokens, right.tokens, "{context}.tokens");
+    assert_opt_f64_close(
+        left.cache_hit_rate,
+        right.cache_hit_rate,
+        &format!("{context}.cache_hit_rate"),
+    );
+    assert_cost_eq(&left.cost, &right.cost, &format!("{context}.cost"));
+}
+
+fn assert_model_stats_eq(left: &[ModelStats], right: &[ModelStats], context: &str) {
+    assert_eq!(left.len(), right.len(), "{context}.len");
+    for (idx, (a, b)) in left.iter().zip(right.iter()).enumerate() {
+        assert_eq!(a.name, b.name, "{context}[{idx}].name");
+        assert_metrics_eq(&a.metrics, &b.metrics, &format!("{context}[{idx}].metrics"));
+    }
+}
+
+fn assert_group_stats_eq(left: &[GroupStats], right: &[GroupStats], context: &str) {
+    assert_eq!(left.len(), right.len(), "{context}.len");
+    for (idx, (a, b)) in left.iter().zip(right.iter()).enumerate() {
+        assert_eq!(a.name, b.name, "{context}[{idx}].name");
+        assert_metrics_eq(&a.metrics, &b.metrics, &format!("{context}[{idx}].metrics"));
+    }
+}
+
+fn assert_family_stats_eq(left: &[FamilyStats], right: &[FamilyStats], context: &str) {
+    assert_eq!(left.len(), right.len(), "{context}.len");
+    for (idx, (a, b)) in left.iter().zip(right.iter()).enumerate() {
+        assert_eq!(a.name, b.name, "{context}[{idx}].name");
+        assert_metrics_eq(&a.metrics, &b.metrics, &format!("{context}[{idx}].metrics"));
+        assert_model_stats_eq(&a.models, &b.models, &format!("{context}[{idx}].models"));
+    }
+}
+
+fn assert_quality_eq(left: &[AttributedQuality], right: &[AttributedQuality], context: &str) {
+    assert_eq!(left.len(), right.len(), "{context}.len");
+    for (idx, (a, b)) in left.iter().zip(right.iter()).enumerate() {
+        assert_eq!(
+            a.model_family, b.model_family,
+            "{context}[{idx}].model_family"
+        );
+        assert_eq!(a.model, b.model, "{context}[{idx}].model");
+        assert_eq!(
+            a.verify_passed, b.verify_passed,
+            "{context}[{idx}].verify_passed"
+        );
+        assert_eq!(
+            a.verify_rework, b.verify_rework,
+            "{context}[{idx}].verify_rework"
+        );
+        assert_eq!(a.tech_bug, b.tech_bug, "{context}[{idx}].tech_bug");
+        assert_f64_close(
+            a.rework_rate,
+            b.rework_rate,
+            &format!("{context}[{idx}].rework_rate"),
+        );
+        assert_f64_close(
+            a.tech_bug_rework_rate,
+            b.tech_bug_rework_rate,
+            &format!("{context}[{idx}].tech_bug_rework_rate"),
+        );
+    }
+}
+
+fn assert_stats_report_eq(left: &StatsReport, right: &StatsReport, label: &str) {
+    assert_metrics_eq(&left.overall, &right.overall, &format!("{label}.overall"));
+    assert_family_stats_eq(
+        &left.by_model_family,
+        &right.by_model_family,
+        &format!("{label}.by_model_family"),
+    );
+    assert_model_stats_eq(
+        &left.by_model,
+        &right.by_model,
+        &format!("{label}.by_model"),
+    );
+    assert_group_stats_eq(
+        &left.by_engine,
+        &right.by_engine,
+        &format!("{label}.by_engine"),
+    );
+    assert_group_stats_eq(
+        &left.by_profile,
+        &right.by_profile,
+        &format!("{label}.by_profile"),
+    );
+    assert_group_stats_eq(
+        &left.by_workspace,
+        &right.by_workspace,
+        &format!("{label}.by_workspace"),
+    );
+    assert_eq!(left.runs, right.runs, "{label}.runs");
+    assert_quality_eq(
+        &left.l3_attributed_quality,
+        &right.l3_attributed_quality,
+        &format!("{label}.l3_attributed_quality"),
+    );
+}
+
+#[test]
+fn shared_daemon_stats_report_matches_local_host_for_default_and_filtered_queries() {
+    let fixture = DaemonFixture::new(false);
+    let area_ledger = fixture.root.join(WORKSPACE).join("runs/seed.jsonl");
+    let root_ledger = fixture.root.join("root/runs/seed.jsonl");
+
+    // Seed multi-workspace, multi-host events covering Delivered, VerifyPassed,
+    // VerifyRework (with parent_job_id + TechBug), and InteractiveTurn with
+    // cache_write = 0 / > 0 plus actual and estimated costs.
+    for event in [
+        make_event(
+            "evt_l3_1",
+            "2027-01-01T01:00:00+00:00",
+            "host-a",
+            "TASK-1",
+            Some("job_l3_1"),
+            None,
+            Role::L3,
+            EventKind::Delivered,
+            "example",
+            "alpha-1",
+            "alpha",
+            "general",
+            Some(120),
+            Some(ReasonCode::Ok),
+            Some(Usage {
+                input_tokens: Some(100),
+                output_tokens: Some(40),
+                cache_read_tokens: Some(25),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: Some(10),
+                cost_usd: Some(0.12),
+                cost_estimated: false,
+            }),
+            "l3 delivery 1",
+        ),
+        make_event(
+            "evt_ver_1",
+            "2027-01-01T02:00:00+00:00",
+            "host-a",
+            "TASK-1",
+            Some("job_ver_1"),
+            Some("job_l3_1"),
+            Role::Verify,
+            EventKind::VerifyPassed,
+            "example",
+            "beta-1",
+            "beta",
+            "verify",
+            Some(30),
+            Some(ReasonCode::Ok),
+            Some(Usage {
+                input_tokens: Some(50),
+                output_tokens: Some(20),
+                cache_read_tokens: Some(10),
+                cache_write_tokens: Some(12),
+                reasoning_tokens: Some(5),
+                cost_usd: Some(0.05),
+                cost_estimated: true,
+            }),
+            "verify passed 1",
+        ),
+        make_event(
+            "evt_l3_2",
+            "2027-01-01T03:00:00+00:00",
+            "host-a",
+            "TASK-2",
+            Some("job_l3_2"),
+            None,
+            Role::L3,
+            EventKind::Delivered,
+            "example",
+            "alpha-1",
+            "alpha",
+            "general",
+            Some(90),
+            Some(ReasonCode::Ok),
+            Some(Usage {
+                input_tokens: Some(80),
+                output_tokens: Some(30),
+                cache_read_tokens: Some(16),
+                cache_write_tokens: Some(18),
+                reasoning_tokens: Some(8),
+                cost_usd: Some(0.09),
+                cost_estimated: false,
+            }),
+            "l3 delivery 2",
+        ),
+        make_event(
+            "evt_ver_2",
+            "2027-01-01T04:00:00+00:00",
+            "host-b",
+            "TASK-2",
+            Some("job_ver_2"),
+            Some("job_l3_2"),
+            Role::Verify,
+            EventKind::VerifyRework,
+            "example",
+            "gamma-1",
+            "gamma",
+            "verify",
+            Some(45),
+            Some(ReasonCode::TechBug),
+            Some(Usage {
+                input_tokens: Some(70),
+                output_tokens: Some(25),
+                cache_read_tokens: Some(15),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: Some(7),
+                cost_usd: Some(0.07),
+                cost_estimated: true,
+            }),
+            "verify rework 2",
+        ),
+    ] {
+        append_event(&area_ledger, &event).unwrap();
+    }
+
+    for event in [
+        make_event(
+            "evt_int_1",
+            "2027-01-01T05:00:00+00:00",
+            "host-a",
+            "INT-1",
+            None,
+            None,
+            Role::L2Interactive,
+            EventKind::InteractiveTurn,
+            "example",
+            "alpha-1",
+            "alpha",
+            "l2",
+            Some(10),
+            None,
+            Some(Usage {
+                input_tokens: Some(90),
+                output_tokens: Some(25),
+                cache_read_tokens: Some(20),
+                cache_write_tokens: Some(24),
+                reasoning_tokens: Some(6),
+                cost_usd: Some(0.06),
+                cost_estimated: false,
+            }),
+            "interactive turn 1",
+        ),
+        make_event(
+            "evt_int_2",
+            "2027-01-01T06:00:00+00:00",
+            "host-b",
+            "INT-2",
+            None,
+            None,
+            Role::L2Interactive,
+            EventKind::InteractiveTurn,
+            "example",
+            "beta-1",
+            "beta",
+            "l2",
+            Some(12),
+            None,
+            Some(Usage {
+                input_tokens: Some(70),
+                output_tokens: Some(20),
+                cache_read_tokens: Some(15),
+                cache_write_tokens: Some(0),
+                reasoning_tokens: Some(4),
+                cost_usd: Some(0.04),
+                cost_estimated: true,
+            }),
+            "interactive turn 2",
+        ),
+    ] {
+        append_event(&root_ledger, &event).unwrap();
+    }
+
+    let local_host = AnulusHost::new(fixture.load_config(), fixture.options()).unwrap();
+    let (_stop, handle) = fixture.start_daemon(Duration::from_secs(5));
+    let client = AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        fixture.options(),
+    )
+    .unwrap();
+    assert!(client.is_remote());
+
+    let start = parse_ts("2027-01-01T03:00:00+00:00");
+    let end = parse_ts("2027-01-01T05:30:00+00:00");
+    let cases = [
+        ("default", StatsFilter::default()),
+        (
+            "workspace=area",
+            StatsFilter {
+                workspace: Some(WORKSPACE),
+                ..StatsFilter::default()
+            },
+        ),
+        (
+            "workspace=root",
+            StatsFilter {
+                workspace: Some("root"),
+                ..StatsFilter::default()
+            },
+        ),
+        (
+            "host=host-a",
+            StatsFilter {
+                host: Some("host-a"),
+                ..StatsFilter::default()
+            },
+        ),
+        (
+            "host=host-b",
+            StatsFilter {
+                host: Some("host-b"),
+                ..StatsFilter::default()
+            },
+        ),
+        (
+            "start",
+            StatsFilter {
+                start: Some(start),
+                ..StatsFilter::default()
+            },
+        ),
+        (
+            "start+end",
+            StatsFilter {
+                start: Some(start),
+                end: Some(end),
+                ..StatsFilter::default()
+            },
+        ),
+        (
+            "workspace+host+start",
+            StatsFilter {
+                workspace: Some(WORKSPACE),
+                host: Some("host-a"),
+                start: Some(start),
+                ..StatsFilter::default()
+            },
+        ),
+    ];
+
+    for (label, filter) in cases {
+        let local = local_host.stats_report(&filter).unwrap();
+        let remote = client.stats_report(&filter).unwrap();
+        assert_stats_report_eq(&remote, &local, label);
+        if label == "default" {
+            assert_eq!(remote.overall.tokens.input, 460);
+            assert_eq!(remote.overall.tokens.output, 160);
+            assert_eq!(remote.overall.tokens.cache_read, 101);
+            assert_eq!(remote.overall.tokens.cache_write, 54);
+            assert_eq!(remote.overall.tokens.reasoning, 40);
+            assert!(remote.overall.cost.actual_samples > 0);
+            assert!(remote.overall.cost.estimated_samples > 0);
+            assert!(!remote.l3_attributed_quality.is_empty());
+        }
+    }
+
+    client.request_session_shutdown();
+    drop(client);
+    assert!(
+        stop_daemon(
+            &fixture.config_path,
+            &fixture.data_dir,
+            Duration::from_secs(5)
+        )
+        .unwrap()
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn shared_daemon_stats_report_drains_large_multichunk_response() {
+    let fixture = DaemonFixture::new(false);
+    let area_ledger = fixture.root.join(WORKSPACE).join("runs/large.jsonl");
+    let root_ledger = fixture.root.join("root/runs/large.jsonl");
+    let padding = "summary-segment-".repeat(16);
+
+    for idx in 0..250usize {
+        let ts = format!(
+            "2027-01-01T{:02}:{:02}:{:02}+00:00",
+            idx / 3600,
+            (idx / 60) % 60,
+            idx % 60
+        );
+        let host = if idx % 2 == 0 { "host-a" } else { "host-b" };
+        let path = if idx % 3 == 0 {
+            &root_ledger
+        } else {
+            &area_ledger
+        };
+        let event = make_event(
+            &format!("evt_bulk_{idx:04}"),
+            &ts,
+            host,
+            &format!("BULK-{idx:04}"),
+            Some(&format!("job_bulk_{idx:04}")),
+            None,
+            Role::L3,
+            EventKind::Delivered,
+            "example",
+            "alpha-1",
+            "alpha",
+            "general",
+            Some(10 + (idx as u64 % 50)),
+            Some(ReasonCode::Ok),
+            Some(Usage {
+                input_tokens: Some(1_000 + idx as u64),
+                output_tokens: Some(250 + idx as u64),
+                cache_read_tokens: Some(100),
+                cache_write_tokens: Some(if idx % 2 == 0 { 0 } else { 20 }),
+                reasoning_tokens: Some(15),
+                cost_usd: Some(0.01),
+                cost_estimated: idx % 2 == 1,
+            }),
+            &format!("bulk delivery {idx:04} {padding}"),
+        );
+        append_event(path, &event).unwrap();
+    }
+
+    let local_host = AnulusHost::new(fixture.load_config(), fixture.options()).unwrap();
+    let local = local_host.stats_report(&StatsFilter::default()).unwrap();
+    let encoded_size = serde_json::to_vec(&local).unwrap().len();
+    assert!(
+        encoded_size > 64 * 1024,
+        "expected serialized stats report > 64 KB, got {encoded_size} bytes"
+    );
+
+    let (_stop, handle) = fixture.start_daemon(Duration::from_secs(5));
+    let client = AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        fixture.options(),
+    )
+    .unwrap();
+    assert!(client.is_remote());
+
+    let remote = client.stats_report(&StatsFilter::default()).unwrap();
+    assert_eq!(remote, local);
+
+    client.request_session_shutdown();
+    drop(client);
+    assert!(
+        stop_daemon(
+            &fixture.config_path,
+            &fixture.data_dir,
+            Duration::from_secs(5)
+        )
+        .unwrap()
+    );
     handle.join().unwrap();
 }

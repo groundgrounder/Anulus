@@ -32,6 +32,8 @@ pub(crate) const MAX_STREAM_FRAME_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const PROBE_RPC_TIMEOUT: Duration = Duration::from_secs(90);
 pub(crate) const RETRY_DELAY: Duration = Duration::from_millis(5);
+const MAX_SOCKET_TIMEOUT: Duration = Duration::from_secs(3600);
+const TIMEOUT_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize, Serialize)]
 pub(crate) struct AuthEnvelope {
@@ -351,6 +353,32 @@ pub(crate) enum SubscribeFrame {
     Ended,
 }
 
+fn apply_read_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    let bounded = timeout.map(|duration| duration.min(MAX_SOCKET_TIMEOUT));
+    match stream.set_read_timeout(bounded) {
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidInput
+                && bounded.is_none_or(|duration| !duration.is_zero()) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn apply_write_timeout(stream: &UnixStream, timeout: Option<Duration>) -> io::Result<()> {
+    let bounded = timeout.map(|duration| duration.min(MAX_SOCKET_TIMEOUT));
+    match stream.set_write_timeout(bounded) {
+        Err(error)
+            if error.kind() == io::ErrorKind::InvalidInput
+                && bounded.is_none_or(|duration| !duration.is_zero()) =>
+        {
+            Ok(())
+        }
+        result => result,
+    }
+}
+
 pub(crate) fn write_frame(
     stream: &mut UnixStream,
     value: &impl Serialize,
@@ -376,7 +404,7 @@ pub(crate) fn write_frame(
                 "daemon frame write timed out",
             ));
         }
-        stream.set_write_timeout(Some(remaining))?;
+        apply_write_timeout(stream, Some(remaining))?;
         match stream.write(pending) {
             Ok(0) => {
                 return Err(io::Error::new(
@@ -405,25 +433,40 @@ pub(crate) fn read_frame_buffered<T: serde::de::DeserializeOwned>(
     timeout: Option<Duration>,
 ) -> io::Result<Option<T>> {
     let deadline = timeout.map(|d| Instant::now() + d);
+    if timeout.is_none() {
+        apply_read_timeout(reader.get_ref(), None)?;
+    }
+    let mut last_timeout_set: Option<Instant> = None;
+    let mut refresh_timeout = true;
     let mut line = Vec::new();
     loop {
-        if let Some(deadline) = deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(deadline) = deadline
+            && reader.buffer().is_empty()
+        {
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
             if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "daemon frame read timed out",
                 ));
             }
-            reader.get_ref().set_read_timeout(Some(remaining))?;
-        } else {
-            reader.get_ref().set_read_timeout(None)?;
+            if refresh_timeout
+                || last_timeout_set.is_none_or(|last| {
+                    now.saturating_duration_since(last) >= TIMEOUT_REFRESH_INTERVAL
+                })
+            {
+                apply_read_timeout(reader.get_ref(), Some(remaining))?;
+                last_timeout_set = Some(now);
+                refresh_timeout = false;
+            }
         }
         let chunk = match reader.fill_buf() {
             Ok(chunk) => chunk,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 if let Some(deadline) = deadline {
+                    refresh_timeout = true;
                     std::thread::sleep(
                         deadline
                             .saturating_duration_since(Instant::now())
@@ -542,4 +585,66 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{net::Shutdown, thread};
+
+    #[test]
+    fn read_frame_buffered_drains_small_frame_after_peer_shutdown() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let payload = json!({ "type": "string", "value": "ok" });
+        let mut line = serde_json::to_vec(&payload).unwrap();
+        line.push(b'\n');
+        server.write_all(&line).unwrap();
+        server.shutdown(Shutdown::Both).unwrap();
+        drop(server);
+
+        let mut reader = BufReader::new(client);
+        let decoded =
+            read_frame_buffered::<Value>(&mut reader, MAX_RPC_FRAME_BYTES, Some(RPC_TIMEOUT))
+                .unwrap()
+                .unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn read_frame_buffered_drains_large_multichunk_frame_after_peer_shutdown() {
+        let (mut server, client) = UnixStream::pair().unwrap();
+        let large_text = "x".repeat(160 * 1024);
+        let payload = json!({ "type": "string", "value": large_text });
+        let mut line = serde_json::to_vec(&payload).unwrap();
+        assert!(line.len() > 128 * 1024);
+        line.push(b'\n');
+
+        let writer = thread::spawn(move || {
+            server.write_all(&line).unwrap();
+            server.shutdown(Shutdown::Both).unwrap();
+            drop(server);
+        });
+
+        let mut reader = BufReader::with_capacity(8192, client);
+        let decoded =
+            read_frame_buffered::<Value>(&mut reader, MAX_RPC_FRAME_BYTES, Some(RPC_TIMEOUT))
+                .unwrap()
+                .unwrap();
+        writer.join().unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn read_frame_buffered_times_out_when_peer_stalls() {
+        let (_server, client) = UnixStream::pair().unwrap();
+        let mut reader = BufReader::new(client);
+        let err = read_frame_buffered::<Value>(
+            &mut reader,
+            MAX_RPC_FRAME_BYTES,
+            Some(Duration::from_millis(80)),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
 }
