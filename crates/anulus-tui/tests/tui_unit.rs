@@ -190,7 +190,7 @@ fn language_resolution_ignores_locale_environment() {
 fn terminal_sequences_and_frame_writer_obey_dec_2026_zero_idle_and_no_color() {
     assert!(ENTER_SEQ.contains("\x1b[?1049h"));
     assert!(ENTER_SEQ.contains("\x1b[?1000h"));
-    assert!(ENTER_SEQ.contains("\x1b[?1002h"));
+    assert!(!ENTER_SEQ.contains("\x1b[?1002h"));
     assert!(ENTER_SEQ.contains("\x1b[?1006h"));
     assert!(ENTER_SEQ.contains("\x1b[?2004h"));
     assert!(!ENTER_SEQ.contains("\x1b[?1003h"));
@@ -383,9 +383,12 @@ fn three_breakpoints_render_frameless_without_box_chars() {
             assert!(plain.contains("Inspector"));
         }
         if expected_bp == Breakpoint::Compact {
-            assert!(plain.contains("Alt+1"));
-            assert!(plain.contains("Alt+2"));
-            assert!(plain.contains("Alt+3"));
+            assert!(plain.contains("Workspaces 1"));
+            assert!(plain.contains("Session 2"));
+            assert!(plain.contains("Files 3"));
+            assert!(!plain.contains("Alt+1"));
+            assert!(!plain.contains("Alt+2"));
+            assert!(!plain.contains("Alt+3"));
         }
     }
 
@@ -540,4 +543,123 @@ fn paste_folding_optional_input_confirm_and_three_level_fallback() {
     ov3.sessions.clear();
     state.apply_overview(ov3);
     assert_eq!(state.active_session_id, None);
+}
+
+#[test]
+fn kitty_keyboard_capability_guard_sequences_and_dumb_flag() {
+    use anulus_tui::tty::{
+        ENTER_SEQ_NO_MOUSE, KITTY_KB_POP_SEQ, KITTY_KB_PUSH_SEQ, TerminalGuard, build_enter_seq,
+        build_exit_seq, guard_active, supports_kitty_keyboard_with_env,
+    };
+
+    assert!(supports_kitty_keyboard_with_env(|k| {
+        (k == "GHOSTTY_RESOURCES_DIR").then(|| "/usr/share/ghostty".into())
+    }));
+    assert!(supports_kitty_keyboard_with_env(|k| {
+        (k == "KITTY_WINDOW_ID").then(|| "1".into())
+    }));
+    for tp in [
+        "ghostty",
+        "kitty",
+        "WezTerm",
+        "alacritty",
+        "foot",
+        "iTerm.app",
+        "rio",
+    ] {
+        assert!(
+            supports_kitty_keyboard_with_env(|k| (k == "TERM_PROGRAM").then(|| tp.into())),
+            "expected Kitty keyboard support for TERM_PROGRAM={tp}"
+        );
+    }
+    assert!(!supports_kitty_keyboard_with_env(|k| match k {
+        "GHOSTTY_RESOURCES_DIR" => Some("/usr/share/ghostty".into()),
+        "TMUX" => Some("/tmp/tmux,1,0".into()),
+        _ => None,
+    }));
+    for term in ["dumb", "linux"] {
+        assert!(!supports_kitty_keyboard_with_env(|k| match k {
+            "KITTY_WINDOW_ID" => Some("1".into()),
+            "TERM" => Some(term.into()),
+            _ => None,
+        }));
+    }
+    assert!(!supports_kitty_keyboard_with_env(|_| None));
+
+    let kitty_enter = build_enter_seq(true, true);
+    assert!(kitty_enter.contains(KITTY_KB_PUSH_SEQ));
+    assert!(kitty_enter.contains("\x1b[?1000h\x1b[?1006h"));
+    assert!(!kitty_enter.contains("\x1b[?1002h"));
+    assert!(build_exit_seq(true).contains(KITTY_KB_POP_SEQ));
+
+    let no_mouse_enter = build_enter_seq(false, false);
+    assert_eq!(no_mouse_enter, ENTER_SEQ_NO_MOUSE);
+    assert!(!no_mouse_enter.contains("\x1b[?1000h"));
+    assert!(!no_mouse_enter.contains(KITTY_KB_PUSH_SEQ));
+    assert!(!build_exit_seq(false).contains(KITTY_KB_POP_SEQ));
+
+    let mut dumb_guard = TerminalGuard::enter_with_options(true, true, true).unwrap();
+    assert!(!guard_active(), "TERM=dumb must not set GUARD_ACTIVE");
+    assert!(!dumb_guard.kitty_keyboard_enabled());
+    dumb_guard.set_mouse_enabled(false).unwrap();
+    assert!(!dumb_guard.is_mouse_enabled());
+    dumb_guard.restore().unwrap();
+    assert!(!guard_active());
+}
+
+#[test]
+fn osc52_clipboard_encoding_tmux_dcs_truncation_and_linux_candidates() {
+    use anulus_tui::tty::clipboard::{MAX_OSC52_BYTES, encode_osc52, linux_clipboard_candidates};
+
+    let (plain, truncated) = encode_osc52("hello", false);
+    assert!(!truncated);
+    assert!(plain.starts_with("\x1b]52;c;"));
+    assert!(plain.ends_with('\x07'));
+    assert!(plain.contains("aGVsbG8="));
+
+    let (tmux_seq, truncated) = encode_osc52("hello", true);
+    assert!(!truncated);
+    assert!(tmux_seq.starts_with("\x1bPtmux;\x1b\x1b]52;c;"));
+    assert!(tmux_seq.ends_with("\x07\x1b\\"));
+
+    let oversize = "中".repeat(MAX_OSC52_BYTES);
+    let (capped, was_truncated) = encode_osc52(&oversize, false);
+    assert!(was_truncated);
+    assert!(capped.starts_with("\x1b]52;c;"));
+    assert!(capped.ends_with('\x07'));
+    let b64 = capped
+        .strip_prefix("\x1b]52;c;")
+        .unwrap()
+        .strip_suffix('\x07')
+        .unwrap();
+    assert!(b64.len() <= (MAX_OSC52_BYTES / 3 + 1) * 4);
+
+    let wayland_only = linux_clipboard_candidates(Some("wayland-0"), None);
+    assert_eq!(wayland_only.len(), 1);
+    assert_eq!(wayland_only[0].0, "wl-copy");
+    let x11_only = linux_clipboard_candidates(None, Some(":0"));
+    assert_eq!(
+        x11_only.iter().map(|(p, _)| *p).collect::<Vec<_>>(),
+        vec!["xclip", "xsel"]
+    );
+}
+
+#[test]
+fn put_text_expands_tabs_and_preserves_grapheme_clusters() {
+    let mut buf = Buffer::empty(Rect::new(0, 0, 24, 2));
+    let style = Style::default();
+    let end = ui::layout::put_text(&mut buf, 0, 0, 24, "a\tb\te\u{0301}👨‍👩‍👧‍👦", style);
+    // "a"(1) + tab->col4(3 spaces) + "b"(1->col5) + tab->col8(3 spaces) + "é"(1) + family(2) = 11
+    assert_eq!(end, 11);
+    assert_eq!(buf[(0, 0)].symbol(), "a");
+    assert_eq!(buf[(1, 0)].symbol(), " ");
+    assert_eq!(buf[(3, 0)].symbol(), " ");
+    assert_eq!(buf[(4, 0)].symbol(), "b");
+    assert_eq!(buf[(8, 0)].symbol(), "e\u{0301}");
+    assert_eq!(buf[(9, 0)].symbol(), "👨‍👩‍👧‍👦");
+    assert_eq!(
+        buf[(10, 0)].diff_option,
+        ratatui_core::buffer::CellDiffOption::Skip
+    );
+    assert_eq!(ui::layout::display_width("a\tb\te\u{0301}👨‍👩‍👧‍👦"), 11);
 }

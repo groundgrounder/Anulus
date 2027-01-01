@@ -1737,3 +1737,300 @@ fn external_editor_env_probing_precedence_flags_and_no_file_toast() {
         state.toast
     );
 }
+
+#[test]
+fn vim_normal_closure_all_panes_source_scroll_compact_prompt_search_and_cursor() {
+    use anulus_core::agent::{
+        ApprovalId, ApprovalOption, ApprovalOptionKind, ApprovalRequest, ToolUpdate,
+        UserInputField, UserInputFieldKind, UserInputId, UserInputOption, UserInputRequest,
+    };
+    use anulus_tui::app::state::CompactPane;
+
+    let env = TestHostEnv::new("");
+    let mut state = env.make_state();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    state.keymap_mode = TuiKeymapMode::Vim;
+    state.vim.on_keymap_changed(TuiKeymapMode::Vim);
+    state.viewport_cols = 156;
+    state.viewport_rows = 36;
+
+    // 1. `:` ex-command works in Sidebar, Stream, and Files tree.
+    for focus in [Focus::Sidebar, Focus::Stream, Focus::Files] {
+        state.should_quit = false;
+        state.inspector.tab = InspectorTab::Files;
+        state.focus = focus;
+        press(
+            &mut sync,
+            &mut state,
+            KeyCode::Char(':'),
+            KeyModifiers::NONE,
+        );
+        press(
+            &mut sync,
+            &mut state,
+            KeyCode::Char('q'),
+            KeyModifiers::NONE,
+        );
+        press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(state.should_quit, ":q must quit from {focus:?}");
+    }
+    state.should_quit = false;
+
+    // 2. Vim Normal does not swallow pending approval or UserInput form operations.
+    state.focus = Focus::Composer;
+    let tr = state.transcripts.get_mut("s1").unwrap();
+    tr.apply_event(HostSessionEvent::Agent(AgentEvent::ApprovalRequested(
+        ApprovalRequest {
+            id: ApprovalId(55),
+            turn: TurnId(1),
+            item: None,
+            title: Some("Check approval".into()),
+            options: vec![ApprovalOption {
+                kind: ApprovalOptionKind::AllowOnce,
+                label: "Allow".into(),
+            }],
+        },
+    )));
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE,
+    );
+    assert!(
+        state.transcripts["s1"].pending_approvals.is_empty() || state.toast.as_ref().is_some(),
+        "approval hotkey y must be routed, not swallowed by Vim Normal"
+    );
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .pending_approvals
+        .clear();
+
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .apply_event(HostSessionEvent::Agent(AgentEvent::UserInputRequested(
+            UserInputRequest {
+                id: UserInputId(66),
+                turn: TurnId(1),
+                item: None,
+                title: Some("Pick".into()),
+                fields: vec![UserInputField {
+                    id: "name".into(),
+                    header: None,
+                    label: "Name".into(),
+                    description: None,
+                    kind: UserInputFieldKind::Text,
+                    required: false,
+                    allow_other: false,
+                    is_secret: false,
+                    options: vec![UserInputOption {
+                        value: "x".into(),
+                        label: "X".into(),
+                        description: None,
+                    }],
+                    default_values: Vec::new(),
+                    default_bool: None,
+                    min_items: None,
+                    max_items: None,
+                }],
+            },
+        )));
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('h'),
+        KeyModifiers::NONE,
+    );
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('i'),
+        KeyModifiers::NONE,
+    );
+    assert!(matches!(
+        &state.transcripts["s1"].pending_user_inputs[&UserInputId(66)].drafts[0],
+        anulus_tui::app::state::FieldDraft::Text { value } if value == "hi"
+    ));
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .pending_user_inputs
+        .clear();
+
+    // 3. Source editing Ctrl+D / Ctrl+U scroll editor (not preview_scroll) and Ctrl+R redoes.
+    state
+        .inspector
+        .open_file_from_tree(env.ws_dir().join("src/lib.rs"));
+    assert!(state.inspector.toggle_source_mode());
+    state.focus = Focus::Files;
+    state.inspector.preview_scroll = 0;
+    let ed = state.inspector.editor.as_mut().unwrap();
+    ed.cursor_line = 0;
+    ed.scroll_y = 0;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL,
+    );
+    let ed = state.inspector.editor.as_ref().unwrap();
+    assert_eq!(ed.cursor_line, 12);
+    assert!(ed.scroll_y > 0);
+    assert_eq!(state.inspector.preview_scroll, 0);
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    );
+    assert_eq!(state.inspector.editor.as_ref().unwrap().cursor_line, 0);
+
+    state.inspector.editor.as_mut().unwrap().insert_char('!');
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('u'),
+        KeyModifiers::NONE,
+    );
+    assert!(!state.inspector.editor.as_ref().unwrap().lines[0].starts_with('!'));
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('r'),
+        KeyModifiers::CONTROL,
+    );
+    assert!(state.inspector.editor.as_ref().unwrap().lines[0].starts_with('!'));
+
+    // 4. Compact mode with areas.center == None renders active Vim prompt on statusline.
+    state.viewport_cols = 80;
+    state.viewport_rows = 24;
+    state.compact_pane = CompactPane::Files;
+    state.focus = Focus::Files;
+    state.vim.command_input = Some("stats".into());
+    let mut cbuf = Buffer::empty(Rect::new(0, 0, 80, 24));
+    let (_, cur) = ui::render(&state, &mut cbuf);
+    let plain = render_buffer_plain(&cbuf);
+    let last_line = plain.lines().last().unwrap_or("");
+    assert!(
+        last_line.contains(":stats"),
+        "statusline missing prompt: {last_line}"
+    );
+    assert_eq!(cur.map(|(_, y)| y), Some(23));
+    state.vim.command_input = None;
+
+    // 5. Stream `/` search locates real row offset across messages, thoughts, and tools.
+    state.viewport_cols = 156;
+    state.viewport_rows = 30;
+    state.focus = Focus::Composer;
+    let filler = (1..=45)
+        .map(|i| format!("filler line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let tr = state.transcripts.get_mut("s1").unwrap();
+    tr.turns.clear();
+    tr.apply_event(HostSessionEvent::Agent(AgentEvent::ThoughtDelta {
+        turn: TurnId(1),
+        item: ItemId(1),
+        text: "EARLY_THOUGHT_NEEDLE".into(),
+    }));
+    tr.apply_event(HostSessionEvent::Agent(AgentEvent::ToolUpdated(
+        ToolUpdate {
+            turn: TurnId(1),
+            item: ItemId(2),
+            kind: Some("shell".into()),
+            title: Some("run".into()),
+            status: Some("ok".into()),
+            structured_content: Vec::new(),
+            content: vec!["TOOL_TRACE_NEEDLE".into()],
+            subagent: None,
+        },
+    )));
+    tr.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+        turn: TurnId(1),
+        item: ItemId(3),
+        text: format!("{filler}\nBOTTOM_NEEDLE"),
+    }));
+    for ch in "/EARLY_THOUGHT_NEEDLE".chars() {
+        press(&mut sync, &mut state, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        state.transcripts["s1"].scroll_from_bottom > 10,
+        "expected jump near top for thought match, got {}",
+        state.transcripts["s1"].scroll_from_bottom
+    );
+    let thought_scroll = state.transcripts["s1"].scroll_from_bottom;
+    for ch in "/NEEDLE".chars() {
+        press(&mut sync, &mut state, KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    press(&mut sync, &mut state, KeyCode::Enter, KeyModifiers::NONE);
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('n'),
+        KeyModifiers::NONE,
+    );
+    let second_scroll = state.transcripts["s1"].scroll_from_bottom;
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('n'),
+        KeyModifiers::NONE,
+    );
+    let third_scroll = state.transcripts["s1"].scroll_from_bottom;
+    assert_ne!(second_scroll, third_scroll);
+    press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('N'),
+        KeyModifiers::SHIFT,
+    );
+    assert_eq!(state.transcripts["s1"].scroll_from_bottom, second_scroll);
+    assert!(thought_scroll > 0);
+
+    // 6. Honest CursorShape and statusline badge.
+    state.vim.mode = VimMode::Insert;
+    for rail in [Focus::Sidebar, Focus::Stream] {
+        state.focus = rail;
+        assert_ne!(state.effective_cursor_shape(), CursorShape::Bar);
+        let mut rbuf = Buffer::empty(Rect::new(0, 0, 120, 30));
+        ui::render(&state, &mut rbuf);
+        let status = render_buffer_plain(&rbuf)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .to_owned();
+        assert!(
+            !status.contains("INSERT"),
+            "rail {rail:?} must not show INSERT: {status}"
+        );
+    }
+    state.focus = Focus::Files;
+    state.inspector.tab = InspectorTab::Preview;
+    state.inspector.mode = PreviewMode::Reading;
+    let mut fbuf = Buffer::empty(Rect::new(0, 0, 120, 30));
+    ui::render(&state, &mut fbuf);
+    let fstatus = render_buffer_plain(&fbuf)
+        .lines()
+        .last()
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        !fstatus.contains("INSERT"),
+        "Files Reading must not show INSERT: {fstatus}"
+    );
+
+    state.vim.command_input = Some("q".into());
+    assert_eq!(state.effective_cursor_shape(), CursorShape::Bar);
+    state.vim.command_input = None;
+    settings_actions::open_quick_jump(&sync, &mut state);
+    assert_eq!(state.effective_cursor_shape(), CursorShape::Bar);
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::Appearance);
+    settings_actions::open_custom_theme_editor(&mut state);
+    assert_eq!(state.effective_cursor_shape(), CursorShape::Bar);
+}

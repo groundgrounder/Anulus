@@ -1707,3 +1707,370 @@ fn inspector_stream_ctrl_t_withdraw_approval_and_user_input_skip_loop() {
             .confirm_blank_optional
     );
 }
+
+#[test]
+fn linux_safe_shortcuts_dual_ctrl_backslash_compact_panes_copy_and_mouse() {
+    let env = KbEnv::new();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+
+    // Ctrl+O opens model picker; Ctrl+M remains supported.
+    input::handle_key(&mut sync, &mut state, ctrl('o'));
+    assert!(matches!(state.picker, Some(PickerState::Model { .. })));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Esc));
+    input::handle_key(&mut sync, &mut state, ctrl('m'));
+    assert!(matches!(state.picker, Some(PickerState::Model { .. })));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Esc));
+
+    // Ctrl+J and Alt+Enter insert newlines in Composer.
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('a')));
+    input::handle_key(&mut sync, &mut state, ctrl('j'));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('b')));
+    input::handle_key(&mut sync, &mut state, alt('\r'));
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+    );
+    assert_eq!(state.composer.text, "a\nb\n");
+
+    // F3 opens Settings, F2 opens Stats, F4 toggles left sidebar.
+    input::handle_key(&mut sync, &mut state, key(KeyCode::F(3)));
+    assert!(matches!(
+        state.overlay,
+        Some(anulus_tui::app::overlays::OverlayState::Settings(_))
+    ));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Esc));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::F(2)));
+    assert!(matches!(
+        state.overlay,
+        Some(anulus_tui::app::overlays::OverlayState::Stats(_))
+    ));
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Esc));
+
+    let prev_left = state.left_visible;
+    input::handle_key(&mut sync, &mut state, key(KeyCode::F(4)));
+    assert_eq!(state.left_visible, !prev_left);
+    input::handle_key(&mut sync, &mut state, key(KeyCode::F(4)));
+    assert_eq!(state.left_visible, prev_left);
+
+    // CapsLock uppercase Ctrl+C clears composer draft identically to lowercase.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+    );
+    assert!(state.composer.text.is_empty());
+
+    // Dual breakpoint (110x32): Ctrl+\ eliminates XOR deadlock even if right_visible was false.
+    state.viewport_cols = 110;
+    state.dual_show_right = false;
+    state.right_visible = false;
+    input::handle_key(&mut sync, &mut state, ctrl('\\'));
+    assert!(state.dual_show_right && state.right_visible);
+    input::handle_key(&mut sync, &mut state, ctrl('\\'));
+    assert!(!state.dual_show_right);
+    // Repeat starting from default (right_visible=true, dual_show_right=false).
+    state.right_visible = true;
+    input::handle_key(&mut sync, &mut state, ctrl('\\'));
+    assert!(state.dual_show_right && state.right_visible);
+    input::handle_key(&mut sync, &mut state, ctrl('\\'));
+    assert!(!state.dual_show_right);
+
+    // Compact breakpoint (80x24): Ctrl+\, Ctrl+B/F4, and plain 1/2/3 outside text input.
+    state.viewport_cols = 80;
+    state.viewport_rows = 24;
+    state.compact_pane = CompactPane::Session;
+    state.focus = Focus::Composer;
+    input::handle_key(&mut sync, &mut state, ctrl('\\'));
+    assert_eq!(state.compact_pane, CompactPane::Files);
+    assert_eq!(state.focus, Focus::Files);
+    input::handle_key(&mut sync, &mut state, ctrl('\\'));
+    assert_eq!(state.compact_pane, CompactPane::Session);
+    assert_eq!(state.focus, Focus::Composer);
+
+    input::handle_key(&mut sync, &mut state, key(KeyCode::F(4)));
+    assert_eq!(state.compact_pane, CompactPane::Workspaces);
+    assert_eq!(state.focus, Focus::Sidebar);
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('3')));
+    assert_eq!(state.compact_pane, CompactPane::Files);
+    assert_eq!(state.focus, Focus::Files);
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('1')));
+    assert_eq!(state.compact_pane, CompactPane::Workspaces);
+    assert_eq!(state.focus, Focus::Sidebar);
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('2')));
+    assert_eq!(state.compact_pane, CompactPane::Session);
+    assert_eq!(state.focus, Focus::Composer);
+
+    let mut compact_buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+    ui::render(&state, &mut compact_buf);
+    let compact_plain = render_buffer_plain(&compact_buf);
+    assert!(!compact_plain.contains("Alt+1"));
+    assert!(!compact_plain.contains("Alt+2"));
+    assert!(!compact_plain.contains("Alt+3"));
+    assert!(compact_plain.contains("Workspaces 1"));
+
+    // Stream `y` key and `/copy` command populate pending_clipboard; `/mouse` toggles state.
+    let tr = state.transcripts.get_mut("s1").unwrap();
+    tr.apply_event(HostSessionEvent::Agent(AgentEvent::TextDelta {
+        turn: TurnId(1),
+        item: ItemId(1),
+        text: "Copyable assistant reply".into(),
+    }));
+    state.focus = Focus::Stream;
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Char('y')));
+    assert_eq!(
+        state.pending_clipboard.take().as_deref(),
+        Some("Copyable assistant reply")
+    );
+    state.focus = Focus::Composer;
+    assert!(anulus_tui::app::actions::execute_slash_line(
+        &mut sync, &mut state, "/copy"
+    ));
+    assert_eq!(
+        state.pending_clipboard.take().as_deref(),
+        Some("Copyable assistant reply")
+    );
+    assert!(state.mouse_enabled);
+    assert!(anulus_tui::app::actions::execute_slash_line(
+        &mut sync, &mut state, "/mouse"
+    ));
+    assert!(!state.mouse_enabled);
+    assert!(anulus_tui::app::actions::execute_slash_line(
+        &mut sync, &mut state, "/mouse"
+    ));
+    assert!(state.mouse_enabled);
+}
+
+#[test]
+fn bracketed_paste_routes_all_inputs_and_cjk_scroll_aligns() {
+    let env = KbEnv::new();
+    let mut sync = HostSync::new(env.host.clone(), None);
+    let mut state = env.make_state();
+
+    // 1. QuickJump paste.
+    anulus_tui::app::settings_actions::open_quick_jump(&sync, &mut state);
+    assert!(input::handle_paste(&mut state, "notes\n.md"));
+    if let Some(anulus_tui::app::overlays::OverlayState::QuickJump(qj)) = &state.overlay {
+        assert_eq!(qj.query, "notes .md");
+    } else {
+        panic!("expected QuickJump overlay");
+    }
+    state.overlay = None;
+
+    // 2. CustomThemeEditor hex field paste.
+    anulus_tui::app::settings_actions::open_settings(
+        &sync,
+        &mut state,
+        anulus_tui::app::overlays::SettingsTab::Appearance,
+    );
+    anulus_tui::app::settings_actions::open_custom_theme_editor(&mut state);
+    if let Some(anulus_tui::app::overlays::OverlayState::Settings(s)) = &mut state.overlay {
+        s.custom_theme_editor.as_mut().unwrap().selected = 1;
+    }
+    assert!(input::handle_paste(&mut state, "#a1b2c3xyz"));
+    if let Some(anulus_tui::app::overlays::OverlayState::Settings(s)) = &state.overlay {
+        assert_eq!(
+            s.custom_theme_editor.as_ref().unwrap().fields[0].1,
+            "#a1b2c3"
+        );
+    }
+    state.overlay = None;
+
+    // 3. Vim `:` and `/` prompt paste.
+    state.vim.command_input = Some(String::new());
+    assert!(input::handle_paste(&mut state, "set\n"));
+    assert_eq!(state.vim.command_input.as_deref(), Some("set"));
+    state.vim.command_input = None;
+    state.vim.search_input = Some(String::new());
+    assert!(input::handle_paste(&mut state, "target\r\n"));
+    assert_eq!(state.vim.search_input.as_deref(), Some("target"));
+    state.vim.search_input = None;
+
+    // 4. UserInput text / number / Other fields paste.
+    let form = anulus_tui::app::state::UserInputFormState::new(UserInputRequest {
+        id: UserInputId(99),
+        turn: TurnId(1),
+        item: None,
+        title: Some("Form".into()),
+        fields: vec![
+            UserInputField {
+                id: "note".into(),
+                header: None,
+                label: "Note".into(),
+                description: None,
+                kind: UserInputFieldKind::Text,
+                required: false,
+                allow_other: false,
+                is_secret: false,
+                options: Vec::new(),
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+            UserInputField {
+                id: "count".into(),
+                header: None,
+                label: "Count".into(),
+                description: None,
+                kind: UserInputFieldKind::Integer,
+                required: false,
+                allow_other: false,
+                is_secret: false,
+                options: Vec::new(),
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+            UserInputField {
+                id: "choice".into(),
+                header: None,
+                label: "Choice".into(),
+                description: None,
+                kind: UserInputFieldKind::SingleSelect,
+                required: false,
+                allow_other: true,
+                is_secret: false,
+                options: vec![UserInputOption {
+                    value: "a".into(),
+                    label: "A".into(),
+                    description: None,
+                }],
+                default_values: Vec::new(),
+                default_bool: None,
+                min_items: None,
+                max_items: None,
+            },
+        ],
+    });
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .pending_user_inputs
+        .insert(UserInputId(99), form);
+    assert!(input::handle_paste(&mut state, "hello\nworld"));
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .pending_user_inputs
+        .get_mut(&UserInputId(99))
+        .unwrap()
+        .next_field();
+    assert!(input::handle_paste(&mut state, "abc-42def"));
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .pending_user_inputs
+        .get_mut(&UserInputId(99))
+        .unwrap()
+        .next_field();
+    assert!(input::handle_paste(&mut state, "custom\nchoice"));
+    {
+        let f = state
+            .transcripts
+            .get("s1")
+            .unwrap()
+            .pending_user_inputs
+            .get(&UserInputId(99))
+            .unwrap();
+        assert!(matches!(
+            &f.drafts[0],
+            anulus_tui::app::state::FieldDraft::Text { value } if value == "hello world"
+        ));
+        assert!(matches!(
+            &f.drafts[1],
+            anulus_tui::app::state::FieldDraft::Number { value } if value == "-42"
+        ));
+        assert!(matches!(
+            &f.drafts[2],
+            anulus_tui::app::state::FieldDraft::SingleSelect { using_other: true, other_text, .. } if other_text == "custom choice"
+        ));
+    }
+    state
+        .transcripts
+        .get_mut("s1")
+        .unwrap()
+        .pending_user_inputs
+        .clear();
+
+    // 5. Inspector Source editor multi-line paste.
+    state
+        .inspector
+        .open_file_from_tree(env.ws_dir().join("notes.md"));
+    assert!(state.inspector.toggle_source_mode());
+    state.focus = Focus::Files;
+    let orig_lines = state.inspector.editor.as_ref().unwrap().lines.len();
+    assert!(input::handle_paste(&mut state, "L1\r\nL2\nL3"));
+    let ed = state.inspector.editor.as_ref().unwrap();
+    assert_eq!(ed.lines.len(), orig_lines + 2);
+    assert_eq!(ed.lines[0], "L1");
+    assert_eq!(ed.lines[1], "L2");
+    assert!(ed.lines[2].starts_with("L3"));
+
+    // 6. CJK + ASCII Up/Down display-column alignment & grapheme backspace in Composer and Source.
+    state.focus = Focus::Composer;
+    state.composer.clear();
+    state.composer.insert_str("中文AB\n123456\ne\u{0301}👨‍👩‍👧‍👦");
+    state.composer.cursor = "中文AB".len(); // display col = 6
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Down));
+    assert_eq!(state.composer.cursor, "中文AB\n123456".len()); // col 6 -> after '6'
+    input::handle_key(&mut sync, &mut state, key(KeyCode::Up));
+    assert_eq!(state.composer.cursor, "中文AB".len());
+    state.composer.cursor = state.composer.text.len();
+    state.composer.backspace();
+    assert!(state.composer.text.ends_with("e\u{0301}"));
+    state.composer.backspace();
+    assert!(state.composer.text.ends_with('\n'));
+
+    // Composer >5 lines vertical viewport scroll + long-line horizontal scroll following cursor.
+    state.composer.clear();
+    state
+        .composer
+        .insert_str("row1\nrow2\nrow3\nrow4\nrow5\nrow6\nrow7");
+    state.composer.cursor = 2; // on row1
+    let mut cbuf = Buffer::empty(Rect::new(0, 0, 80, 24));
+    let (_, cur) = ui::render(&state, &mut cbuf);
+    let plain = render_buffer_plain(&cbuf);
+    assert!(
+        plain.contains("row1"),
+        "viewport must scroll up to cursor row:\n{plain}"
+    );
+    assert!(cur.is_some());
+
+    state.composer.clear();
+    state
+        .composer
+        .insert_str(&format!("{}{}", "a".repeat(120), "TAIL_MARK"));
+    let mut hbuf = Buffer::empty(Rect::new(0, 0, 80, 24));
+    let (_, cur) = ui::render(&state, &mut hbuf);
+    assert!(render_buffer_plain(&hbuf).contains("TAIL_MARK"));
+    assert!(cur.is_some_and(|(x, _)| x < 80));
+
+    // Source editor CJK alignment & horizontal scroll rendering.
+    state.focus = Focus::Files;
+    let ed = state.inspector.editor.as_mut().unwrap();
+    ed.lines = vec![
+        "中文AB".into(),
+        "123456".into(),
+        format!("{}END_TOKEN", "x".repeat(90)),
+    ];
+    ed.cursor_line = 0;
+    ed.cursor_col = 4; // display col = 6
+    ed.move_down();
+    assert_eq!(ed.cursor_line, 1);
+    assert_eq!(ed.cursor_col, 6);
+    ed.move_up();
+    assert_eq!(ed.cursor_line, 0);
+    assert_eq!(ed.cursor_col, 4);
+    ed.cursor_line = 2;
+    ed.move_end();
+    let mut sbuf = Buffer::empty(Rect::new(0, 0, 140, 30));
+    let (_, scur) = ui::render(&state, &mut sbuf);
+    assert!(render_buffer_plain(&sbuf).contains("END_TOKEN"));
+    assert!(scur.is_some_and(|(x, _)| x < 140));
+}

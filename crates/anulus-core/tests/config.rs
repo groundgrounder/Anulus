@@ -789,6 +789,7 @@ fn parses_host_and_tui_defaults_and_rejects_invalid_values() {
     assert_eq!(defaults.tui.theme, "catppuccin_mocha");
     assert_eq!(defaults.tui.keymap, TuiKeymapMode::Default);
     assert_eq!(defaults.tui.graphics_protocol, TuiGraphicsProtocol::Auto);
+    assert!(defaults.tui.mouse);
 
     let custom = format!(
         r#"
@@ -917,12 +918,14 @@ graphics_protocol = "ascii"
         theme: "catppuccin_mocha".into(),
         keymap: TuiKeymapMode::Default,
         graphics_protocol: TuiGraphicsProtocol::KittyUnicode,
+        mouse: false,
         editor: None,
     };
     let after_tui = after_full
         .save_tui_settings(updated_tui.clone(), &path)
         .unwrap();
     assert_eq!(after_tui.tui, updated_tui);
+    assert!(!after_tui.tui.mouse);
     assert_eq!(after_tui.host, after_full.host);
     assert!(after_tui.confirm_before_dispatch);
 

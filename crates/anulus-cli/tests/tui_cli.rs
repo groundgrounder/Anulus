@@ -167,9 +167,12 @@ fn dump_frame_defaults_to_english_even_under_zh_locale_and_supports_overrides() 
     assert!(out_override.status.success());
     let compact_en = String::from_utf8(out_override.stdout).unwrap();
     assert!(compact_en.contains("Workspaces"), "{compact_en}");
-    assert!(compact_en.contains("Alt+1"), "{compact_en}");
-    assert!(compact_en.contains("Alt+2"), "{compact_en}");
-    assert!(compact_en.contains("Alt+3"), "{compact_en}");
+    assert!(compact_en.contains("Workspaces 1"), "{compact_en}");
+    assert!(compact_en.contains("Session 2"), "{compact_en}");
+    assert!(compact_en.contains("Files 3"), "{compact_en}");
+    assert!(!compact_en.contains("Alt+1"), "{compact_en}");
+    assert!(!compact_en.contains("Alt+2"), "{compact_en}");
+    assert!(!compact_en.contains("Alt+3"), "{compact_en}");
     assert_no_box_chars(&compact_en, "84x34 compact en");
 
     // ansi and fallback theme handling
@@ -851,5 +854,346 @@ fn pty_ctrl_c_in_external_editor_does_not_kill_parent_and_nonzero_exit_reloads()
     assert!(
         status.success(),
         "parent anulus tui did not survive cleanly: {status:?}"
+    );
+}
+
+fn run_py_pty(script: &str, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new("python3");
+    cmd.arg("-c").arg(script).args(args);
+    cmd.output().expect("python3 PTY harness failed to spawn")
+}
+
+#[test]
+fn pty_kitty_keyboard_mouse_signals_eof_and_editor_sigterm_no_deadlock() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = CliFixture::new();
+    let sample_file = fixture.home_dir.join("root/sample.txt");
+    fs::write(&sample_file, "SIGNAL_TEST_FILE\n").unwrap();
+
+    // 1. Kitty keyboard capability & --no-mouse / no ?1002h checks on real PTY.
+    let kitty_script = r#"
+import os, pty, select, subprocess, sys, time
+bin_path, cfg_path, home_dir, data_dir, mode = sys.argv[1:]
+master, slave = pty.openpty()
+env = os.environ.copy()
+env["HOME"] = home_dir
+env["ANULUS_DATA_DIR"] = data_dir
+env["TERM"] = "xterm-256color"
+env.pop("TMUX", None)
+env.pop("KITTY_WINDOW_ID", None)
+env.pop("GHOSTTY_RESOURCES_DIR", None)
+env.pop("TERM_PROGRAM", None)
+args = [bin_path, "tui", cfg_path, "--standalone"]
+if mode == "ghostty":
+    env["GHOSTTY_RESOURCES_DIR"] = "/tmp"
+elif mode == "tmux":
+    env["GHOSTTY_RESOURCES_DIR"] = "/tmp"
+    env["TMUX"] = "/tmp/tmux-1,1,0"
+elif mode == "no_mouse":
+    args.append("--no-mouse")
+proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=os.setsid, close_fds=True)
+os.close(slave)
+buf = bytearray()
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if b"\x1b[?2026l" in buf:
+            break
+os.write(master, b"q")
+deadline = time.monotonic() + 5.0
+while proc.poll() is None and time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf.extend(chunk)
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf.extend(chunk)
+os.close(master)
+rc = proc.wait(timeout=3)
+assert rc == 0, f"rc={rc}"
+assert b"\x1b[?1002h" not in buf, "must not emit ?1002h"
+if mode == "ghostty":
+    assert b"\x1b[>1u" in buf, "missing kitty push"
+    assert b"\x1b[<u" in buf, "missing kitty pop"
+elif mode == "tmux":
+    assert b"\x1b[>1u" not in buf, "tmux must not emit kitty push"
+elif mode == "no_mouse":
+    assert b"\x1b[?1000h" not in buf, "--no-mouse must omit ?1000h"
+    assert b"\x1b[?1006h" not in buf, "--no-mouse must omit ?1006h"
+"#;
+    for mode in ["ghostty", "tmux", "no_mouse"] {
+        let out = run_py_pty(
+            kitty_script,
+            &[
+                BIN,
+                fixture.config_path.to_str().unwrap(),
+                fixture.home_dir.to_str().unwrap(),
+                fixture.data_dir.to_str().unwrap(),
+                mode,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "mode={mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. SIGTERM and SIGHUP emit complete EXIT_SEQ and restore cooked termios.
+    let sig_script = r#"
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+bin_path, cfg_path, home_dir, data_dir, sig_name = sys.argv[1:]
+sig = getattr(signal, sig_name)
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x24\x00\x78\x00\x00\x00\x00\x00")
+env = os.environ.copy()
+env["HOME"] = home_dir
+env["ANULUS_DATA_DIR"] = data_dir
+env["TERM"] = "xterm-256color"
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+proc = subprocess.Popen(
+    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+)
+buf = bytearray()
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        buf.extend(os.read(master, 4096))
+        if b"\x1b[?2026l" in buf:
+            break
+assert b"\x1b[?2026l" in buf, "initial frame missing"
+os.kill(proc.pid, sig)
+deadline = time.monotonic() + 5.0
+while proc.poll() is None and time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if chunk:
+            buf.extend(chunk)
+deadline2 = time.monotonic() + 0.5
+while time.monotonic() < deadline2:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if not r:
+        break
+    try:
+        chunk = os.read(master, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    buf.extend(chunk)
+attrs = termios.tcgetattr(slave)
+lflag = attrs[3]
+os.close(slave)
+os.close(master)
+rc = proc.wait(timeout=3)
+exit_seq = b"\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[?25h\x1b[?1049l"
+assert exit_seq in buf, f"{sig_name}: missing complete EXIT_SEQ in {buf[-200:]!r}"
+assert lflag & termios.ICANON, f"{sig_name}: ICANON not restored"
+assert lflag & termios.ECHO, f"{sig_name}: ECHO not restored"
+assert lflag & termios.ISIG, f"{sig_name}: ISIG not restored"
+assert rc == 0, f"{sig_name}: unexpected rc={rc}"
+"#;
+    for sig in ["SIGTERM", "SIGHUP"] {
+        let out = run_py_pty(
+            sig_script,
+            &[
+                BIN,
+                fixture.config_path.to_str().unwrap(),
+                fixture.home_dir.to_str().unwrap(),
+                fixture.data_dir.to_str().unwrap(),
+                sig,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "sig={sig} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 3. With SIGHUP ignored, closing PTY master exits in < 1s via InputClosed.
+    let eof_script = r#"
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+bin_path, cfg_path, home_dir, data_dir = sys.argv[1:]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x24\x00\x78\x00\x00\x00\x00\x00")
+env = os.environ.copy()
+env["HOME"] = home_dir
+env["ANULUS_DATA_DIR"] = data_dir
+env["TERM"] = "xterm-256color"
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+proc = subprocess.Popen(
+    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+)
+os.close(slave)
+buf = bytearray()
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        buf.extend(os.read(master, 4096))
+        if b"\x1b[?2026l" in buf:
+            break
+assert b"\x1b[?2026l" in buf, "initial frame missing"
+t0 = time.monotonic()
+os.close(master)
+rc = proc.wait(timeout=1.0)
+elapsed = time.monotonic() - t0
+assert elapsed < 1.0, f"EOF exit took {elapsed:.3f}s"
+assert rc == 0, f"EOF exit rc={rc}"
+"#;
+    let eof_out = run_py_pty(
+        eof_script,
+        &[
+            BIN,
+            fixture.config_path.to_str().unwrap(),
+            fixture.home_dir.to_str().unwrap(),
+            fixture.data_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        eof_out.status.success(),
+        "EOF test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&eof_out.stdout),
+        String::from_utf8_lossy(&eof_out.stderr)
+    );
+
+    // 4. Ctrl+G -> child traps SIGINT -> Ctrl+C -> returns to TUI -> SIGTERM exits cleanly (no deadlock).
+    let trap_editor = fixture.home_dir.join("trap_sigterm_editor.sh");
+    fs::write(
+        &trap_editor,
+        "#!/bin/sh\ntrap 'printf \"CHILD_EXIT_OK\\n\"; exit 0' INT\nprintf 'READY_FOR_SIGINT\\n'\ni=0\nwhile [ \"$i\" -lt 100 ]; do\n  sleep 0.05\n  i=$((i + 1))\ndone\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&trap_editor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let combo_script = r#"
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+bin_path, cfg_path, home_dir, data_dir, editor_path = sys.argv[1:]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x2a\x00\x9c\x00\x00\x00\x00\x00")
+env = os.environ.copy()
+env["HOME"] = home_dir
+env["ANULUS_DATA_DIR"] = data_dir
+env["TERM"] = "xterm-256color"
+env["VISUAL"] = editor_path
+env.pop("EDITOR", None)
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+proc = subprocess.Popen(
+    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+)
+def wait_for(needle, buf, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return True
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                break
+            if chunk:
+                buf.extend(chunk)
+    return needle in buf
+buf = bytearray()
+assert wait_for(b"\x1b[?2026l", buf), "no initial frame"
+os.write(master, b"\x10sample.txt\r")
+assert wait_for(b"SIGNAL_TEST_FILE", buf), "file preview missing"
+os.write(master, b"\x07")
+assert wait_for(b"READY_FOR_SIGINT", buf), "editor did not launch"
+os.write(master, b"\x03")
+assert wait_for(b"CHILD_EXIT_OK", buf), f"child did not trap SIGINT: {buf[-300:]!r}"
+# Wait for resume alt screen after editor returns.
+first_exit = buf.find(b"\x1b[?1049l")
+assert first_exit != -1, "missing suspend exit"
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if b"\x1b[?1049h" in buf[first_exit + 8:]:
+        break
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        buf.extend(os.read(master, 4096))
+assert b"\x1b[?1049h" in buf[first_exit + 8:], "missing resume enter"
+resume_end = len(buf)
+os.kill(proc.pid, signal.SIGTERM)
+deadline = time.monotonic() + 5.0
+while proc.poll() is None and time.monotonic() < deadline:
+    r, _, _ = select.select([master], [], [], 0.05)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if chunk:
+            buf.extend(chunk)
+attrs = termios.tcgetattr(slave)
+lflag = attrs[3]
+os.close(slave)
+os.close(master)
+rc = proc.wait(timeout=3)
+exit_seq = b"\x1b[?2026l\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[0 q\x1b[?25h\x1b[?1049l"
+assert exit_seq in buf[resume_end:], "missing final EXIT_SEQ after SIGTERM"
+assert (lflag & termios.ICANON) and (lflag & termios.ECHO) and (lflag & termios.ISIG), "termios not cooked"
+assert rc == 0, f"rc={rc}"
+"#;
+    let combo_out = run_py_pty(
+        combo_script,
+        &[
+            BIN,
+            fixture.config_path.to_str().unwrap(),
+            fixture.home_dir.to_str().unwrap(),
+            fixture.data_dir.to_str().unwrap(),
+            trap_editor.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        combo_out.status.success(),
+        "combo test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&combo_out.stdout),
+        String::from_utf8_lossy(&combo_out.stderr)
     );
 }
