@@ -125,12 +125,89 @@ fn options(
     Ok(options)
 }
 
+enum ParsedOptions {
+    Help,
+    Values {
+        config_path: Option<PathBuf>,
+        options: BTreeMap<String, String>,
+    },
+}
+
+fn options_with_config(
+    mut args: impl Iterator<Item = OsString>,
+    valued: &[&str],
+    switches: &[&str],
+) -> Result<ParsedOptions, Box<dyn Error>> {
+    let mut config_path = None;
+    let mut options = BTreeMap::new();
+    let mut positional_only = false;
+    while let Some(arg) = args.next() {
+        if !positional_only && arg == "--" {
+            positional_only = true;
+            continue;
+        }
+        if !positional_only && (arg == "-h" || arg == "--help") {
+            return Ok(ParsedOptions::Help);
+        }
+        if !positional_only
+            && let Some(flag) = arg.to_str()
+            && flag.starts_with('-')
+            && flag != "-"
+        {
+            let value = if valued.contains(&flag) {
+                args.next()
+                    .and_then(|next| next.into_string().ok())
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| format!("missing value for {flag}"))?
+            } else if switches.contains(&flag) {
+                String::new()
+            } else {
+                return Err(format!("unknown option: {flag}").into());
+            };
+            if options.insert(flag.into(), value).is_some() {
+                return Err(format!("duplicate option {flag}").into());
+            }
+            continue;
+        }
+        if config_path.is_some() {
+            return Err("unexpected extra positional argument".into());
+        }
+        config_path = Some(PathBuf::from(arg));
+    }
+    Ok(ParsedOptions::Values {
+        config_path,
+        options,
+    })
+}
+
 fn resolve_skills_root(exe: &Path, explicit: Option<String>) -> io::Result<PathBuf> {
+    resolve_skills_root_checked(exe, explicit, false)
+}
+
+fn resolve_skills_root_strict(exe: &Path, explicit: Option<String>) -> io::Result<PathBuf> {
+    resolve_skills_root_checked(exe, explicit, true)
+}
+
+fn resolve_skills_root_checked(
+    exe: &Path,
+    explicit: Option<String>,
+    require_manifest: bool,
+) -> io::Result<PathBuf> {
     if let Some(path) = explicit
         .map(PathBuf::from)
         .or_else(|| env::var_os("ANULUS_SKILLS").map(PathBuf::from))
     {
-        return std::path::absolute(path);
+        let resolved = anulus_core::normalize_lexical_absolute(&path)?;
+        if require_manifest && !resolved.join("level2-core/SKILL.md").is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "workflow skills directory is invalid (missing level2-core/SKILL.md): {}",
+                    resolved.display()
+                ),
+            ));
+        }
+        return Ok(resolved);
     }
     let mut bins = Vec::new();
     if let Some(dir) = exe
@@ -198,5 +275,7 @@ fn local_host() -> String {
 fn load(path: &Path) -> Result<Config, Box<dyn Error>> {
     let home =
         env::var_os("HOME").ok_or("HOME is required to resolve local configuration paths")?;
-    Ok(Config::load(path, Path::new(&home))?)
+    let normalized_path = anulus_core::normalize_lexical_absolute(path)?;
+    let normalized_home = anulus_core::normalize_lexical_absolute(Path::new(&home))?;
+    Ok(Config::load(&normalized_path, &normalized_home)?)
 }

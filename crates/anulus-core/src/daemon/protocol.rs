@@ -57,7 +57,10 @@ pub(crate) enum RpcRequest {
         client_id: Option<String>,
     },
     Shutdown,
-    ShutdownIfIdle,
+    ShutdownIfIdle {
+        #[serde(default)]
+        releasing_client_id: Option<String>,
+    },
     BusAddress,
     OverviewStatus,
     OverviewIfChanged {

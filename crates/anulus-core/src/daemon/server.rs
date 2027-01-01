@@ -99,6 +99,22 @@ impl DaemonInner {
         }
     }
 
+    pub(super) fn release_client(&mut self, client_id: &str) {
+        let lease_ids: Vec<u64> = self
+            .active_leases
+            .iter()
+            .filter(|(_, active)| active.as_str() == client_id)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lease_ids {
+            self.active_leases.remove(&id);
+            if let Some(stream) = self.lease_streams.remove(&id) {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        self.close_client_subscriptions(client_id);
+    }
+
     fn close_client_subscriptions(&mut self, client_id: &str) {
         if self
             .active_leases
@@ -169,13 +185,28 @@ fn bind_daemon_socket(dir: &Path, key: &str) -> io::Result<BoundSocket> {
     let direct = dir.join(format!("h-{short}.sock"));
     if direct.as_os_str().as_encoded_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
         let _ = fs::remove_file(&direct);
-        let listener = UnixListener::bind(&direct)?;
-        fs::set_permissions(&direct, fs::Permissions::from_mode(0o600))?;
-        return Ok(BoundSocket {
-            listener,
-            path: direct,
-            temp_dir: None,
-        });
+        match UnixListener::bind(&direct) {
+            Ok(listener) => {
+                fs::set_permissions(&direct, fs::Permissions::from_mode(0o600))?;
+                return Ok(BoundSocket {
+                    listener,
+                    path: direct,
+                    temp_dir: None,
+                });
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Unsupported
+                        | io::ErrorKind::PermissionDenied
+                        | io::ErrorKind::ReadOnlyFilesystem
+                        | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                // Fall back to short_socket_root() when data_dir cannot host Unix sockets.
+            }
+            Err(error) => return Err(error),
+        }
     }
     let root = short_socket_root();
     let temp_dir = tempfile::Builder::new()

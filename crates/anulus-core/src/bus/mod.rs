@@ -267,10 +267,26 @@ impl Bus {
         registry: Arc<Registry>,
         handler: impl Fn(Identity, Tool, Value) -> Value + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let suffix_len = "/anulus-bus-XXXXXX/bus.sock".len();
+        let preferred = env::temp_dir();
+        let root = if preferred.as_os_str().as_encoded_bytes().len() + suffix_len
+            <= crate::daemon::MAX_UNIX_SOCKET_PATH_BYTES
+        {
+            preferred
+        } else {
+            let short = crate::daemon::short_socket_root();
+            if short.as_os_str().as_encoded_bytes().len() + suffix_len
+                <= crate::daemon::MAX_UNIX_SOCKET_PATH_BYTES
+            {
+                short
+            } else {
+                PathBuf::from("/tmp")
+            }
+        };
         let directory = tempfile::Builder::new()
             .prefix("anulus-bus-")
             .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+            .tempdir_in(root)?;
         let path = directory.path().join("bus.sock");
         let listener = UnixListener::bind(&path)?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;

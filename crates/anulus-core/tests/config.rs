@@ -917,6 +917,7 @@ graphics_protocol = "ascii"
         theme: "catppuccin_mocha".into(),
         keymap: TuiKeymapMode::Default,
         graphics_protocol: TuiGraphicsProtocol::KittyUnicode,
+        editor: None,
     };
     let after_tui = after_full
         .save_tui_settings(updated_tui.clone(), &path)
@@ -1004,4 +1005,74 @@ fn resolves_default_config_and_data_paths_with_expected_precedence() {
         resolve_default_data_dir(Some(OsStr::new("  ")), None, home),
         expected_home_fallback
     );
+}
+
+#[test]
+fn save_config_rejects_read_only_0444_file_and_supports_tui_editor_field() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let path = root.join("config.toml");
+    let source = r#"
+[level1]
+id = "root"
+path = "root"
+
+[engines.demo]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "demo" }]
+
+[tui]
+language = "en"
+theme = "catppuccin_mocha"
+editor = ["nvim", "--clean"]
+"#;
+    fs::write(&path, source).unwrap();
+
+    // TuiConfig.editor loads cleanly and is preserved across save_tui_settings.
+    let loaded = Config::load(&path, &home).unwrap();
+    assert_eq!(
+        loaded.tui.editor,
+        Some(vec!["nvim".to_owned(), "--clean".to_owned()])
+    );
+
+    let mut next_tui = loaded.tui.clone();
+    next_tui.theme = "tokyonight_night".into();
+    let saved = loaded.save_tui_settings(next_tui, &path).unwrap();
+    assert_eq!(
+        saved.tui.editor,
+        Some(vec!["nvim".to_owned(), "--clean".to_owned()])
+    );
+
+    // 0444 read-only config must not be overwritten via rename(2).
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let before = fs::read(&path).unwrap();
+    let mut attempt_tui = saved.tui.clone();
+    attempt_tui.language = TuiLanguage::Zh;
+    assert!(saved.save_tui_settings(attempt_tui, &path).is_err());
+    assert!(
+        saved
+            .save_host_daemon_settings(HostDaemonConfig::default(), &path)
+            .is_err()
+    );
+    let mut runtime = saved.runtime_settings();
+    runtime.confirm_before_dispatch = true;
+    assert!(Config::save_runtime_settings(&path, &home, &runtime).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // Legacy config lacking [tui].editor continues to parse with editor = None.
+    let legacy = source.replace("editor = [\"nvim\", \"--clean\"]\n", "");
+    let legacy_cfg = Config::parse(&legacy, &root, &home).unwrap();
+    assert_eq!(legacy_cfg.tui.editor, None);
+
+    // Invalid [tui].editor is rejected.
+    let bad = source.replace("[\"nvim\", \"--clean\"]", "[\"\"]");
+    assert!(Config::parse(&bad, &root, &home).is_err());
 }

@@ -65,6 +65,25 @@ fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
+/// Convert `path` to an absolute path and fold `.` / `..` components lexically
+/// without dereferencing symbolic links.
+pub fn normalize_lexical_absolute(path: &Path) -> io::Result<PathBuf> {
+    let absolute = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for part in absolute.components() {
+        match part {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(part.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            Component::Normal(name) => normalized.push(name),
+        }
+    }
+    Ok(normalized)
+}
+
 /// Resolve existing ancestors and keep a missing suffix, without normalizing away traversal.
 pub(crate) fn resolve_absolute(path: &Path) -> io::Result<PathBuf> {
     if !path.is_absolute() {

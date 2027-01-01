@@ -1,11 +1,15 @@
 use std::fs::File;
 use std::io;
 use std::path::Path;
+use std::process::{Command, ExitStatus};
 
 #[cfg(unix)]
 mod imp {
     use super::*;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
+    use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicI32, Ordering};
     use std::sync::{Mutex, MutexGuard};
 
@@ -103,6 +107,111 @@ mod imp {
         }
         Ok(file)
     }
+
+    pub fn open_regular_file_nonblocking(path: &Path) -> io::Result<File> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)?;
+        let ft = file.metadata()?.file_type();
+        if !ft.is_file() {
+            let msg = if ft.is_dir() {
+                "cannot open directory as a file"
+            } else if ft.is_fifo() {
+                "cannot open named pipe (FIFO)"
+            } else if ft.is_socket() {
+                "cannot open socket"
+            } else {
+                "cannot open special device file"
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, msg));
+        }
+        Ok(file)
+    }
+
+    pub fn is_path_writable(path: &Path) -> io::Result<bool> {
+        let meta = std::fs::metadata(path)?;
+        if meta.permissions().readonly() {
+            return Ok(false);
+        }
+        let c_path = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+        // SAFETY: c_path is a valid NUL-terminated C string passed to access(2).
+        if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } == 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if matches!(error.raw_os_error(), Some(libc::EACCES) | Some(libc::EROFS)) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    pub fn run_interactive_command_ignoring_sigint(
+        command: &mut Command,
+    ) -> io::Result<ExitStatus> {
+        const IGNORED: [libc::c_int; 2] = [libc::SIGINT, libc::SIGQUIT];
+        let _lock = INSTALL_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut previous = Vec::with_capacity(IGNORED.len());
+        // SAFETY: zeroed sigaction is initialized before passing to sigaction(2).
+        let mut ignore: libc::sigaction = unsafe { std::mem::zeroed() };
+        ignore.sa_sigaction = libc::SIG_IGN;
+        // SAFETY: ignore.sa_mask is a valid writable sigset_t.
+        if unsafe { libc::sigemptyset(&mut ignore.sa_mask) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        for signal in IGNORED {
+            // SAFETY: zeroed sigaction receives the previous disposition.
+            let mut old: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: setting SIG_IGN is always safe for SIGINT/SIGQUIT.
+            if unsafe { libc::sigaction(signal, &ignore, &mut old) } != 0 {
+                let error = io::Error::last_os_error();
+                for (installed, old_action) in previous.into_iter().rev() {
+                    // SAFETY: restoring previously saved valid sigaction.
+                    unsafe {
+                        libc::sigaction(installed, &old_action, std::ptr::null_mut());
+                    }
+                }
+                return Err(error);
+            }
+            previous.push((signal, old));
+        }
+
+        struct RestoreSignals(Vec<(libc::c_int, libc::sigaction)>);
+        impl Drop for RestoreSignals {
+            fn drop(&mut self) {
+                for (signal, old_action) in self.0.drain(..).rev() {
+                    // SAFETY: restoring previously saved valid sigaction.
+                    unsafe {
+                        libc::sigaction(signal, &old_action, std::ptr::null_mut());
+                    }
+                }
+            }
+        }
+        let _restore = RestoreSignals(previous);
+
+        // SAFETY: pre_exec closure only invokes async-signal-safe sigemptyset/sigaction
+        // with SIG_DFL and performs no allocation.
+        unsafe {
+            command.pre_exec(|| {
+                let mut dfl: libc::sigaction = std::mem::zeroed();
+                dfl.sa_sigaction = libc::SIG_DFL;
+                if libc::sigemptyset(&mut dfl.sa_mask) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                for signal in [libc::SIGINT, libc::SIGQUIT] {
+                    if libc::sigaction(signal, &dfl, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        command.status()
+    }
 }
 
 #[cfg(not(unix))]
@@ -138,9 +247,32 @@ mod imp {
             "character device nofollow open requires Unix",
         ))
     }
+
+    pub fn open_regular_file_nonblocking(path: &Path) -> io::Result<File> {
+        if !std::fs::metadata(path)?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        File::open(path)
+    }
+
+    pub fn is_path_writable(path: &Path) -> io::Result<bool> {
+        Ok(!std::fs::metadata(path)?.permissions().readonly())
+    }
+
+    pub fn run_interactive_command_ignoring_sigint(
+        command: &mut Command,
+    ) -> io::Result<ExitStatus> {
+        command.status()
+    }
 }
 
-pub use imp::{TerminationSignalGuard, open_char_device_nofollow, open_directory_nofollow};
+pub use imp::{
+    TerminationSignalGuard, is_path_writable, open_char_device_nofollow, open_directory_nofollow,
+    open_regular_file_nonblocking, run_interactive_command_ignoring_sigint,
+};
 
 #[cfg(all(test, unix))]
 mod tests {

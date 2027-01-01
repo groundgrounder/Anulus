@@ -7,14 +7,22 @@ use super::{
 };
 use crate::{
     Config, EngineCatalogEntry, RuntimeSettings, StatsFilter, StatsReport, WorkspacesConfig,
-    config::EngineConfig,
+    config::{EngineConfig, HostUiClosePolicy},
     ledger::EventKind,
     orchestrator::HostError,
     routing::{ProfileDescriptions, Profiles},
 };
 use anulus_agent::ProbeOutcome;
 use serde_json::Value;
-use std::{collections::BTreeMap, path::Path, sync::Arc, sync::atomic::AtomicBool, time::Duration};
+use std::{
+    collections::BTreeMap,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 impl DaemonClient {
     pub fn configured_profiles(&self) -> Profiles {
@@ -275,17 +283,27 @@ impl DaemonClient {
         let toml_source = loaded.to_raw_toml().map_err(HostError::operation)?;
         let base_dir = loaded.base_dir().to_path_buf();
         let home_dir = loaded.home_dir().to_path_buf();
+        let auto_stop = loaded.host.on_ui_close == HostUiClosePolicy::AutoStop;
         self.call_unit(RpcRequest::ApplyConfig {
             toml_source,
             base_dir,
             home_dir,
-        })
+        })?;
+        self.auto_stop_on_close.store(auto_stop, Ordering::Release);
+        Ok(())
     }
 
     pub fn reload_config(&self, path: &Path) -> Result<(), HostError> {
         self.call_unit(RpcRequest::ReloadConfig {
             path: path.to_path_buf(),
-        })
+        })?;
+        if let Ok(loaded) = Config::load(path, &self.home_dir) {
+            self.auto_stop_on_close.store(
+                loaded.host.on_ui_close == HostUiClosePolicy::AutoStop,
+                Ordering::Release,
+            );
+        }
+        Ok(())
     }
 
     pub fn record_human_event(

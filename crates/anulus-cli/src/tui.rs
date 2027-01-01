@@ -5,6 +5,7 @@ use anulus_core::{
 };
 use anulus_tui::{TuiLaunchOptions, i18n::parse_language_arg};
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     ffi::OsString,
@@ -27,26 +28,18 @@ const VALUED_OPTIONS: &[&str] = &[
 ];
 const SWITCH_OPTIONS: &[&str] = &["--standalone"];
 
-pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
-    let first = args.next();
-    let (explicit_config, remaining): (Option<PathBuf>, Vec<OsString>) = match first {
-        Some(arg) if arg == "-h" || arg == "--help" => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some(arg) if !arg.to_string_lossy().starts_with("--") => {
-            (Some(PathBuf::from(arg)), args.collect())
-        }
-        Some(arg) => {
-            let mut rest = Vec::with_capacity(1);
-            rest.push(arg);
-            rest.extend(args);
-            (None, rest)
-        }
-        None => (None, Vec::new()),
-    };
-
-    let mut opts = super::options(remaining.into_iter(), VALUED_OPTIONS, SWITCH_OPTIONS)?;
+pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dyn Error>> {
+    let (explicit_config, mut opts) =
+        match super::options_with_config(args, VALUED_OPTIONS, SWITCH_OPTIONS)? {
+            super::ParsedOptions::Help => {
+                println!("{USAGE}");
+                return Ok(());
+            }
+            super::ParsedOptions::Values {
+                config_path,
+                options,
+            } => (config_path, options),
+        };
     let lang_override = opts
         .remove("--lang")
         .map(|raw| {
@@ -87,14 +80,19 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
     let env_standalone = env::var("ANULUS_STANDALONE_HOST")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    let standalone = standalone_flag || env_standalone || !config.host.shared_daemon;
+    let standalone =
+        standalone_flag || dump_frame.is_some() || env_standalone || !config.host.shared_daemon;
 
     let exe = env::current_exe()?;
-    let skills_root = super::resolve_skills_root(&exe, skills_root_option)?;
+    let skills_root = super::resolve_skills_root_strict(&exe, skills_root_option)?;
     let mut host_options = HostOptions::new(super::local_host(), exe, skills_root);
     host_options = host_options.with_data_dir(data_dir);
     if let Some(path_env) = env::var_os("PATH") {
         host_options = host_options.with_path_env(path_env);
+    }
+    let inherited_proxy_env = collect_inherited_proxy_env();
+    if !inherited_proxy_env.is_empty() {
+        host_options = host_options.with_inherited_proxy_env(inherited_proxy_env);
     }
 
     let launch_options = TuiLaunchOptions {
@@ -180,11 +178,35 @@ fn parse_dimensions(raw: &str) -> Result<(u16, u16), Box<dyn Error>> {
     Ok((cols, rows))
 }
 
+fn collect_inherited_proxy_env() -> BTreeMap<OsString, OsString> {
+    const KEYS: &[&str] = &[
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "FTP_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "ftp_proxy",
+        "no_proxy",
+    ];
+    let mut out = BTreeMap::new();
+    for key in KEYS {
+        if let Some(value) = env::var_os(key)
+            && !value.as_encoded_bytes().contains(&0)
+        {
+            out.insert(OsString::from(key), value);
+        }
+    }
+    out
+}
+
 fn resolve_home_dir() -> Result<PathBuf, Box<dyn Error>> {
     let raw = env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or("HOME is required to resolve configuration paths")?;
-    Ok(std::path::absolute(raw)?)
+    Ok(anulus_core::normalize_lexical_absolute(&raw)?)
 }
 
 fn resolve_config_path(
@@ -197,12 +219,12 @@ fn resolve_config_path(
         env::var_os("XDG_CONFIG_HOME").as_deref(),
         home_dir,
     );
-    Ok(std::path::absolute(path)?)
+    Ok(anulus_core::normalize_lexical_absolute(&path)?)
 }
 
 fn resolve_data_dir(home_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
     let env_data = env::var_os("ANULUS_DATA_DIR");
     let xdg_data = env::var_os("XDG_DATA_HOME");
     let path = resolve_default_data_dir(env_data.as_deref(), xdg_data.as_deref(), home_dir);
-    Ok(std::path::absolute(path)?)
+    Ok(anulus_core::normalize_lexical_absolute(&path)?)
 }

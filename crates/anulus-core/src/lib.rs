@@ -33,6 +33,7 @@ pub use orchestrator::{
     ProtocolSessionOverview, QueuedUserTurn, SessionExit, SessionOverview, TaskOverview,
     TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
 };
+pub use paths::normalize_lexical_absolute;
 pub use routing::{
     ProfileDescriptions, RECOMMENDED_PROFILES, REQUIRED_PROFILES, StackCandidate,
     default_profile_description,

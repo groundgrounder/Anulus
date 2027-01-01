@@ -20,6 +20,7 @@ use protocol::{
     read_frame_buffered, sha256_hex, write_frame,
 };
 use std::{
+    ffi::OsStr,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, BufReader, Read, Write},
     os::unix::{
@@ -199,6 +200,64 @@ pub(crate) fn short_socket_root() -> PathBuf {
     PathBuf::from("/tmp")
 }
 
+pub(crate) fn remove_socket_and_temp_dir(socket_path: &Path) {
+    let _ = fs::remove_file(socket_path);
+    if socket_path.file_name() == Some(OsStr::new("h.sock"))
+        && let Some(parent) = socket_path.parent()
+        && parent
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.starts_with("anulus-d-"))
+        && fs::symlink_metadata(parent)
+            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+    {
+        let _ = fs::remove_dir(parent);
+    }
+}
+
+pub(crate) fn is_daemon_lock_free(lock_path: &Path) -> bool {
+    match fs::symlink_metadata(lock_path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Ok(_) => open_lock_file(lock_path)
+            .and_then(|file| match file.try_lock() {
+                Ok(()) => Ok(true),
+                Err(fs::TryLockError::WouldBlock) => Ok(false),
+                Err(fs::TryLockError::Error(error)) => Err(error),
+            })
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Remove a stale endpoint file and its socket/temp directory only while holding the daemon lock.
+pub(crate) fn cleanup_stale_endpoint_if_unlocked(
+    ep_path: &Path,
+    lock_path: &Path,
+    fallback_socket: Option<&Path>,
+) -> bool {
+    let Ok(lock) = open_lock_file(lock_path) else {
+        return false;
+    };
+    if !matches!(lock.try_lock(), Ok(())) {
+        return false;
+    }
+    let current_socket = read_endpoint(ep_path)
+        .ok()
+        .flatten()
+        .map(|ep| ep.socket_path);
+    let _ = fs::remove_file(ep_path);
+    if let Some(socket) = current_socket.as_deref() {
+        remove_socket_and_temp_dir(socket);
+    }
+    if let Some(fallback) = fallback_socket
+        && current_socket.as_deref() != Some(fallback)
+    {
+        remove_socket_and_temp_dir(fallback);
+    }
+    drop(lock);
+    true
+}
+
 pub(crate) fn connect_socket(path: &Path) -> io::Result<UnixStream> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
@@ -206,9 +265,7 @@ pub(crate) fn connect_socket(path: &Path) -> io::Result<UnixStream> {
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionRefused
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                 ) && path.exists() =>
             {
                 let remaining = deadline.saturating_duration_since(Instant::now());
@@ -262,12 +319,22 @@ pub fn query_status(config_path: &Path, data_dir: &Path) -> io::Result<DaemonSta
     let key = instance_key(config_path, data_dir)?;
     let dir = daemon_dir(data_dir);
     let ep_path = endpoint_path(&dir, &key);
+    let lock_path = daemon_lock_path(&dir, &key);
     let Ok(Some(endpoint)) = read_endpoint(&ep_path) else {
+        if ep_path.exists() {
+            cleanup_stale_endpoint_if_unlocked(&ep_path, &lock_path, None);
+        }
         return Ok(stopped_status(config_path, data_dir));
     };
+    if cleanup_stale_endpoint_if_unlocked(&ep_path, &lock_path, Some(&endpoint.socket_path)) {
+        return Ok(stopped_status(config_path, data_dir));
+    }
     match rpc_call(&endpoint, RpcRequest::Status, RPC_TIMEOUT) {
         Ok(RpcResponse::Status { value }) => Ok(value),
-        _ => Ok(stopped_status(config_path, data_dir)),
+        _ => {
+            cleanup_stale_endpoint_if_unlocked(&ep_path, &lock_path, Some(&endpoint.socket_path));
+            Ok(stopped_status(config_path, data_dir))
+        }
     }
 }
 
@@ -281,6 +348,9 @@ pub fn stop_daemon(config_path: &Path, data_dir: &Path, timeout: Duration) -> io
     let Some(endpoint) = read_endpoint(&ep_path)? else {
         return Ok(false);
     };
+    if cleanup_stale_endpoint_if_unlocked(&ep_path, &lock_path, Some(&endpoint.socket_path)) {
+        return Ok(false);
+    }
     let sent_stop = match rpc_call(&endpoint, RpcRequest::Shutdown, RPC_TIMEOUT) {
         Ok(RpcResponse::Unit) => true,
         Ok(RpcResponse::Error { error }) => {
@@ -289,32 +359,17 @@ pub fn stop_daemon(config_path: &Path, data_dir: &Path, timeout: Duration) -> io
         Ok(_) => return Err(io::Error::other("unexpected daemon shutdown response")),
         Err(_) => false,
     };
-    if !sent_stop {
-        // Confirm whether the lock is actually unheld (stale endpoint) or still shutting down.
-        if lock_path.exists()
-            && let Ok(lock) = open_lock_file(&lock_path)
-            && matches!(lock.try_lock(), Ok(()))
-        {
-            let _ = fs::remove_file(&ep_path);
-            let _ = fs::remove_file(&endpoint.socket_path);
-            return Ok(false);
-        }
+    if !sent_stop
+        && cleanup_stale_endpoint_if_unlocked(&ep_path, &lock_path, Some(&endpoint.socket_path))
+    {
+        return Ok(false);
     }
     let deadline = Instant::now() + timeout;
     loop {
         let ep_gone = !ep_path.exists();
-        let lock_free = match fs::symlink_metadata(&lock_path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Ok(_) => open_lock_file(&lock_path)
-                .and_then(|file| match file.try_lock() {
-                    Ok(()) => Ok(true),
-                    Err(fs::TryLockError::WouldBlock) => Ok(false),
-                    Err(fs::TryLockError::Error(error)) => Err(error),
-                })
-                .unwrap_or(false),
-            Err(_) => false,
-        };
+        let lock_free = is_daemon_lock_free(&lock_path);
         if ep_gone && lock_free {
+            remove_socket_and_temp_dir(&endpoint.socket_path);
             return Ok(true);
         }
         if Instant::now() >= deadline {

@@ -155,6 +155,8 @@ pub struct TuiConfig {
     pub theme: String,
     pub keymap: TuiKeymapMode,
     pub graphics_protocol: TuiGraphicsProtocol,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor: Option<Vec<String>>,
 }
 
 impl Default for TuiConfig {
@@ -164,6 +166,7 @@ impl Default for TuiConfig {
             theme: "catppuccin_mocha".into(),
             keymap: TuiKeymapMode::Default,
             graphics_protocol: TuiGraphicsProtocol::Auto,
+            editor: None,
         }
     }
 }
@@ -175,6 +178,7 @@ impl TuiConfig {
                 "tui.theme must be nonblank and contain no control characters".into(),
             ));
         }
+        validate_editor_named("tui.editor", self.editor.as_deref())?;
         Ok(())
     }
 }
@@ -571,13 +575,17 @@ impl RuntimeSettings {
 }
 
 fn validate_editor(editor: Option<&[String]>) -> Result<(), ConfigError> {
+    validate_editor_named("external_editor", editor)
+}
+
+fn validate_editor_named(field: &str, editor: Option<&[String]>) -> Result<(), ConfigError> {
     if let Some(args) = editor
         && (args.first().is_none_or(|program| !nonblank(program))
             || args.iter().any(|arg| arg.contains('\0')))
     {
-        return Err(ConfigError::Invalid(
-            "external_editor requires a nonempty program and NUL-free arguments".into(),
-        ));
+        return Err(ConfigError::Invalid(format!(
+            "{field} requires a nonempty program and NUL-free arguments"
+        )));
     }
     Ok(())
 }
@@ -1114,6 +1122,13 @@ impl Config {
                 table.set("theme", toml_edit::Value::from(tui.theme.as_str()));
                 table.set("keymap", toml_edit::Value::from(keymap));
                 table.set("graphics_protocol", toml_edit::Value::from(proto));
+                if let Some(editor) = &tui.editor {
+                    let mut array = toml_edit::Array::new();
+                    for part in editor {
+                        array.push(part.as_str());
+                    }
+                    table.set("editor", toml_edit::Value::Array(array));
+                }
                 Ok(())
             },
             |_| Ok(()),
@@ -1388,6 +1403,14 @@ impl Config {
         locked_file
             .read_to_string(&mut original)
             .map_err(path_error("read configuration"))?;
+        if !crate::agent::is_path_writable(&path)
+            .map_err(path_error("configuration permissions"))?
+        {
+            return Err(ConfigError::Path {
+                context: "configuration file is read-only".into(),
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            });
+        }
         let mut document: toml::Table = toml::from_str(&original)?;
         let disk = Self::parse(&original, base, home)?;
         update(&mut document, &disk)?;
@@ -1458,6 +1481,14 @@ impl Config {
         locked_file
             .read_to_string(&mut original)
             .map_err(path_error("read configuration"))?;
+        if !crate::agent::is_path_writable(&path)
+            .map_err(path_error("configuration permissions"))?
+        {
+            return Err(ConfigError::Path {
+                context: "configuration file is read-only".into(),
+                source: io::Error::from(io::ErrorKind::PermissionDenied),
+            });
+        }
         let mut doc: toml_edit::DocumentMut = original
             .parse()
             .map_err(|error: toml_edit::TomlError| ConfigError::Invalid(error.to_string()))?;
@@ -2301,6 +2332,7 @@ graphics_protocol = "auto"
             theme: "tokyonight_night".into(),
             keymap: TuiKeymapMode::Vim,
             graphics_protocol: TuiGraphicsProtocol::KittyUnicode,
+            editor: None,
         };
         let after_tui = loaded.save_tui_settings(next_tui.clone(), &path).unwrap();
 

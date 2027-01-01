@@ -30,9 +30,10 @@ impl CliDaemonFixture {
     fn new(deep_data_dir: bool, idle_timeout_sec: u64, on_ui_close: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
-        for name in ["root", WORKSPACE, "skills"] {
+        for name in ["root", WORKSPACE, "skills/level2-core"] {
             fs::create_dir_all(root.join(name)).unwrap();
         }
+        fs::write(root.join("skills/level2-core/SKILL.md"), "# skill\n").unwrap();
         let data_dir = if deep_data_dir {
             let deep = root.join(
                 "long-segment-alpha-0123456789/long-segment-beta-0123456789/long-segment-gamma-0123456789/data",
@@ -333,4 +334,208 @@ fn auto_stop_policy_stops_idle_daemon_on_ui_close() {
     wait_until("auto_stop daemon exited", Duration::from_secs(5), || {
         fixture.status_json()["running"] == false
     });
+}
+
+#[test]
+fn auto_stop_policy_is_reliable_across_ten_cycles_and_reload_updates_live_client() {
+    let fixture = CliDaemonFixture::new(false, 86_400, "auto_stop");
+    for trial in 0..10 {
+        let client = AnulusHost::attach_or_spawn(
+            &fixture.config_path,
+            &fixture.root,
+            fixture.load_config(),
+            fixture.options(),
+        )
+        .unwrap();
+        assert!(client.is_remote(), "trial {trial}");
+        client.request_session_shutdown();
+        drop(client);
+        wait_until(
+            &format!("auto_stop cycle {trial} exited"),
+            Duration::from_secs(5),
+            || fixture.status_json()["running"] == false,
+        );
+    }
+
+    // Start in detach mode, reload config switching to auto_stop, and verify exit stops daemon.
+    let detach_fixture = CliDaemonFixture::new(false, 86_400, "detach");
+    let client = AnulusHost::attach_or_spawn(
+        &detach_fixture.config_path,
+        &detach_fixture.root,
+        detach_fixture.load_config(),
+        detach_fixture.options(),
+    )
+    .unwrap();
+    assert_eq!(detach_fixture.status_json()["running"], true);
+    let updated = fs::read_to_string(&detach_fixture.config_path)
+        .unwrap()
+        .replace("on_ui_close = \"detach\"", "on_ui_close = \"auto_stop\"");
+    fs::write(&detach_fixture.config_path, updated).unwrap();
+    client.reload_config(&detach_fixture.config_path).unwrap();
+    client.request_session_shutdown();
+    drop(client);
+    wait_until(
+        "reloaded auto_stop daemon exited",
+        Duration::from_secs(5),
+        || detach_fixture.status_json()["running"] == false,
+    );
+}
+
+#[test]
+fn sigkill_stale_socket_recovers_fast_cleans_temp_dir_and_reaps_zombie() {
+    let fixture = CliDaemonFixture::new(true, 60, "detach");
+    let mut child = Command::new(BIN)
+        .args(["daemon", "serve"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.root)
+        .args(["--host-id", "cli-test", "--skills-root"])
+        .arg(&fixture.skills_dir)
+        .args(["--idle-timeout-ms", "60000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(
+        "daemon ready before sigkill",
+        Duration::from_secs(5),
+        || fixture.status_json()["running"] == true,
+    );
+    let status = fixture.status_json();
+    let old_socket = PathBuf::from(status["socket_path"].as_str().unwrap());
+    let old_dir = old_socket.parent().unwrap().to_path_buf();
+    assert!(old_socket.exists());
+    assert!(old_dir.exists());
+
+    child.kill().unwrap();
+    let _ = child.wait();
+
+    let started = Instant::now();
+    let stale_status = fixture.status_json();
+    let status_elapsed = started.elapsed();
+    assert_eq!(stale_status["running"], false);
+    assert!(
+        status_elapsed < Duration::from_millis(500),
+        "stale daemon status took {status_elapsed:?}"
+    );
+    assert!(!old_socket.exists(), "stale socket remained");
+    assert!(!old_dir.exists(), "stale anulus-d-* dir remained");
+
+    // Verify re-attach after another SIGKILL cleans stale temp dir and leaves no zombie after stop.
+    let client = AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        fixture.options(),
+    )
+    .unwrap();
+    let live_status = fixture.status_json();
+    assert_eq!(live_status["running"], true);
+    let pid = live_status["pid"].as_u64().unwrap();
+    let stopped = fixture.stop_json();
+    assert_eq!(stopped["was_running"], true);
+
+    thread::sleep(Duration::from_millis(250));
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some(after_comm) = stat.rsplit(')').next()
+        {
+            let state = after_comm.split_whitespace().next().unwrap_or("");
+            assert_ne!(
+                state, "Z",
+                "auto-spawned daemon left zombie process: {stat}"
+            );
+        }
+    }
+    let _ = pid;
+    drop(client);
+}
+
+#[test]
+fn attach_or_spawn_surfaces_daemon_startup_stderr() {
+    let fixture = CliDaemonFixture::new(false, 60, "detach");
+    let failing = fixture.root.join("failing_daemon.sh");
+    fs::write(
+        &failing,
+        "#!/bin/sh\necho 'CUSTOM_DAEMON_STDERR_MARKER' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+    let opts = HostOptions::new("cli-test", failing, fixture.skills_dir.clone())
+        .with_data_dir(fixture.data_dir.clone());
+    let err = match AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        opts,
+    ) {
+        Ok(_) => panic!("expected failing daemon spawn to return error"),
+        Err(err) => err.to_string(),
+    };
+    assert!(
+        err.contains("CUSTOM_DAEMON_STDERR_MARKER"),
+        "expected stderr detail in error, got: {err}"
+    );
+}
+
+#[test]
+fn symlink_config_shared_daemon_resolves_symlink_parent_workspace() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let real_dir = root.join("real");
+    let link_dir = root.join("link");
+    let data_dir = root.join("data");
+    let skills_dir = root.join("skills/level2-core");
+    for dir in [
+        real_dir.join("rel_ws"),
+        link_dir.join("rel_ws"),
+        data_dir.clone(),
+        skills_dir.clone(),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(skills_dir.join("SKILL.md"), "# skill\n").unwrap();
+    fs::write(real_dir.join("rel_ws/marker.txt"), "FROM_REAL_DIR\n").unwrap();
+    fs::write(link_dir.join("rel_ws/marker.txt"), "FROM_LINK_DIR\n").unwrap();
+    let real_cfg = real_dir.join("config.toml");
+    let link_cfg = link_dir.join("config.toml");
+    fs::write(
+        &real_cfg,
+        r#"
+[level1]
+id = "ws"
+path = "rel_ws"
+
+[engines.demo]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "demo" }]
+
+[host]
+shared_daemon = true
+idle_timeout_sec = 60
+on_ui_close = "auto_stop"
+"#,
+    )
+    .unwrap();
+    symlink(&real_cfg, &link_cfg).unwrap();
+
+    let cfg = Config::load(&link_cfg, &root).unwrap();
+    assert_eq!(cfg.level1.path, link_dir.join("rel_ws"));
+    let opts = HostOptions::new("cli-test", PathBuf::from(BIN), root.join("skills"))
+        .with_data_dir(data_dir);
+    let client = AnulusHost::attach_or_spawn(&link_cfg, &root, cfg, opts).unwrap();
+    let overview = client.overview_status().unwrap();
+    let ws = overview.workspaces.iter().find(|w| w.id == "ws").unwrap();
+    assert_eq!(ws.path, link_dir.join("rel_ws"));
+    client.request_session_shutdown();
+    drop(client);
 }

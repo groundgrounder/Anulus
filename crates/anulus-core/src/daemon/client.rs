@@ -1,8 +1,8 @@
 //! Remote client for the single-instance shared host daemon.
 
 use super::{
-    autostart_lock_path, canonicalize_key_path, connect_socket, daemon_lock_path, endpoint_path,
-    ensure_daemon_dir, instance_key, open_lock_file,
+    autostart_lock_path, canonicalize_key_path, cleanup_stale_endpoint_if_unlocked, connect_socket,
+    daemon_lock_path, endpoint_path, ensure_daemon_dir, instance_key, open_lock_file,
     protocol::{
         AuthEnvelope, MAX_RPC_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, RPC_TIMEOUT, RpcRequest,
         RpcResponse, SubscribeFrame, read_frame_buffered, write_frame,
@@ -17,6 +17,7 @@ use crate::{
     config::HostUiClosePolicy,
     engines::Observability,
     orchestrator::{HostError, HostOptions, SessionRequest},
+    paths::normalize_lexical_absolute,
 };
 use anulus_agent::{
     ApprovalDecision, ApprovalId, EngineSessionId, ReplayedEntry, SessionControls, UserInputId,
@@ -25,11 +26,10 @@ use anulus_agent::{
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
-    fs,
-    io::BufReader,
+    io::{BufReader, Read},
     net::Shutdown,
     os::unix::{net::UnixStream, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -42,6 +42,30 @@ use std::{
 
 const AUTOSTART_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTOSTART_POLL_DELAY: Duration = Duration::from_millis(15);
+const MAX_CAPTURED_STDERR_BYTES: usize = 4096;
+const STDERR_DRAIN_WAIT: Duration = Duration::from_millis(200);
+
+struct SpawnedDaemon {
+    child: Child,
+    stderr: Arc<Mutex<Vec<u8>>>,
+    stderr_done: mpsc::Receiver<()>,
+}
+
+impl SpawnedDaemon {
+    fn captured_stderr(&self) -> String {
+        let _ = self.stderr_done.recv_timeout(STDERR_DRAIN_WAIT);
+        let bytes = self.stderr.lock().unwrap();
+        String::from_utf8_lossy(&bytes).trim().to_owned()
+    }
+
+    fn reap_in_background(mut self) {
+        let _ = thread::Builder::new()
+            .name("anulus-daemon-reaper".into())
+            .spawn(move || {
+                let _ = self.child.wait();
+            });
+    }
+}
 
 struct ActiveSubscription {
     sub_id: u64,
@@ -54,9 +78,10 @@ struct ActiveSubscription {
 pub struct DaemonClient {
     endpoint: EndpointInfo,
     client_id: String,
+    pub(super) home_dir: PathBuf,
     lease_stream: Mutex<Option<UnixStream>>,
     subscriptions: Arc<Mutex<Vec<ActiveSubscription>>>,
-    auto_stop_on_close: bool,
+    pub(super) auto_stop_on_close: AtomicBool,
     detached: AtomicBool,
     cached_bus_address: Mutex<String>,
     pub(super) stopping: Arc<AtomicBool>,
@@ -78,14 +103,16 @@ impl DaemonClient {
             .data_dir
             .as_deref()
             .ok_or_else(|| HostError::invalid("shared daemon requires data_dir"))?;
-        let config_path = canonicalize_key_path(config_path)
+        // Keep the logical symlink path for `anulus daemon serve` so relative workspace
+        // entries resolve against the same parent directory as `--standalone`.
+        let logical_config_path = normalize_lexical_absolute(config_path)
             .map_err(|error| HostError::invalid(format!("config path: {error}")))?;
-        let home_dir = canonicalize_key_path(home_dir)
+        let home_dir = normalize_lexical_absolute(home_dir)
             .map_err(|error| HostError::invalid(format!("home directory: {error}")))?;
         let data_dir = canonicalize_key_path(data_dir_raw)
             .map_err(|error| HostError::invalid(format!("data directory: {error}")))?;
         let dir = ensure_daemon_dir(&data_dir).map_err(HostError::operation)?;
-        let key = instance_key(&config_path, &data_dir).map_err(HostError::operation)?;
+        let key = instance_key(&logical_config_path, &data_dir).map_err(HostError::operation)?;
         let ep_path = endpoint_path(&dir, &key);
         let daemon_lock = daemon_lock_path(&dir, &key);
         let autostart_lock =
@@ -95,46 +122,61 @@ impl DaemonClient {
         let client_id = random_hex::<16>().map_err(HostError::operation)?;
         let auto_stop_on_close = config.host.on_ui_close == HostUiClosePolicy::AutoStop;
         let deadline = Instant::now() + AUTOSTART_WAIT_TIMEOUT;
-        let mut child: Option<Child> = None;
+        let mut child: Option<SpawnedDaemon> = None;
 
         let (endpoint, lease_stream) = loop {
             if let Ok(Some(endpoint)) = read_endpoint(&ep_path)
+                && !cleanup_stale_endpoint_if_unlocked(
+                    &ep_path,
+                    &daemon_lock,
+                    Some(&endpoint.socket_path),
+                )
                 && let Ok(stream) = open_lease(&endpoint, &client_id)
             {
                 break (endpoint, stream);
             }
             if let Some(spawned) = child.as_mut() {
-                if let Some(status) = spawned.try_wait().map_err(HostError::operation)? {
+                if let Some(status) = spawned.child.try_wait().map_err(HostError::operation)? {
                     // Check once more in case another daemon won the lock and started cleanly.
                     if let Ok(Some(endpoint)) = read_endpoint(&ep_path)
+                        && !cleanup_stale_endpoint_if_unlocked(
+                            &ep_path,
+                            &daemon_lock,
+                            Some(&endpoint.socket_path),
+                        )
                         && let Ok(stream) = open_lease(&endpoint, &client_id)
                     {
                         break (endpoint, stream);
                     }
+                    let stderr_text = spawned.captured_stderr();
+                    if stderr_text.is_empty() {
+                        return Err(HostError::operation(format!(
+                            "shared daemon exited before ready ({status})"
+                        )));
+                    }
                     return Err(HostError::operation(format!(
-                        "shared daemon exited before ready ({status})"
+                        "shared daemon exited before ready ({status}): {stderr_text}"
                     )));
                 }
-            } else {
-                let lock_free = match open_lock_file(&daemon_lock) {
-                    Ok(file) => matches!(file.try_lock(), Ok(())),
-                    Err(_) => false,
-                };
-                if lock_free {
-                    let _ = fs::remove_file(&ep_path);
-                    child = Some(
-                        spawn_daemon_process(&config_path, &data_dir, &home_dir, options)
-                            .map_err(HostError::operation)?,
-                    );
-                }
+            } else if cleanup_stale_endpoint_if_unlocked(&ep_path, &daemon_lock, None) {
+                child = Some(
+                    spawn_daemon_process(&logical_config_path, &data_dir, &home_dir, options)
+                        .map_err(HostError::operation)?,
+                );
             }
             if Instant::now() >= deadline {
+                if let Some(spawned) = child.take() {
+                    spawned.reap_in_background();
+                }
                 return Err(HostError::operation(
                     "timed out waiting for shared daemon to become ready",
                 ));
             }
             thread::sleep(AUTOSTART_POLL_DELAY);
         };
+        if let Some(spawned) = child.take() {
+            spawned.reap_in_background();
+        }
         drop(autostart_lock);
 
         let bus_address = match rpc_call(&endpoint, RpcRequest::BusAddress, RPC_TIMEOUT) {
@@ -144,9 +186,10 @@ impl DaemonClient {
         let client = Arc::new(Self {
             endpoint,
             client_id,
+            home_dir,
             lease_stream: Mutex::new(Some(lease_stream)),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
-            auto_stop_on_close,
+            auto_stop_on_close: AtomicBool::new(auto_stop_on_close),
             detached: AtomicBool::new(false),
             cached_bus_address: Mutex::new(bus_address),
             stopping,
@@ -210,10 +253,12 @@ impl DaemonClient {
             let _ = stream.shutdown(Shutdown::Both);
             drop(stream);
         }
-        if self.auto_stop_on_close {
+        if self.auto_stop_on_close.load(Ordering::Acquire) {
             let _ = rpc_call(
                 &self.endpoint,
-                RpcRequest::ShutdownIfIdle,
+                RpcRequest::ShutdownIfIdle {
+                    releasing_client_id: Some(self.client_id.clone()),
+                },
                 Duration::from_secs(2),
             );
         }
@@ -657,7 +702,7 @@ fn spawn_daemon_process(
     data_dir: &Path,
     home_dir: &Path,
     options: &HostOptions,
-) -> std::io::Result<Child> {
+) -> std::io::Result<SpawnedDaemon> {
     let mut command = Command::new(&options.mcp_program);
     command
         .arg("daemon")
@@ -680,9 +725,39 @@ fn spawn_daemon_process(
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .process_group(0)
-        .spawn()
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = command.spawn()?;
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let (done_tx, done_rx) = mpsc::channel();
+    if let Some(mut pipe) = child.stderr.take() {
+        let buffer = stderr.clone();
+        let _ = thread::Builder::new()
+            .name("anulus-daemon-stderr".into())
+            .spawn(move || {
+                let mut chunk = [0u8; 512];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut captured = buffer.lock().unwrap();
+                            if captured.len() < MAX_CAPTURED_STDERR_BYTES {
+                                let remaining = MAX_CAPTURED_STDERR_BYTES - captured.len();
+                                captured.extend_from_slice(&chunk[..n.min(remaining)]);
+                            }
+                        }
+                    }
+                }
+                let _ = done_tx.send(());
+            });
+    } else {
+        let _ = done_tx.send(());
+    }
+    Ok(SpawnedDaemon {
+        child,
+        stderr,
+        stderr_done: done_rx,
+    })
 }
 
 pub(super) fn unexpected(expected: &str, actual: RpcResponse) -> HostError {

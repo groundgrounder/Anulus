@@ -32,8 +32,13 @@ pub(super) fn dispatch_request(shared: &SharedDaemon, request: RpcRequest) -> Rp
             shared.cv.notify_all();
             return RpcResponse::Unit;
         }
-        RpcRequest::ShutdownIfIdle => {
+        RpcRequest::ShutdownIfIdle {
+            releasing_client_id,
+        } => {
             let mut inner = shared.inner.lock().unwrap();
+            if let Some(client_id) = releasing_client_id.as_deref() {
+                inner.release_client(client_id);
+            }
             let idle = shared.is_idle(&inner);
             if idle {
                 inner.accepting = false;

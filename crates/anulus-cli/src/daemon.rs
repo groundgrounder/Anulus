@@ -36,33 +36,26 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
         return Ok(());
     }
 
-    let first = args.next();
-    let (explicit_config, remaining): (Option<PathBuf>, Vec<OsString>) = match first {
-        Some(arg) if arg == "-h" || arg == "--help" => {
-            println!("{USAGE}");
-            return Ok(());
-        }
-        Some(arg) if !arg.to_string_lossy().starts_with("--") => {
-            (Some(PathBuf::from(arg)), args.collect())
-        }
-        Some(arg) => {
-            let mut rest = Vec::with_capacity(1);
-            rest.push(arg);
-            rest.extend(args);
-            (None, rest)
-        }
-        None => (None, Vec::new()),
-    };
-
     match subcommand {
         "serve" => {
-            let mut opts = super::options(remaining.into_iter(), SERVE_OPTIONS, &[])?;
+            let (explicit_config, mut opts) =
+                match super::options_with_config(args, SERVE_OPTIONS, &[])? {
+                    super::ParsedOptions::Help => {
+                        println!("{USAGE}");
+                        return Ok(());
+                    }
+                    super::ParsedOptions::Values {
+                        config_path,
+                        options,
+                    } => (config_path, options),
+                };
             let home_dir = resolve_home_dir(opts.remove("--home-dir"))?;
             let config_path = resolve_config_path(explicit_config.as_deref(), &home_dir)?;
             let data_dir = resolve_data_dir(opts.remove("--data-dir"), &home_dir)?;
             let host_id = opts.remove("--host-id").unwrap_or_else(super::local_host);
             let exe = env::current_exe()?;
-            let skills_root = super::resolve_skills_root(&exe, opts.remove("--skills-root"))?;
+            let skills_root =
+                super::resolve_skills_root_strict(&exe, opts.remove("--skills-root"))?;
             let path_env = opts.remove("--path-env").map(OsString::from);
             let idle_timeout_ms = opts
                 .remove("--idle-timeout-ms")
@@ -97,7 +90,17 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
             Ok(())
         }
         "status" => {
-            let mut opts = super::options(remaining.into_iter(), STATUS_STOP_OPTIONS, &["--json"])?;
+            let (explicit_config, mut opts) =
+                match super::options_with_config(args, STATUS_STOP_OPTIONS, &["--json"])? {
+                    super::ParsedOptions::Help => {
+                        println!("{USAGE}");
+                        return Ok(());
+                    }
+                    super::ParsedOptions::Values {
+                        config_path,
+                        options,
+                    } => (config_path, options),
+                };
             let json_output = opts.remove("--json").is_some();
             let home_dir = resolve_home_dir(opts.remove("--home-dir"))?;
             let config_path = resolve_config_path(explicit_config.as_deref(), &home_dir)?;
@@ -118,7 +121,17 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
             Ok(())
         }
         "stop" => {
-            let mut opts = super::options(remaining.into_iter(), STATUS_STOP_OPTIONS, &["--json"])?;
+            let (explicit_config, mut opts) =
+                match super::options_with_config(args, STATUS_STOP_OPTIONS, &["--json"])? {
+                    super::ParsedOptions::Help => {
+                        println!("{USAGE}");
+                        return Ok(());
+                    }
+                    super::ParsedOptions::Values {
+                        config_path,
+                        options,
+                    } => (config_path, options),
+                };
             let json_output = opts.remove("--json").is_some();
             let home_dir = resolve_home_dir(opts.remove("--home-dir"))?;
             let config_path = resolve_config_path(explicit_config.as_deref(), &home_dir)?;
@@ -148,7 +161,7 @@ fn resolve_home_dir(explicit: Option<String>) -> Result<PathBuf, Box<dyn Error>>
             .map(PathBuf::from)
             .ok_or("HOME is required to resolve daemon paths")?,
     };
-    Ok(std::path::absolute(raw)?)
+    Ok(anulus_core::normalize_lexical_absolute(&raw)?)
 }
 
 fn resolve_config_path(
@@ -161,7 +174,7 @@ fn resolve_config_path(
         env::var_os("XDG_CONFIG_HOME").as_deref(),
         home_dir,
     );
-    Ok(std::path::absolute(path)?)
+    Ok(anulus_core::normalize_lexical_absolute(&path)?)
 }
 
 fn resolve_data_dir(explicit: Option<String>, home_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
@@ -171,5 +184,5 @@ fn resolve_data_dir(explicit: Option<String>, home_dir: &Path) -> Result<PathBuf
         Some(value) => PathBuf::from(value),
         None => resolve_default_data_dir(env_data.as_deref(), xdg_data.as_deref(), home_dir),
     };
-    Ok(std::path::absolute(path)?)
+    Ok(anulus_core::normalize_lexical_absolute(&path)?)
 }
