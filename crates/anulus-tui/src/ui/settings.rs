@@ -349,13 +349,16 @@ fn render_host_sync(
     hits: &mut HitMap,
 ) {
     let theme = &state.theme;
-    let attach_val = if state.is_remote_host {
-        text(state.lang, Key::HostModeShared)
+    let attach_val = if let Some(peer) = &state.remote_peer_id {
+        format!("@{peer}")
+    } else if state.is_remote_host {
+        text(state.lang, Key::HostModeShared).to_owned()
     } else {
-        text(state.lang, Key::HostModeLocal)
+        text(state.lang, Key::HostModeLocal).to_owned()
     };
-    let step = if area.height >= 10 { 2u16 } else { 1u16 };
     let mut y = area.top();
+    let max_x = area.right();
+    let w = area.width as usize;
     if y < area.bottom() {
         let line = format!(
             "  {}: {attach_val}",
@@ -365,22 +368,27 @@ fn render_host_sync(
             buf,
             area.left(),
             y,
-            area.right(),
-            &truncate_width(&line, area.width as usize),
+            max_x,
+            &truncate_width(&line, w),
             Style::default().fg(theme.fg_secondary).bg(theme.mantle),
         );
-        y += step;
+        y += 1;
     }
-
-    let shared = if cfg.host_draft.shared_daemon {
-        text(state.lang, Key::SettingsEnabledOn)
-    } else {
-        text(state.lang, Key::SettingsEnabledOff)
-    };
-    let policy = match cfg.host_draft.on_ui_close {
-        HostUiClosePolicy::Detach => text(state.lang, Key::SettingsPolicyDetach),
-        HostUiClosePolicy::AutoStop => text(state.lang, Key::SettingsPolicyAutoStop),
-    };
+    let shared = text(
+        state.lang,
+        if cfg.host_draft.shared_daemon {
+            Key::SettingsEnabledOn
+        } else {
+            Key::SettingsEnabledOff
+        },
+    );
+    let policy = text(
+        state.lang,
+        match cfg.host_draft.on_ui_close {
+            HostUiClosePolicy::Detach => Key::SettingsPolicyDetach,
+            HostUiClosePolicy::AutoStop => Key::SettingsPolicyAutoStop,
+        },
+    );
     let idle_val = format!("{}s", cfg.host_draft.idle_timeout_sec);
     let rows = [
         (
@@ -399,31 +407,16 @@ fn render_host_sync(
             HitAction::SettingsStepIdleTimeout(true),
         ),
     ];
-
-    let row_count = rows.len();
-    let vis = (area.bottom().saturating_sub(y) as usize / step as usize).max(1);
-    let sel = cfg.selected.min(row_count - 1);
-    let start = if sel >= vis {
-        (sel + 1 - vis).min(row_count.saturating_sub(vis))
-    } else {
-        0
-    };
-    for (offset, (idx, (label, val, action))) in rows
-        .into_iter()
-        .enumerate()
-        .skip(start)
-        .take(vis)
-        .enumerate()
-    {
-        let ry = y + (offset as u16) * step;
-        if ry >= area.bottom() {
+    let sel = cfg.selected.min(rows.len() - 1);
+    for (idx, (label, val, action)) in rows.into_iter().enumerate() {
+        if y >= area.bottom() {
             break;
         }
         render_setting_row(
             state,
             SettingRow {
                 area,
-                y: ry,
+                y,
                 selected: sel == idx,
                 label,
                 value: val,
@@ -432,20 +425,22 @@ fn render_host_sync(
             buf,
             hits,
         );
+        y += 1;
     }
-
+    y = super::render_host_sync_federation(state, area, y, buf, hits);
     let note_y = area.bottom().saturating_sub(1);
-    let used_end = y + (vis.min(row_count) as u16) * step;
-    if note_y >= used_end && note_y < area.bottom() {
+    if note_y >= y && note_y < area.bottom() {
+        let hint = if state.is_remote_host {
+            Key::SettingsSavedRestartHint
+        } else {
+            Key::SettingsHostSyncHint
+        };
         put_text(
             buf,
             area.left(),
             note_y,
-            area.right(),
-            &truncate_width(
-                text(state.lang, Key::SettingsSavedRestartHint),
-                area.width as usize,
-            ),
+            max_x,
+            &truncate_width(text(state.lang, hint), w),
             Style::default().fg(theme.muted).bg(theme.mantle),
         );
     }

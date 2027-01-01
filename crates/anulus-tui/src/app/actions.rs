@@ -234,6 +234,10 @@ fn paths_refer_to_same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
 }
 
 pub fn request_open_editor(state: &mut AppState) {
+    if state.inspector.is_remote() {
+        state.set_toast(text(state.lang, Key::StatusRemoteReadOnly), false);
+        return;
+    }
     let Some(path) = state.inspector.selected_file.clone() else {
         state.set_toast(text(state.lang, Key::StatusNoFileSelected), false);
         return;

@@ -32,6 +32,7 @@ pub struct TuiLaunchOptions {
     pub mouse_enabled: bool,
     pub workspace_hint: Option<String>,
     pub session_hint: Option<String>,
+    pub peer_id: Option<String>,
 }
 
 /// Render a single plain-text offscreen frame for testing and snapshot checks.

@@ -44,6 +44,10 @@ pub fn save_inspector_file(state: &mut AppState) -> bool {
 }
 
 pub fn toggle_inspector_source_with_toast(state: &mut AppState) -> bool {
+    if state.inspector.is_remote() {
+        state.set_toast(text(state.lang, Key::StatusRemoteReadOnly), false);
+        return false;
+    }
     match state.inspector.try_toggle_source_mode() {
         Ok(_) => true,
         Err(reason) => {
@@ -373,7 +377,10 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
         HitAction::OpenSettings => {
             settings_actions::open_settings(sync, state, SettingsTab::Appearance);
         }
-        HitAction::CloseOverlay => state.overlay = None,
+        HitAction::CloseOverlay => {
+            state.last_pairing = None;
+            state.overlay = None;
+        }
         HitAction::QuickJumpPick(idx) => {
             if let Some(OverlayState::QuickJump(qj)) = &mut state.overlay {
                 qj.selected = idx;
@@ -391,6 +398,9 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
         }
         HitAction::ExportStats(format) => settings_actions::export_current_stats(state, format),
         HitAction::SelectSettingsTab(tab) => {
+            if tab != SettingsTab::HostSync {
+                state.last_pairing = None;
+            }
             if let Some(OverlayState::Settings(s)) = &mut state.overlay {
                 s.tab = tab;
                 s.selected = 0;
@@ -419,6 +429,12 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
         }
         HitAction::SettingsStepIdleTimeout(forward) => {
             settings_actions::step_host_idle_timeout(sync, state, forward);
+        }
+        HitAction::SettingsPairClient => {
+            input_settings::pair_new_client(state);
+        }
+        HitAction::SettingsRevokeClient(client_id) => {
+            input_settings::revoke_client(state, client_id);
         }
         HitAction::SettingsProbeTool(engine_id) => {
             settings_actions::trigger_tool_probe(sync, state, engine_id);

@@ -86,6 +86,7 @@ fn close_overlay_layer(state: &mut AppState) {
         input_settings::request_close_custom_theme_editor(state);
         return;
     }
+    state.last_pairing = None;
     state.overlay = None;
 }
 
@@ -278,11 +279,14 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
         }
         return true;
     }
-    if ctrl
-        && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S'))
-        && state.inspector.mode == PreviewMode::Source
-    {
-        return input_modes::save_inspector_file(state);
+    if ctrl && matches!(key.code, KeyCode::Char('s') | KeyCode::Char('S')) {
+        if state.inspector.is_remote() && state.focus == Focus::Files {
+            state.set_toast(text(state.lang, Key::StatusRemoteReadOnly), false);
+            return true;
+        }
+        if state.inspector.mode == PreviewMode::Source {
+            return input_modes::save_inspector_file(state);
+        }
     }
 
     // Pane visibility toggles and direct focus jumps.

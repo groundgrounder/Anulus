@@ -8,7 +8,7 @@ use super::{
     sync::HostSync,
 };
 use crate::{
-    i18n::{Key, text},
+    i18n::{Key, fmt1, text},
     ui::stats::stats_visible_rows,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -280,14 +280,17 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
 
     match key.code {
         KeyCode::Esc => {
+            state.last_pairing = None;
             state.overlay = None;
             return true;
         }
         KeyCode::Char('q') if plain => {
+            state.last_pairing = None;
             state.overlay = None;
             return true;
         }
         KeyCode::Tab => {
+            state.last_pairing = None;
             if let Some(OverlayState::Settings(s)) = &mut state.overlay {
                 s.tab = s.tab.next();
                 s.selected = 0;
@@ -296,6 +299,7 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
             return true;
         }
         KeyCode::Char(']') if plain => {
+            state.last_pairing = None;
             if let Some(OverlayState::Settings(s)) = &mut state.overlay {
                 s.tab = s.tab.next();
                 s.selected = 0;
@@ -304,6 +308,7 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
             return true;
         }
         KeyCode::BackTab => {
+            state.last_pairing = None;
             if let Some(OverlayState::Settings(s)) = &mut state.overlay {
                 s.tab = s.tab.prev();
                 s.selected = 0;
@@ -312,6 +317,7 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
             return true;
         }
         KeyCode::Char('[') if plain => {
+            state.last_pairing = None;
             if let Some(OverlayState::Settings(s)) = &mut state.overlay {
                 s.tab = s.tab.prev();
                 s.selected = 0;
@@ -386,6 +392,19 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
             KeyCode::Right | KeyCode::Enter => adjust_host_row(sync, state, true),
             KeyCode::Char('l') | KeyCode::Char(' ') if plain => {
                 adjust_host_row(sync, state, true);
+            }
+            KeyCode::Char('p' | 'P') if plain && !state.is_remote_host => {
+                pair_new_client(state);
+            }
+            KeyCode::Char('x' | 'd') if plain && !state.is_remote_host => {
+                let target = state
+                    .paired_clients
+                    .iter()
+                    .find(|c| !c.revoked)
+                    .map(|c| c.client_id.clone());
+                if let Some(client_id) = target {
+                    revoke_client(state, client_id);
+                }
             }
             _ => {}
         },
@@ -637,5 +656,75 @@ fn settings_selected(state: &AppState) -> usize {
     match &state.overlay {
         Some(OverlayState::Settings(s)) => s.selected,
         _ => 0,
+    }
+}
+
+pub(super) fn resolve_settings_data_dir(state: &AppState) -> Option<std::path::PathBuf> {
+    state.data_dir.clone().or_else(|| {
+        let home = state.home_dir.as_deref()?;
+        Some(anulus_core::resolve_default_data_dir(
+            std::env::var_os("ANULUS_DATA_DIR").as_deref(),
+            std::env::var_os("XDG_DATA_HOME").as_deref(),
+            home,
+        ))
+    })
+}
+
+pub fn pair_new_client(state: &mut AppState) {
+    if state.is_remote_host {
+        return;
+    }
+    let (Some(cfg_path), Some(data_dir)) =
+        (state.config_path.clone(), resolve_settings_data_dir(state))
+    else {
+        state.set_toast(text(state.lang, Key::SettingsConfigMissingToast), false);
+        return;
+    };
+    let cfg = match settings_actions::load_disk_config(state) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            state.set_toast(fmt1(state.lang, Key::StatusActionFailed, &error), false);
+            return;
+        }
+    };
+    match anulus_core::daemon::pair_client(&cfg_path, &cfg, &data_dir, "local", "tui-client") {
+        Ok(bundle) => {
+            state.last_pairing = Some(bundle);
+            state.paired_clients =
+                anulus_core::daemon::list_paired_clients(&data_dir).unwrap_or_default();
+            state.set_toast(text(state.lang, Key::SettingsClientPairedToast), false);
+        }
+        Err(error) => state.set_toast(
+            fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
+            false,
+        ),
+    }
+}
+
+pub fn revoke_client(state: &mut AppState, client_id: String) {
+    if state.is_remote_host {
+        return;
+    }
+    let Some(data_dir) = resolve_settings_data_dir(state) else {
+        return;
+    };
+    match anulus_core::daemon::revoke_paired_client(&data_dir, &client_id) {
+        Ok(true) => {
+            if state
+                .last_pairing
+                .as_ref()
+                .is_some_and(|b| b.client_id == client_id)
+            {
+                state.last_pairing = None;
+            }
+            state.paired_clients =
+                anulus_core::daemon::list_paired_clients(&data_dir).unwrap_or_default();
+            state.set_toast(text(state.lang, Key::SettingsClientRevokedToast), false);
+        }
+        Ok(false) => {}
+        Err(error) => state.set_toast(
+            fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
+            false,
+        ),
     }
 }

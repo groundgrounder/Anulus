@@ -114,6 +114,10 @@ fn build_initial_state(
     app_state.config_dir = options.config_dir.clone();
     app_state.config_path = options.config_path.clone();
     app_state.home_dir = options.home_dir.clone();
+    app_state.remote_peer_id = options
+        .peer_id
+        .clone()
+        .or_else(|| host.remote_peer_id().map(str::to_owned));
     app_state.dump_frame_mode = dump_frame_mode;
     app_state.effective_protocol = resolve_protocol(options.proto, mode, dump_frame_mode);
     app_state.cell_px = if dump_frame_mode {
@@ -290,6 +294,9 @@ pub fn dump_frame(
     let rows = rows.max(8);
     let mode = TerminalMode::from_env();
     let mut app_state = build_initial_state(options, &host, mode, true);
+    if host.is_remote_peer() {
+        app_state.inspector.configure_remote_host(host.clone());
+    }
     let mut host_sync = sync::HostSync::new(host, None);
     host_sync.bootstrap(&mut app_state);
     let mut buffer = Buffer::empty(Rect::new(0, 0, cols, rows));
@@ -349,6 +356,9 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
     });
 
     let mut app_state = build_initial_state(options, &host, mode, false);
+    if host.is_remote_peer() {
+        app_state.inspector.configure_remote_host(host.clone());
+    }
     app_state.probe_tx = Some(probe_tx);
     let mut host_sync = sync::HostSync::new(host, Some(wake));
     host_sync.bootstrap(&mut app_state);

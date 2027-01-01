@@ -212,6 +212,20 @@ pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         );
     }
 
+    if let Some(peer_id) = &state.remote_peer_id
+        && area.height >= 2
+    {
+        let badge = format!("@{peer_id}");
+        put_text(
+            buf,
+            area.left().saturating_add(1),
+            y.saturating_add(1),
+            max_x,
+            &truncate_width(&badge, area.width.saturating_sub(2) as usize),
+            Style::default().fg(theme.heading).bg(theme.mantle),
+        );
+    }
+
     let body = Rect::new(
         area.left(),
         area.top().saturating_add(2),

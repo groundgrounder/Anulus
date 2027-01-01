@@ -204,7 +204,12 @@ pub struct AppState {
     pub config_dir: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
+    pub data_dir: Option<PathBuf>,
     pub is_remote_host: bool,
+    pub remote_peer_id: Option<String>,
+    pub configured_peers: Vec<(String, String, String)>,
+    pub paired_clients: Vec<anulus_core::daemon::PairedClientInfo>,
+    pub last_pairing: Option<anulus_core::daemon::PairingBundle>,
     pub left_visible: bool,
     pub right_visible: bool,
     pub dual_show_right: bool,
@@ -273,7 +278,12 @@ impl AppState {
             config_dir: None,
             config_path: None,
             home_dir: None,
+            data_dir: None,
             is_remote_host,
+            remote_peer_id: None,
+            configured_peers: Vec::new(),
+            paired_clients: Vec::new(),
+            last_pairing: None,
             left_visible: true,
             right_visible: true,
             dual_show_right: false,
@@ -470,7 +480,12 @@ impl AppState {
             self.selected_workspace = Some(session.workspace.clone());
             self.last_session_parent = session.parent_session_id.clone();
             self.last_session_workspace = Some(session.workspace.clone());
-            self.inspector.load_root(session.cwd.clone());
+            if self.inspector.is_remote() {
+                self.inspector
+                    .load_remote_session(session.session_id.clone(), session.cwd.clone());
+            } else {
+                self.inspector.load_root(session.cwd.clone());
+            }
         }
         self.active_session_id = Some(session_id);
         self.stream_target_idx = None;
@@ -481,6 +496,16 @@ impl AppState {
 
     /// Update inspector root from active session or selected workspace.
     pub fn refresh_inspector_root(&mut self) {
+        if self.inspector.is_remote() {
+            if let Some(session) = self.active_session() {
+                let sid = session.session_id.clone();
+                let cwd = session.cwd.clone();
+                self.inspector.load_remote_session(sid, cwd);
+            } else {
+                self.inspector.clear_remote_session();
+            }
+            return;
+        }
         if let Some(session) = self.active_session() {
             let cwd = session.cwd.clone();
             self.inspector.load_root(cwd);

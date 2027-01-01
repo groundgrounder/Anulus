@@ -559,3 +559,344 @@ fn host_sync_enters_backoff_on_disconnect_and_skips_immediate_retries() {
     assert!(!sync.poll(&mut state));
     assert!(before.elapsed() < Duration::from_millis(50));
 }
+
+#[test]
+fn remote_peer_inspector_lists_previews_blocks_edits_and_shows_peer_badge() {
+    use anulus_core::daemon::pair_client;
+    use anulus_tui::app::{
+        overlays::SettingsTab,
+        settings_actions,
+        state::{Focus, InspectorTab, PreviewMode},
+    };
+
+    let mut env = SharedFixture::new();
+    let cfg_raw = fs::read_to_string(&env.config_path)
+        .unwrap()
+        .replace("[host]\n", "[host]\nid = \"tui-tls-peer\"\n")
+        + "\n[host.network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n";
+    fs::write(&env.config_path, cfg_raw).unwrap();
+    env.start_daemon();
+
+    let status = query_status(&env.config_path, &env.data_dir).unwrap();
+    let listen = status.tls_listen_addr.unwrap();
+    let cert_fp = status.tls_cert_sha256.unwrap();
+    let bundle = pair_client(
+        &env.config_path,
+        &Config::load(&env.config_path, &env.home_dir).unwrap(),
+        &env.data_dir,
+        "local",
+        "tui-test",
+    )
+    .unwrap();
+
+    let worker_dir = env.home_dir.join("worker");
+    fs::create_dir_all(worker_dir.join("docs")).unwrap();
+    fs::write(
+        worker_dir.join("docs/guide.md"),
+        "# Peer Guide\nhello remote\n",
+    )
+    .unwrap();
+    fs::write(worker_dir.join("docs/raw.bin"), [0u8, 2, 4]).unwrap();
+
+    let token_dir = env.data_dir.join("daemon/peer-tokens");
+    fs::create_dir_all(&token_dir).unwrap();
+    let token_path = token_dir.join("node.token");
+    fs::write(&token_path, &bundle.token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let peer_cfg_path = env.home_dir.join("peer-client.toml");
+    fs::write(
+        &peer_cfg_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.mock]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "mock" }}]
+
+[peers.nixos]
+transport = "tls"
+address = "{listen}"
+cert_sha256 = "{cert_fp}"
+token_file = "daemon/peer-tokens/node.token"
+"#
+        ),
+    )
+    .unwrap();
+
+    // Local session opened on daemon so remote peer can browse its cwd.
+    let local_client = env.attach();
+    let session_id = local_client
+        .open_session(SessionRequest::new(Role::L3, "worker", "general"))
+        .unwrap();
+    wait_until("local daemon session ready", || {
+        local_client
+            .session_protocol(&session_id)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    // Attach via remote peer over TLS.
+    let peer_cfg = Config::load(&peer_cfg_path, &env.home_dir).unwrap();
+    let peer_host =
+        Arc::new(AnulusHost::attach_peer("nixos", &peer_cfg, Some(&env.data_dir)).unwrap());
+    assert!(peer_host.is_remote_peer());
+    assert_eq!(peer_host.remote_peer_id(), Some("nixos"));
+
+    let mut sync = HostSync::new(peer_host.clone(), None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        true,
+        Some("worker".into()),
+        Some(session_id.clone()),
+    );
+    state.config_path = Some(peer_cfg_path.clone());
+    state.home_dir = Some(env.home_dir.clone());
+    state.data_dir = Some(env.data_dir.clone());
+    state.remote_peer_id = Some("nixos".into());
+    state.inspector.configure_remote_host(peer_host.clone());
+    sync.bootstrap(&mut state);
+
+    assert_eq!(
+        state.active_session_id.as_deref(),
+        Some(session_id.as_str())
+    );
+    let docs_idx = state
+        .inspector
+        .tree_rows
+        .iter()
+        .position(|r| r.name == "docs" && r.is_dir)
+        .expect("remote docs dir must be listed");
+    state
+        .inspector
+        .toggle_dir(state.inspector.tree_rows[docs_idx].path.clone());
+    assert!(
+        state
+            .inspector
+            .tree_rows
+            .iter()
+            .any(|r| r.path == Path::new("docs/guide.md"))
+    );
+
+    // Open text file and verify read-only preview hides edit/external actions and renders @nixos.
+    state
+        .inspector
+        .open_file_from_tree(PathBuf::from("docs/guide.md"));
+    assert_eq!(state.inspector.tab, InspectorTab::Preview);
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(!state.inspector.can_edit_source());
+    assert!(
+        state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|l| l.contains("Peer Guide"))
+    );
+
+    let mut buf = Buffer::empty(Rect::new(0, 0, 140, 36));
+    ui::render(&state, &mut buf);
+    let rendered = render_buffer_plain(&buf);
+    assert!(
+        rendered.contains("@nixos"),
+        "expected @nixos badge:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Open Externally"),
+        "remote preview must hide Open Externally:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("Source"),
+        "remote preview must hide Source toggle:\n{rendered}"
+    );
+
+    // Guard edit (`e`), save (`Ctrl+S`), and external editor (`Ctrl+G`) shortcuts.
+    state.focus = Focus::Files;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("read-only"))
+    );
+    state.toast = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("read-only"))
+    );
+    state.toast = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(state.pending_editor.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("read-only"))
+    );
+
+    // Binary file notice.
+    state
+        .inspector
+        .open_file_from_tree(PathBuf::from("docs/raw.bin"));
+    assert!(state.inspector.preview_binary);
+
+    // Settings HostSync displays configured [peers.*] overview without local pairing controls in remote mode.
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::HostSync);
+    let mut sbuf = Buffer::empty(Rect::new(0, 0, 120, 32));
+    ui::render(&state, &mut sbuf);
+    let srendered = render_buffer_plain(&sbuf);
+    assert!(
+        srendered.contains("@nixos"),
+        "HostSync should list configured peer:\n{srendered}"
+    );
+    assert!(
+        srendered.contains("tls"),
+        "HostSync should show peer transport:\n{srendered}"
+    );
+    assert!(
+        !srendered.contains("Pair Client"),
+        "remote mode must hide local Pair Client button:\n{srendered}"
+    );
+
+    drop(sync);
+    drop(peer_host);
+    drop(local_client);
+    stop_daemon(&env.config_path, &env.data_dir, Duration::from_secs(5)).unwrap();
+    if let Some(handle) = env.daemon_thread.take() {
+        handle.join().unwrap();
+    }
+}
+
+#[test]
+fn local_host_sync_pairs_and_revokes_clients_without_persisting_plaintext_token() {
+    use anulus_tui::app::{overlays::SettingsTab, settings_actions};
+
+    let mut env = SharedFixture::new();
+    let cfg_raw = fs::read_to_string(&env.config_path)
+        .unwrap()
+        .replace("[host]\n", "[host]\nid = \"tui-local-node\"\n")
+        + "\n[host.network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n";
+    fs::write(&env.config_path, cfg_raw).unwrap();
+    env.start_daemon();
+
+    let cfg = Config::load(&env.config_path, &env.home_dir).unwrap();
+    let host = Arc::new(
+        AnulusHost::new(
+            cfg,
+            HostOptions::new(
+                "tui-local-node",
+                PathBuf::from("/usr/bin/true"),
+                env.skills_dir.clone(),
+            )
+            .with_data_dir(env.data_dir.clone()),
+        )
+        .unwrap(),
+    );
+    let mut sync = HostSync::new(host, None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        None,
+        None,
+    );
+    state.config_path = Some(env.config_path.clone());
+    state.home_dir = Some(env.home_dir.clone());
+    state.data_dir = Some(env.data_dir.clone());
+
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::HostSync);
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE),
+    );
+    let bundle = state
+        .last_pairing
+        .clone()
+        .expect("pairing bundle must be generated");
+    assert_eq!(state.paired_clients.len(), 1);
+    let clients_raw = fs::read_to_string(env.data_dir.join("daemon/clients.json")).unwrap();
+    assert!(!clients_raw.contains(&bundle.token));
+    assert!(!format!("{bundle:?}").contains(&bundle.token));
+
+    let mut buf = Buffer::empty(Rect::new(0, 0, 120, 32));
+    let (hits, _) = ui::render(&state, &mut buf);
+    let plain = render_buffer_plain(&buf);
+    assert!(plain.contains("Pair Client"), "{plain}");
+    assert!(plain.contains("Revoke"), "{plain}");
+    assert!(plain.contains(&bundle.client_id), "{plain}");
+    assert!(
+        (0..buf.area.height).any(|y| (0..buf.area.width).any(|x| matches!(
+            hits.hit_test(x, y),
+            Some(anulus_tui::ui::layout::HitAction::SettingsPairClient)
+        ))),
+        "Pair Client hit region missing"
+    );
+    assert!(
+        (0..buf.area.height).any(|y| (0..buf.area.width)
+            .any(|x| matches!(hits.hit_test(x, y), Some(anulus_tui::ui::layout::HitAction::SettingsRevokeClient(id)) if id == &bundle.client_id))),
+        "Revoke client hit region missing"
+    );
+
+    // Revoke via keyboard (`x`) clears active bundle and hides Revoke button on revoked client.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    );
+    assert!(state.last_pairing.is_none());
+    assert!(state.paired_clients[0].revoked);
+
+    let mut rbuf = Buffer::empty(Rect::new(0, 0, 120, 32));
+    let (rhits, _) = ui::render(&state, &mut rbuf);
+    let rplain = render_buffer_plain(&rbuf);
+    assert!(rplain.contains("Revoked"), "{rplain}");
+    assert!(
+        !(0..rbuf.area.height).any(|y| (0..rbuf.area.width).any(|x| matches!(
+            rhits.hit_test(x, y),
+            Some(anulus_tui::ui::layout::HitAction::SettingsRevokeClient(_))
+        ))),
+        "revoked client must not expose Revoke hit region"
+    );
+
+    // Closing overlay keeps last_pairing cleared.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+    assert!(state.overlay.is_none());
+    assert!(state.last_pairing.is_none());
+
+    stop_daemon(&env.config_path, &env.data_dir, Duration::from_secs(5)).unwrap();
+    if let Some(handle) = env.daemon_thread.take() {
+        handle.join().unwrap();
+    }
+}

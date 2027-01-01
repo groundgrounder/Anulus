@@ -89,13 +89,20 @@ pub fn render_inspector(
     // Sub-header metadata + Preview mode actions
     if y < bottom {
         let ws_meta = if let Some(session) = state.active_session() {
-            format!(
+            let base = format!(
                 "{}: {} · {}: {}",
                 text(state.lang, Key::InspectorWorkspaceLabel),
                 session.workspace,
                 text(state.lang, Key::InspectorToolLabel),
                 session.engine
-            )
+            );
+            if let Some(peer_id) = &state.remote_peer_id {
+                format!("@{peer_id} · {base}")
+            } else {
+                base
+            }
+        } else if let Some(peer_id) = &state.remote_peer_id {
+            format!("@{peer_id}")
         } else if let Some(root) = &state.inspector.root {
             format!(
                 "{}: {}",
@@ -348,22 +355,24 @@ fn render_preview(
             cx = cx.saturating_add(2);
         }
 
-        let ext = text(state.lang, Key::InspectorOpenExtBtn);
-        let ew = display_width(ext) as u16;
-        if max_x > cx.saturating_add(ew) {
-            let ex = max_x.saturating_sub(ew);
-            let end = put_text(
-                buf,
-                ex,
-                y,
-                max_x,
-                ext,
-                Style::default().fg(theme.link).bg(theme.mantle),
-            );
-            hits.push(
-                Rect::new(ex, y, end.saturating_sub(ex), 1),
-                HitAction::OpenExternalEditor,
-            );
+        if !state.inspector.is_remote() {
+            let ext = text(state.lang, Key::InspectorOpenExtBtn);
+            let ew = display_width(ext) as u16;
+            if max_x > cx.saturating_add(ew) {
+                let ex = max_x.saturating_sub(ew);
+                let end = put_text(
+                    buf,
+                    ex,
+                    y,
+                    max_x,
+                    ext,
+                    Style::default().fg(theme.link).bg(theme.mantle),
+                );
+                hits.push(
+                    Rect::new(ex, y, end.saturating_sub(ex), 1),
+                    HitAction::OpenExternalEditor,
+                );
+            }
         }
         y += 1;
     }
@@ -420,6 +429,25 @@ fn render_preview(
                 max_x,
                 text(state.lang, Key::InspectorNonUtf8Tag),
                 Style::default().fg(theme.warn).bg(theme.mantle),
+            );
+            cx = cx.saturating_add(1);
+            put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                text(state.lang, Key::InspectorReadOnlyTag),
+                Style::default().fg(theme.muted).bg(theme.mantle),
+            );
+        } else if state.inspector.is_remote() {
+            cx = cx.saturating_add(1);
+            cx = put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                text(state.lang, Key::InspectorRemoteReadOnlyTag),
+                Style::default().fg(theme.accent).bg(theme.mantle),
             );
             cx = cx.saturating_add(1);
             put_text(

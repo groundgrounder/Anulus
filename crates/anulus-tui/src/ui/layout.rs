@@ -253,6 +253,8 @@ pub enum HitAction {
     SettingsToggleSharedDaemon,
     SettingsToggleClosePolicy,
     SettingsStepIdleTimeout(bool),
+    SettingsPairClient,
+    SettingsRevokeClient(String),
     SettingsProbeTool(String),
     SettingsSelectCandidate {
         profile_idx: usize,

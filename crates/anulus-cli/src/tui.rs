@@ -121,6 +121,7 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         mouse_enabled: if no_mouse { false } else { config.tui.mouse },
         workspace_hint,
         session_hint,
+        peer_id: peer_id.clone(),
     };
 
     let host = if let Some(peer) = peer_id.as_deref() {

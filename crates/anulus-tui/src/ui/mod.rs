@@ -158,3 +158,179 @@ fn render_compact_nav(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         );
     }
 }
+
+pub(super) fn render_host_sync_federation(
+    state: &AppState,
+    area: Rect,
+    mut y: u16,
+    buf: &mut Buffer,
+    hits: &mut HitMap,
+) -> u16 {
+    let theme = &state.theme;
+    let max_x = area.right();
+    let w = area.width as usize;
+    y += 1;
+    if y < area.bottom() {
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x,
+            text(state.lang, Key::SettingsPeersSection),
+            Style::default()
+                .fg(theme.heading)
+                .bg(theme.mantle)
+                .add_modifier(Modifier::BOLD),
+        );
+        y += 1;
+    }
+    if state.configured_peers.is_empty() && y < area.bottom() {
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x,
+            &format!("  {}", text(state.lang, Key::SettingsNoPeersEmpty)),
+            Style::default().fg(theme.muted).bg(theme.mantle),
+        );
+        y += 1;
+    } else {
+        for (peer_id, transport, target) in state.configured_peers.iter().take(4) {
+            if y >= area.bottom() {
+                break;
+            }
+            let row = format!("  @{peer_id} · {transport} · {target}");
+            put_text(
+                buf,
+                area.left(),
+                y,
+                max_x,
+                &layout::truncate_width(&row, w),
+                Style::default().fg(theme.fg_secondary).bg(theme.mantle),
+            );
+            y += 1;
+        }
+    }
+    if !state.is_remote_host && y + 1 < area.bottom() {
+        y += 1;
+        let sec = text(state.lang, Key::SettingsPairedClientsSection);
+        let btn = text(state.lang, Key::SettingsPairClientBtn);
+        let bw = layout::display_width(btn) as u16;
+        put_text(
+            buf,
+            area.left(),
+            y,
+            max_x.saturating_sub(bw + 1),
+            sec,
+            Style::default()
+                .fg(theme.heading)
+                .bg(theme.mantle)
+                .add_modifier(Modifier::BOLD),
+        );
+        let bx = max_x.saturating_sub(bw);
+        let end = put_text(
+            buf,
+            bx,
+            y,
+            max_x,
+            btn,
+            Style::default()
+                .fg(theme.link)
+                .bg(theme.mantle)
+                .add_modifier(Modifier::BOLD),
+        );
+        hits.push(
+            Rect::new(bx, y, end.saturating_sub(bx), 1),
+            HitAction::SettingsPairClient,
+        );
+        y += 1;
+        if state.paired_clients.is_empty() && y < area.bottom() {
+            put_text(
+                buf,
+                area.left(),
+                y,
+                max_x,
+                &format!("  {}", text(state.lang, Key::SettingsNoClientsEmpty)),
+                Style::default().fg(theme.muted).bg(theme.mantle),
+            );
+            y += 1;
+        } else {
+            for client in state.paired_clients.iter().take(4) {
+                if y >= area.bottom() {
+                    break;
+                }
+                let tag = text(
+                    state.lang,
+                    if client.revoked {
+                        Key::SettingsClientRevokedTag
+                    } else {
+                        Key::SettingsClientActiveTag
+                    },
+                );
+                let rev_btn = text(state.lang, Key::SettingsRevokeClientBtn);
+                let rw = if client.revoked {
+                    0
+                } else {
+                    layout::display_width(rev_btn) as u16 + 1
+                };
+                let line = format!("  {} · {} · {tag}", client.label, client.client_id);
+                put_text(
+                    buf,
+                    area.left(),
+                    y,
+                    max_x.saturating_sub(rw),
+                    &layout::truncate_width(&line, w.saturating_sub(rw as usize)),
+                    Style::default()
+                        .fg(if client.revoked {
+                            theme.muted
+                        } else {
+                            theme.fg_secondary
+                        })
+                        .bg(theme.mantle),
+                );
+                if !client.revoked {
+                    let rx = max_x.saturating_sub(rw);
+                    let rend = put_text(
+                        buf,
+                        rx,
+                        y,
+                        max_x,
+                        rev_btn,
+                        Style::default().fg(theme.err).bg(theme.mantle),
+                    );
+                    hits.push(
+                        Rect::new(rx, y, rend.saturating_sub(rx), 1),
+                        HitAction::SettingsRevokeClient(client.client_id.clone()),
+                    );
+                }
+                y += 1;
+            }
+        }
+        if let Some(bundle) = &state.last_pairing {
+            for (k, v) in [
+                (Key::SettingsPairingClientIdLabel, bundle.client_id.as_str()),
+                (Key::SettingsPairingAddressLabel, bundle.listen.as_str()),
+                (
+                    Key::SettingsPairingFingerprintLabel,
+                    bundle.cert_sha256.as_str(),
+                ),
+                (Key::SettingsPairingTokenLabel, bundle.token.as_str()),
+            ] {
+                if y >= area.bottom() {
+                    break;
+                }
+                let line = format!("  {}: {v}", text(state.lang, k));
+                put_text(
+                    buf,
+                    area.left(),
+                    y,
+                    max_x,
+                    &layout::truncate_width(&line, w),
+                    Style::default().fg(theme.accent).bg(theme.mantle),
+                );
+                y += 1;
+            }
+        }
+    }
+    y
+}

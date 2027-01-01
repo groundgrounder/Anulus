@@ -78,15 +78,39 @@ fn effective_tui_config(state: &AppState, disk_editor: Option<Vec<String>>) -> T
 
 pub fn open_settings(sync: &HostSync, state: &mut AppState, tab: SettingsTab) {
     let (disk_editor, host_draft) = match load_disk_config(state) {
-        Ok(cfg) => (cfg.tui.editor, cfg.host),
-        Err(_) => (
-            None,
-            HostDaemonConfig {
-                shared_daemon: state.is_remote_host,
-                idle_timeout_sec: 30,
-                on_ui_close: HostUiClosePolicy::Detach,
-            },
-        ),
+        Ok(cfg) => {
+            state.configured_peers = cfg
+                .peers
+                .iter()
+                .map(|(id, p)| {
+                    let (t, tgt) = match p.transport {
+                        anulus_core::PeerTransport::Ssh => ("ssh", p.ssh_target.as_deref()),
+                        anulus_core::PeerTransport::Tls => ("tls", p.address.as_deref()),
+                    };
+                    (id.clone(), t.to_owned(), tgt.unwrap_or_default().to_owned())
+                })
+                .collect();
+            (cfg.tui.editor, cfg.host)
+        }
+        Err(_) => {
+            state.configured_peers.clear();
+            (
+                None,
+                HostDaemonConfig {
+                    shared_daemon: state.is_remote_host,
+                    idle_timeout_sec: 30,
+                    on_ui_close: HostUiClosePolicy::Detach,
+                },
+            )
+        }
+    };
+    state.last_pairing = None;
+    state.paired_clients = if state.is_remote_host {
+        Vec::new()
+    } else {
+        super::input_settings::resolve_settings_data_dir(state)
+            .and_then(|dir| anulus_core::daemon::list_paired_clients(&dir).ok())
+            .unwrap_or_default()
     };
     let tui_draft = effective_tui_config(state, disk_editor);
     let theme_options =
@@ -116,7 +140,7 @@ pub fn open_settings(sync: &HostSync, state: &mut AppState, tab: SettingsTab) {
     }));
 }
 
-fn load_disk_config(state: &AppState) -> Result<Config, String> {
+pub(super) fn load_disk_config(state: &AppState) -> Result<Config, String> {
     let path = state
         .config_path
         .as_deref()
