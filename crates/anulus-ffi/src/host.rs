@@ -754,14 +754,16 @@ impl AnulusHostHandle {
                 stream.notify();
             }
         });
-        let (initial, receiver) = open
+        let (initial, receiver, closer) = open
             .host
-            .subscribe_session_events_with_wake(&session_id, Some(wake))
-            .ok_or_else(|| AnulusFfiError::invalid("unknown session_id"))?;
-        let stream = Arc::new(SessionEventStream::new(
+            .subscribe_session_events_handle(&session_id, Some(wake))
+            .ok_or_else(|| AnulusFfiError::invalid("unknown session_id"))?
+            .into_parts();
+        let stream = Arc::new(SessionEventStream::new_with_closer(
             initial,
             receiver,
             open.filter.clone(),
+            closer,
         ));
         let _ = stream_slot.set(Arc::downgrade(&stream));
         stream.notify();

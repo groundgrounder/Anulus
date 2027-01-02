@@ -2858,3 +2858,164 @@ fn ffi_shared_daemon_unified_federation_open_on_peer_and_remote_fs() {
         .unwrap();
     remote_server.join().unwrap();
 }
+
+#[test]
+fn ffi_stream_cancel_wait_resumes_and_close_stream_terminates_daemon_reader() {
+    use anulus_core::{
+        Config,
+        daemon::{DaemonServeOptions, query_status, serve_daemon, stop_daemon},
+        orchestrator::HostOptions,
+    };
+    use std::sync::atomic::AtomicBool;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn flag_waker(flag: Arc<AtomicBool>) -> Waker {
+        unsafe fn clone(ptr: *const ()) -> RawWaker {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+            let cloned = arc.clone();
+            std::mem::forget(arc);
+            RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+        }
+        unsafe fn wake(ptr: *const ()) {
+            let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+            arc.store(true, std::sync::atomic::Ordering::Release);
+        }
+        unsafe fn wake_by_ref(ptr: *const ()) {
+            let arc = unsafe { &*(ptr as *const AtomicBool) };
+            arc.store(true, std::sync::atomic::Ordering::Release);
+        }
+        unsafe fn drop_waker(ptr: *const ()) {
+            unsafe { drop(Arc::from_raw(ptr as *const AtomicBool)) };
+        }
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+        let raw = RawWaker::new(Arc::into_raw(flag) as *const (), &VTABLE);
+        unsafe { Waker::from_raw(raw) }
+    }
+
+    let fixture = Fixture::new();
+    let cfg_path = fixture.root.join("config.toml");
+    let data_dir = fixture.root.join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let skills = fixture.root.join("skills");
+    let home = fixture.root.clone();
+    let cfg = Config::load(&cfg_path, &home).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop.clone();
+    let cfg_t = cfg_path.clone();
+    let home_t = home.clone();
+    let data_t = data_dir.clone();
+    let server = thread::spawn(move || {
+        serve_daemon(
+            DaemonServeOptions {
+                config_path: cfg_t,
+                home_dir: home_t,
+                config: cfg,
+                options: HostOptions::new("ffi-local", PathBuf::from("/usr/bin/false"), skills)
+                    .with_data_dir(data_t),
+                idle_timeout: Duration::from_secs(30),
+            },
+            || stop_flag.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap();
+    });
+    eventually(|| query_status(&cfg_path, &data_dir).is_ok_and(|st| st.running));
+
+    let path = |name: &str| {
+        fixture
+            .root
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    let host = AnulusHostHandle::open_shared(
+        path("config.toml"),
+        path(""),
+        "ffi-local".into(),
+        "/usr/bin/false".into(),
+        path("skills"),
+        Some(path("data")),
+        None,
+    )
+    .unwrap();
+    assert!(host.is_shared_daemon());
+
+    let session = host.open_session(Fixture::request()).unwrap();
+    wait_state(&host, &session, SessionStateInfo::Ready);
+
+    let stream = host.subscribe_session_events(session.clone()).unwrap();
+    let _ = stream.initial_events();
+    eventually(|| query_status(&cfg_path, &data_dir).is_ok_and(|st| st.active_streams == 1));
+
+    // 1. Drain any buffered events until next_events() is Pending, then cancel_wait().
+    let woken1 = Arc::new(AtomicBool::new(false));
+    let waker1 = flag_waker(woken1.clone());
+    let mut cx1 = Context::from_waker(&waker1);
+    let mut fut1 = Box::pin(stream.next_events());
+    while let Poll::Ready(batch) = fut1.as_mut().poll(&mut cx1) {
+        assert!(!batch.disconnected);
+        fut1 = Box::pin(stream.next_events());
+    }
+    stream.cancel_wait();
+    assert!(woken1.load(std::sync::atomic::Ordering::Acquire));
+    assert!(matches!(
+        fut1.as_mut().poll(&mut cx1),
+        Poll::Ready(SessionEventBatch {
+            disconnected: true,
+            ..
+        })
+    ));
+
+    // 2. Subsequent next_events() on the SAME stream still consumes newly emitted events!
+    host.submit_turn(session.clone(), "AFTER_CANCEL_FFI".into())
+        .unwrap();
+    let mut saw_finished = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !saw_finished && Instant::now() < deadline {
+        let mut fut = Box::pin(stream.next_events());
+        let woken = Arc::new(AtomicBool::new(false));
+        let waker = flag_waker(woken.clone());
+        let mut cx = Context::from_waker(&waker);
+        let batch = match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(batch) => batch,
+            Poll::Pending => {
+                while !woken.load(std::sync::atomic::Ordering::Acquire) && Instant::now() < deadline
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                match fut.as_mut().poll(&mut cx) {
+                    Poll::Ready(batch) => batch,
+                    Poll::Pending => panic!("expected Ready after wake on resumed stream"),
+                }
+            }
+        };
+        assert!(!batch.disconnected);
+        if batch
+            .events
+            .iter()
+            .any(|ev| matches!(ev, HostSessionEventInfo::TurnFinished { .. }))
+        {
+            saw_finished = true;
+        }
+    }
+    assert!(
+        saw_finished,
+        "resumed next_events() after cancel_wait() must receive subsequent turn events"
+    );
+
+    // 3. close_stream() immediately shuts down the underlying connection and drops active_streams to 0
+    // on the idle session (without waiting for any new session event!).
+    let close_start = Instant::now();
+    stream.close_stream();
+    eventually(|| query_status(&cfg_path, &data_dir).is_ok_and(|st| st.active_streams == 0));
+    assert!(
+        close_start.elapsed() < Duration::from_secs(2),
+        "close_stream must promptly terminate underlying reader and server subscription"
+    );
+
+    host.kill_session(session).unwrap();
+    host.shutdown_shared_daemon().unwrap();
+    host.close_host();
+    let _ = stop_daemon(&cfg_path, &data_dir, Duration::from_secs(5));
+    server.join().unwrap();
+}

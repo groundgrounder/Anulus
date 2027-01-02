@@ -495,11 +495,12 @@ impl EventBuffer {
 
 struct Subscription {
     receiver: Option<Receiver<HostSessionEvent>>,
+    closer: Option<Arc<dyn Fn() + Send + Sync>>,
     initial: Vec<HostSessionEventInfo>,
     buffer: EventBuffer,
     disconnected: bool,
     closed: bool,
-    cancel_wait: bool,
+    cancel_epoch: u64,
     wakers: Vec<Waker>,
 }
 
@@ -537,24 +538,59 @@ pub struct SessionEventStream {
 }
 
 impl SessionEventStream {
+    #[cfg(test)]
     pub(crate) fn new(
         initial: Vec<HostSessionEvent>,
         receiver: Receiver<HostSessionEvent>,
         filter: Arc<RuntimeOutputFilter>,
     ) -> Self {
+        Self::new_with_closer(initial, receiver, filter, None)
+    }
+
+    pub(crate) fn new_with_closer(
+        initial: Vec<HostSessionEvent>,
+        receiver: Receiver<HostSessionEvent>,
+        filter: Arc<RuntimeOutputFilter>,
+        closer: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let mut buffer = EventBuffer::default();
         for event in initial {
             buffer.handle(event, &filter);
         }
+        let mut disconnected = false;
+        let mut extra_events = Vec::new();
+        loop {
+            match receiver.try_recv() {
+                Ok(event) => extra_events.push(event),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        // When the subscribed session is already closed/exited and no live events are pending,
+        // flush any trailing secret-prefix buffer into the initial snapshot so initial_events()
+        // is complete and strictly ordered with subsequent polls.
+        if disconnected && extra_events.is_empty() {
+            buffer.flush(&filter);
+        }
         let initial = buffer.ready.drain(..).collect();
+        for event in extra_events {
+            buffer.handle(event, &filter);
+        }
+        if disconnected {
+            buffer.flush(&filter);
+        }
         Self {
             subscription: Mutex::new(Subscription {
-                receiver: Some(receiver),
+                receiver: if disconnected { None } else { Some(receiver) },
+                closer,
                 initial,
                 buffer,
-                disconnected: false,
+                disconnected,
                 closed: false,
-                cancel_wait: false,
+                cancel_epoch: 0,
                 wakers: Vec::new(),
             }),
             condvar: Condvar::new(),
@@ -573,9 +609,9 @@ impl SessionEventStream {
         }
     }
 
-    fn poll_next_batch(&self, cx: &mut Context<'_>) -> Poll<SessionEventBatch> {
+    fn poll_next_batch(&self, start_epoch: u64, cx: &mut Context<'_>) -> Poll<SessionEventBatch> {
         let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.cancel_wait {
+        if state.closed || state.cancel_epoch != start_epoch {
             return Poll::Ready(SessionEventBatch {
                 events: Vec::new(),
                 disconnected: true,
@@ -605,15 +641,22 @@ impl SessionEventStream {
     }
 }
 
+impl Drop for SessionEventStream {
+    fn drop(&mut self) {
+        self.close_stream();
+    }
+}
+
 struct NextEventsFuture<'a> {
     stream: &'a SessionEventStream,
+    start_epoch: u64,
 }
 
 impl Future for NextEventsFuture<'_> {
     type Output = SessionEventBatch;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.stream.poll_next_batch(cx)
+        self.stream.poll_next_batch(self.start_epoch, cx)
     }
 }
 
@@ -628,14 +671,24 @@ impl SessionEventStream {
     }
 
     pub async fn next_events(&self) -> SessionEventBatch {
-        NextEventsFuture { stream: self }.await
+        let start_epoch = self
+            .subscription
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel_epoch;
+        NextEventsFuture {
+            stream: self,
+            start_epoch,
+        }
+        .await
     }
 
-    /// Wake any pending `next_events` / `poll_events` waiters without closing or destroying the subscription.
+    /// Wake any pending `next_events` / `poll_events` waiters without closing or destroying the
+    /// subscription. Subsequent `next_events` / `poll_events` calls continue consuming the stream.
     pub fn cancel_wait(&self) {
         let wakers = {
             let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
-            state.cancel_wait = true;
+            state.cancel_epoch = state.cancel_epoch.wrapping_add(1);
             self.condvar.notify_all();
             std::mem::take(&mut state.wakers)
         };
@@ -645,21 +698,30 @@ impl SessionEventStream {
     }
 
     pub fn poll_events(&self, timeout_ms: u32) -> SessionEventBatch {
-        let disconnected = || SessionEventBatch {
-            events: Vec::new(),
-            disconnected: true,
-        };
         let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
-        if state.closed || state.cancel_wait {
-            return disconnected();
+        if state.closed {
+            return SessionEventBatch {
+                events: Vec::new(),
+                disconnected: true,
+            };
         }
+        let start_epoch = state.cancel_epoch;
         let mut events = Vec::new();
         let mut batch_bytes = 0;
         let initial_deadline = Instant::now() + Duration::from_millis(timeout_ms.into());
         let mut batch_deadline = None;
         loop {
-            if state.closed || state.cancel_wait {
-                return disconnected();
+            if state.closed {
+                return SessionEventBatch {
+                    events: Vec::new(),
+                    disconnected: true,
+                };
+            }
+            if state.cancel_epoch != start_epoch {
+                return SessionEventBatch {
+                    events,
+                    disconnected: true,
+                };
             }
             state.drain_available(&self.filter);
             state.buffer.take_batch(&mut events, &mut batch_bytes);
@@ -688,7 +750,7 @@ impl SessionEventStream {
     }
 
     pub fn close_stream(&self) {
-        let wakers = {
+        let (wakers, closer) = {
             let mut state = self.subscription.lock().unwrap_or_else(|e| e.into_inner());
             state.closed = true;
             state.receiver = None;
@@ -697,10 +759,13 @@ impl SessionEventStream {
             state.buffer.ready.clear();
             state.buffer.partial = None;
             self.condvar.notify_all();
-            std::mem::take(&mut state.wakers)
+            (std::mem::take(&mut state.wakers), state.closer.take())
         };
         for waker in wakers {
             waker.wake();
+        }
+        if let Some(close) = closer {
+            close();
         }
     }
 }
@@ -897,5 +962,177 @@ mod tests {
             ));
         }
         assert!(close_start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn cancel_wait_only_wakes_current_waiter_and_subsequent_calls_continue_consuming() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::{RawWaker, RawWakerVTable};
+
+        fn flag_waker(flag: Arc<AtomicBool>) -> Waker {
+            unsafe fn clone(ptr: *const ()) -> RawWaker {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                let cloned = arc.clone();
+                std::mem::forget(arc);
+                RawWaker::new(Arc::into_raw(cloned) as *const (), &VTABLE)
+            }
+            unsafe fn wake(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr as *const AtomicBool) };
+                arc.store(true, Ordering::Release);
+            }
+            unsafe fn wake_by_ref(ptr: *const ()) {
+                let arc = unsafe { &*(ptr as *const AtomicBool) };
+                arc.store(true, Ordering::Release);
+            }
+            unsafe fn drop_waker(ptr: *const ()) {
+                unsafe { drop(Arc::from_raw(ptr as *const AtomicBool)) };
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone, wake, wake_by_ref, drop_waker);
+            let raw = RawWaker::new(Arc::into_raw(flag) as *const (), &VTABLE);
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        let (sender, receiver) = mpsc::channel();
+        let closed_callback = Arc::new(AtomicBool::new(false));
+        let close_flag = closed_callback.clone();
+        let stream = Arc::new(SessionEventStream::new_with_closer(
+            Vec::new(),
+            receiver,
+            Arc::new(RuntimeOutputFilter::default()),
+            Some(Arc::new(move || {
+                close_flag.store(true, Ordering::Release);
+            })),
+        ));
+
+        // 1. First next_events() is Pending, then woken by cancel_wait().
+        let woken1 = Arc::new(AtomicBool::new(false));
+        let waker1 = flag_waker(woken1.clone());
+        let mut cx1 = Context::from_waker(&waker1);
+        let mut fut1 = Box::pin(stream.next_events());
+        assert!(matches!(fut1.as_mut().poll(&mut cx1), Poll::Pending));
+        stream.cancel_wait();
+        assert!(woken1.load(Ordering::Acquire));
+        assert!(matches!(
+            fut1.as_mut().poll(&mut cx1),
+            Poll::Ready(SessionEventBatch {
+                disconnected: true,
+                events
+            }) if events.is_empty()
+        ));
+        assert!(
+            !closed_callback.load(Ordering::Acquire),
+            "cancel_wait must not close underlying stream"
+        );
+
+        // 2. Subsequent next_events() continues consuming new events normally!
+        let woken2 = Arc::new(AtomicBool::new(false));
+        let waker2 = flag_waker(woken2.clone());
+        let mut cx2 = Context::from_waker(&waker2);
+        let mut fut2 = Box::pin(stream.next_events());
+        assert!(matches!(fut2.as_mut().poll(&mut cx2), Poll::Pending));
+        sender.send(delta(1, 1, "after-cancel-async")).unwrap();
+        stream.notify();
+        assert!(woken2.load(Ordering::Acquire));
+        match fut2.as_mut().poll(&mut cx2) {
+            Poll::Ready(batch) => {
+                assert!(!batch.disconnected);
+                assert!(matches!(
+                    batch.events.as_slice(),
+                    [HostSessionEventInfo::TextDelta { text, .. }] if text == "after-cancel-async"
+                ));
+            }
+            Poll::Pending => panic!("expected Ready batch on subsequent next_events"),
+        }
+
+        // 3. Same for blocking poll_events(): cancel_wait wakes it, then subsequent poll_events still reads!
+        let poll_stream = stream.clone();
+        let waiter = std::thread::spawn(move || poll_stream.poll_events(5_000));
+        std::thread::sleep(Duration::from_millis(20));
+        stream.cancel_wait();
+        let cancelled = waiter.join().unwrap();
+        assert!(cancelled.disconnected);
+        sender.send(delta(1, 2, "after-cancel-poll")).unwrap();
+        stream.notify();
+        let resumed = stream.poll_events(200);
+        assert!(!resumed.disconnected);
+        assert!(matches!(
+            resumed.events.as_slice(),
+            [HostSessionEventInfo::TextDelta { text, .. }] if text == "after-cancel-poll"
+        ));
+
+        // 4. close_stream() invokes the underlying stream closer and permanently closes.
+        stream.close_stream();
+        assert!(closed_callback.load(Ordering::Acquire));
+        assert!(stream.poll_events(10).disconnected);
+    }
+
+    #[test]
+    fn exited_session_initial_events_flushes_secret_prefix_without_truncation_or_reordering() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("root")).unwrap();
+        std::fs::create_dir_all(root.join("skills")).unwrap();
+        let config = anulus_core::Config::parse(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[engines.example]
+program = "/usr/bin/false"
+protocol = "acp"
+protocol_env = { EXAMPLE_API_TOKEN = "super_secret_token_42" }
+
+[profiles]
+general = [{ engine = "example" }]
+"#,
+            root,
+            root,
+        )
+        .unwrap();
+        let host = anulus_core::AnulusHost::new(
+            config,
+            anulus_core::orchestrator::HostOptions::new(
+                "ffi-test",
+                std::path::PathBuf::from("/usr/bin/false"),
+                root.join("skills"),
+            ),
+        )
+        .unwrap();
+        let filter = host.runtime_output_filter();
+        // Verify the filter genuinely withholds the prefix "super_sec" while streaming.
+        let mut probe = "final output ends with super_sec".to_owned();
+        assert_eq!(
+            filter.take_text(&mut probe, false),
+            "final output ends with "
+        );
+        assert_eq!(probe, "super_sec");
+
+        let (sender, receiver) = mpsc::channel();
+        // Simulate an already-closed/exited session snapshot whose last delta ends with a prefix
+        // of a remembered secret ("super_sec").
+        drop(sender);
+        let stream = SessionEventStream::new(
+            vec![delta(1, 1, "final output ends with super_sec")],
+            receiver,
+            filter,
+        );
+
+        // Even if poll_events() is called BEFORE initial_events(), it must NOT steal the flushed
+        // trailing prefix out of order.
+        let polled = stream.poll_events(0);
+        assert!(polled.disconnected);
+        assert!(polled.events.is_empty());
+
+        let initial = stream.initial_events();
+        let combined: String = initial
+            .into_iter()
+            .filter_map(|ev| match ev {
+                HostSessionEventInfo::TextDelta { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined, "final output ends with super_sec");
     }
 }
