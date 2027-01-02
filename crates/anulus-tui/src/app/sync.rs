@@ -13,7 +13,11 @@ use anulus_core::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -54,8 +58,9 @@ enum SyncEvent {
 }
 
 struct SyncWorker {
+    shutdown: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<SyncCommand>,
-    event_rx: mpsc::Receiver<SyncEvent>,
+    event_rx: Option<mpsc::Receiver<SyncEvent>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -63,30 +68,48 @@ impl SyncWorker {
     fn spawn(host: Arc<AnulusHost>, wake: Arc<dyn Fn() + Send + Sync>) -> Option<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<SyncCommand>();
         let (event_tx, event_rx) = mpsc::channel::<SyncEvent>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let worker_shutdown = shutdown.clone();
         let handle = thread::Builder::new()
             .name("anulus-tui-sync".into())
-            .spawn(move || run_sync_worker(host, wake, cmd_rx, event_tx))
+            .spawn(move || run_sync_worker(host, wake, worker_shutdown, cmd_rx, event_tx))
             .ok()?;
         Some(Self {
+            shutdown,
             cmd_tx,
-            event_rx,
+            event_rx: Some(event_rx),
             handle: Some(handle),
         })
     }
-}
 
-impl Drop for SyncWorker {
-    fn drop(&mut self) {
+    fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    fn request_shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.event_rx.take();
         let _ = self.cmd_tx.send(SyncCommand::Shutdown);
+    }
+
+    fn shutdown(&mut self) {
+        self.request_shutdown();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
     }
 }
 
+impl Drop for SyncWorker {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
 fn run_sync_worker(
     host: Arc<AnulusHost>,
     wake: Arc<dyn Fn() + Send + Sync>,
+    shutdown: Arc<AtomicBool>,
     cmd_rx: mpsc::Receiver<SyncCommand>,
     event_tx: mpsc::Sender<SyncEvent>,
 ) {
@@ -94,13 +117,18 @@ fn run_sync_worker(
     let mut fetched_drafts: BTreeSet<String> = BTreeSet::new();
 
     while let Ok(cmd) = cmd_rx.recv() {
+        if shutdown.load(Ordering::Acquire) {
+            break;
+        }
         match cmd {
             SyncCommand::Shutdown => break,
             SyncCommand::RefreshHistory { workspace } => {
                 let res = host
                     .list_session_history(workspace.as_deref())
                     .map_err(|e| e.to_string());
-                if event_tx.send(SyncEvent::History(res)).is_err() {
+                if shutdown.load(Ordering::Acquire)
+                    || event_tx.send(SyncEvent::History(res)).is_err()
+                {
                     break;
                 }
                 wake();
@@ -112,11 +140,17 @@ fn run_sync_worker(
                 need_engines,
             } => match host.overview_if_changed(since_revision) {
                 Ok(update) => {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     let federation = if update.overview.is_some() && !is_remote_peer {
                         host.federation_overview().ok().map(Box::new)
                     } else {
                         None
                     };
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     let configured_engines = if need_engines {
                         Some(host.configured_engines().into_keys().collect())
                     } else {
@@ -132,26 +166,33 @@ fn run_sync_worker(
                     }
                     let revision = update.revision;
                     let overview = update.overview.map(Box::new);
-                    if event_tx
-                        .send(SyncEvent::Overview {
-                            revision,
-                            overview,
-                            federation,
-                            configured_engines,
-                        })
-                        .is_err()
+                    if shutdown.load(Ordering::Acquire)
+                        || event_tx
+                            .send(SyncEvent::Overview {
+                                revision,
+                                overview,
+                                federation,
+                                configured_engines,
+                            })
+                            .is_err()
                     {
                         break;
                     }
                     wake();
 
                     for id in &known_live_ids {
+                        if shutdown.load(Ordering::Acquire) {
+                            return;
+                        }
                         if live_subscribed.contains(id) {
                             continue;
                         }
                         if let Some((initial, rx)) =
                             host.subscribe_session_events_with_wake(id, Some(wake.clone()))
                         {
+                            if shutdown.load(Ordering::Acquire) {
+                                return;
+                            }
                             let pending_user_inputs =
                                 host.pending_user_inputs(id).unwrap_or_default();
                             let initial_draft = if fetched_drafts.insert(id.clone()) {
@@ -159,15 +200,16 @@ fn run_sync_worker(
                             } else {
                                 None
                             };
-                            if event_tx
-                                .send(SyncEvent::Subscribed {
-                                    session_id: id.clone(),
-                                    initial,
-                                    rx,
-                                    pending_user_inputs,
-                                    initial_draft,
-                                })
-                                .is_err()
+                            if shutdown.load(Ordering::Acquire)
+                                || event_tx
+                                    .send(SyncEvent::Subscribed {
+                                        session_id: id.clone(),
+                                        initial,
+                                        rx,
+                                        pending_user_inputs,
+                                        initial_draft,
+                                    })
+                                    .is_err()
                             {
                                 return;
                             }
@@ -176,9 +218,10 @@ fn run_sync_worker(
                     }
                 }
                 Err(error) => {
-                    if event_tx
-                        .send(SyncEvent::PollError(error.to_string()))
-                        .is_err()
+                    if shutdown.load(Ordering::Acquire)
+                        || event_tx
+                            .send(SyncEvent::PollError(error.to_string()))
+                            .is_err()
                     {
                         break;
                     }
@@ -242,6 +285,23 @@ impl HostSync {
         self.next_retry_at
     }
 
+    /// Cooperatively signal the background sync worker to stop without blocking.
+    pub fn request_shutdown(&mut self) {
+        self.streams.clear();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.request_shutdown();
+        }
+    }
+
+    /// Stop the background sync worker, clear active stream receivers, and join its thread.
+    /// Idempotent.
+    pub fn shutdown(&mut self) {
+        self.streams.clear();
+        if let Some(worker) = self.worker.as_mut() {
+            worker.shutdown();
+        }
+    }
+
     /// Perform an initial sync of configured tools, overview, session streams, and history.
     /// In async worker mode this schedules background work immediately without blocking the UI.
     pub fn bootstrap(&mut self, state: &mut AppState) -> bool {
@@ -274,10 +334,17 @@ impl HostSync {
     }
 
     fn poll_async(&mut self, state: &mut AppState) -> bool {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(SyncWorker::is_shutting_down)
+        {
+            return false;
+        }
         let mut changed = false;
         let mut events = Vec::new();
-        if let Some(worker) = &self.worker {
-            while let Ok(ev) = worker.event_rx.try_recv() {
+        if let Some(event_rx) = self.worker.as_ref().and_then(|w| w.event_rx.as_ref()) {
+            while let Ok(ev) = event_rx.try_recv() {
                 events.push(ev);
             }
         }
@@ -537,9 +604,11 @@ impl HostSync {
         }
         let ws = state.selected_workspace.clone();
         if let Some(worker) = &self.worker {
-            let _ = worker
-                .cmd_tx
-                .send(SyncCommand::RefreshHistory { workspace: ws });
+            if !worker.is_shutting_down() {
+                let _ = worker
+                    .cmd_tx
+                    .send(SyncCommand::RefreshHistory { workspace: ws });
+            }
             return;
         }
         match self.host.list_session_history(ws.as_deref()) {

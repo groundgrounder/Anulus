@@ -27,7 +27,7 @@ use crate::{
     diagram::{cell_pixel_size, kitty::CLEAR_ALL_IMAGES_SEQ, resolve_protocol},
     i18n::{Key, fmt1, resolve_language, text},
     theme::load_theme_with_config_path,
-    tty::{FrameWriter, TerminalGuard, TerminalMode, render_buffer_plain},
+    tty::{FrameWriter, TerminalGuard, TerminalMode, is_terminal_disconnect, render_buffer_plain},
     ui,
 };
 use anulus_core::{AnulusHost, agent::TerminationSignalGuard};
@@ -191,7 +191,10 @@ fn spawn_input_reader(
                     if reader_flag.load(Ordering::Acquire) {
                         return;
                     }
-                    if matches!(TerminationSignalGuard::wait_stdin_ready(0), Ok(None)) {
+                    if matches!(
+                        TerminationSignalGuard::wait_stdin_ready(0),
+                        Ok(None) | Err(_)
+                    ) {
                         if !reader_flag.load(Ordering::Acquire) {
                             let _ = tx.send(LoopMessage::InputClosed);
                         }
@@ -312,14 +315,19 @@ pub fn dump_frame(
     Ok(render_buffer_plain(&buffer))
 }
 
-/// Run the interactive terminal workbench until the user detaches (`q` / `Ctrl+D` / `/detach` / `:q`).
+/// Run the interactive terminal workbench until the user detaches (`q` / `Ctrl+D` / `/detach` / `:q`),
+/// receives a termination signal, or the controlling terminal disconnects.
 pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io::Result<()> {
     let mode = TerminalMode::from_env();
     let kitty_kb = !mode.dumb && crate::tty::supports_kitty_keyboard();
-    let mut guard = TerminalGuard::enter_with_options(mode.dumb, options.mouse_enabled, kitty_kb)?;
+    let mut guard =
+        match TerminalGuard::enter_with_options(mode.dumb, options.mouse_enabled, kitty_kb) {
+            Ok(guard) => guard,
+            Err(err) if is_terminal_disconnect(&err) => return Ok(()),
+            Err(err) => return Err(err),
+        };
     let mut signals_guard = Some(TerminationSignalGuard::install()?);
-    let stdout = io::stdout();
-    let mut writer = FrameWriter::new(stdout.lock(), mode);
+    let mut writer = FrameWriter::new(io::stdout(), mode);
 
     let (tx, rx) = mpsc::channel::<LoopMessage>();
     let (stop_reader, reader) = spawn_input_reader(tx.clone())?;
@@ -378,7 +386,7 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
     app_state.viewport_rows = rows;
     let mut hits = ui::layout::HitMap::default();
     let mut dirty = true;
-    let mut input_closed = false;
+    let mut loop_error: Option<io::Error> = None;
 
     loop {
         if signals_guard
@@ -405,8 +413,13 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
             }
             dirty = true;
         }
-        if guard.is_mouse_enabled() != app_state.mouse_enabled {
-            let _ = guard.set_mouse_enabled(app_state.mouse_enabled);
+        if guard.is_mouse_enabled() != app_state.mouse_enabled
+            && let Err(err) = guard.set_mouse_enabled(app_state.mouse_enabled)
+        {
+            if !is_terminal_disconnect(&err) {
+                loop_error = Some(err);
+            }
+            break;
         }
         if let Some(launch) = app_state.pending_editor.take() {
             threads.stop_reader();
@@ -423,10 +436,26 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                 let before_snapshot = read_file_snapshot(&launch.path);
                 clear_terminal_images(&app_state);
                 drop(signals_guard.take());
-                guard.suspend_for_child()?;
+                if let Err(err) = guard.suspend_for_child() {
+                    if !is_terminal_disconnect(&err) {
+                        loop_error = Some(err);
+                    }
+                    break;
+                }
                 let status = external_editor::run_external_editor(&spec, &launch.path, launch.line);
-                guard.resume_after_child()?;
-                signals_guard = Some(TerminationSignalGuard::install()?);
+                if let Err(err) = guard.resume_after_child() {
+                    if !is_terminal_disconnect(&err) {
+                        loop_error = Some(err);
+                    }
+                    break;
+                }
+                match TerminationSignalGuard::install() {
+                    Ok(sig_guard) => signals_guard = Some(sig_guard),
+                    Err(err) => {
+                        loop_error = Some(err);
+                        break;
+                    }
+                }
                 if let Ok(mut reg) = app_state.image_registry.lock() {
                     reg.clear();
                 }
@@ -489,8 +518,19 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
                 let mut stdout = io::stdout().lock();
                 process_pending_editor_missing(&mut app_state, &mut stdout);
             }
-            let (next_stop, next_reader) = spawn_input_reader(tx.clone())?;
-            threads.replace_reader(next_stop, next_reader);
+            if matches!(
+                TerminationSignalGuard::wait_stdin_ready(0),
+                Ok(None) | Err(_)
+            ) {
+                break;
+            }
+            match spawn_input_reader(tx.clone()) {
+                Ok((next_stop, next_reader)) => threads.replace_reader(next_stop, next_reader),
+                Err(err) => {
+                    loop_error = Some(err);
+                    break;
+                }
+            }
             dirty = true;
         }
         if dirty {
@@ -511,18 +551,21 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
             } else {
                 Some(app_state.effective_cursor_shape())
             };
-            writer.present_with_graphics(&buffer, cursor, &pending_apc, cursor_shape)?;
+            if let Err(err) =
+                writer.present_with_graphics(&buffer, cursor, &pending_apc, cursor_shape)
+            {
+                if !is_terminal_disconnect(&err) {
+                    loop_error = Some(err);
+                }
+                break;
+            }
             dirty = false;
         }
         if app_state.should_quit {
             break;
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
-            Ok(LoopMessage::Terminate) => break,
-            Ok(LoopMessage::InputClosed) => {
-                input_closed = true;
-                break;
-            }
+            Ok(LoopMessage::Terminate | LoopMessage::InputClosed) => break,
             Ok(LoopMessage::Term(TermEvent::Key(key))) => {
                 if input::handle_key(&mut host_sync, &mut app_state, key) {
                     dirty = true;
@@ -560,16 +603,25 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
         }
     }
 
+    // Ordered graceful teardown:
+    // 1. Signal background HostSync worker to stop without blocking terminal restoration.
+    host_sync.request_shutdown();
+    // 2. Close probe channel and join input + probe relay threads so no further TTY reads occur.
     drop(app_state.probe_tx.take());
     drop(threads);
+    // 3. Clear emitted graphics and restore terminal modes (disconnect I/O errors are tolerated).
     clear_terminal_images(&app_state);
+    let restore_result = guard.restore();
+    // 4. Restore previous signal dispositions now that the terminal is back in cooked mode.
     drop(signals_guard.take());
-    if input_closed {
-        let _ = guard.restore();
-    } else {
-        guard.restore()?;
+    // 5. Join background HostSync worker cleanly before returning to CLI host teardown.
+    drop(rx);
+    host_sync.shutdown();
+
+    if let Some(err) = loop_error {
+        return Err(err);
     }
-    Ok(())
+    restore_result
 }
 
 #[cfg(test)]

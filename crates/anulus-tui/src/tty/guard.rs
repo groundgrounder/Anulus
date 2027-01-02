@@ -1,5 +1,6 @@
 //! Staged RAII terminal mode guard with reverse-order teardown and panic restoration.
 
+use super::ignore_terminal_disconnect;
 use crate::diagram::kitty::CLEAR_ALL_IMAGES_SEQ;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use std::{
@@ -175,14 +176,15 @@ impl TerminalGuard {
         GUARD_KITTY_KB.store(false, Ordering::Release);
         if !self.dumb {
             let clear_images = IMAGES_EMITTED.swap(false, Ordering::AcqRel);
-            if clear_images {
-                let mut stdout = io::stdout().lock();
-                stdout.write_all(CLEAR_ALL_IMAGES_SEQ)?;
-                stdout.flush()?;
-            }
             let seq = build_exit_seq(self.kitty_keyboard);
-            write_seq(&seq)?;
-            disable_raw_mode()?;
+            let clear_result = if clear_images {
+                write_bytes(CLEAR_ALL_IMAGES_SEQ)
+            } else {
+                Ok(())
+            };
+            let write_result = write_seq(&seq);
+            let raw_result = disable_raw_mode();
+            clear_result.and(write_result).and(raw_result)?;
         }
         Ok(())
     }
@@ -207,6 +209,10 @@ impl TerminalGuard {
     }
 
     /// Restore the terminal cleanly once. Idempotent.
+    ///
+    /// Terminal disconnect errors (`EIO`, `ENXIO`, `EPIPE`, `EBADF`, `ENOTTY`) are tolerated
+    /// so teardown after PTY EOF or `SIGHUP` completes cleanly without losing cooked-mode
+    /// restoration when only part of the terminal stream closed.
     pub fn restore(&mut self) -> io::Result<()> {
         if !self.active {
             return Ok(());
@@ -218,18 +224,9 @@ impl TerminalGuard {
             self.suspended = false;
             return Ok(());
         }
-        let clear_result = if IMAGES_EMITTED.swap(false, Ordering::AcqRel) {
-            let mut stdout = io::stdout().lock();
-            stdout
-                .write_all(CLEAR_ALL_IMAGES_SEQ)
-                .and_then(|()| stdout.flush())
-        } else {
-            Ok(())
-        };
+        let clear_images = IMAGES_EMITTED.swap(false, Ordering::AcqRel);
         let seq = build_exit_seq(self.kitty_keyboard);
-        let write_result = write_seq(&seq);
-        let raw_result = disable_raw_mode();
-        clear_result.and(write_result).and(raw_result)
+        restore_steps(clear_images, &seq, write_bytes, disable_raw_mode)
     }
 }
 
@@ -239,8 +236,117 @@ impl Drop for TerminalGuard {
     }
 }
 
-fn write_seq(seq: &str) -> io::Result<()> {
+fn restore_steps(
+    clear_images: bool,
+    exit_seq: &str,
+    mut write_fn: impl FnMut(&[u8]) -> io::Result<()>,
+    disable_raw_fn: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let clear_result = if clear_images {
+        write_fn(CLEAR_ALL_IMAGES_SEQ)
+    } else {
+        Ok(())
+    };
+    let write_result = write_fn(exit_seq.as_bytes());
+    let raw_result = disable_raw_fn();
+    ignore_terminal_disconnect(clear_result)
+        .and_then(|()| ignore_terminal_disconnect(write_result))
+        .and_then(|()| ignore_terminal_disconnect(raw_result))
+}
+
+fn write_bytes(bytes: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
-    stdout.write_all(seq.as_bytes())?;
+    stdout.write_all(bytes)?;
     stdout.flush()
+}
+
+fn write_seq(seq: &str) -> io::Result<()> {
+    write_bytes(seq.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tty::is_terminal_disconnect;
+
+    #[test]
+    fn disconnect_classifier_covers_broken_pipe_and_unix_pty_errnos() {
+        assert!(is_terminal_disconnect(&io::Error::from(
+            io::ErrorKind::BrokenPipe
+        )));
+        assert!(is_terminal_disconnect(&io::Error::from(
+            io::ErrorKind::UnexpectedEof
+        )));
+        assert!(is_terminal_disconnect(&io::Error::from(
+            io::ErrorKind::NotConnected
+        )));
+        assert!(is_terminal_disconnect(&io::Error::from(
+            io::ErrorKind::ConnectionReset
+        )));
+        assert!(!is_terminal_disconnect(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        assert!(!is_terminal_disconnect(&io::Error::from(
+            io::ErrorKind::InvalidInput
+        )));
+        #[cfg(unix)]
+        for errno in [5, 6, 9, 25] {
+            assert!(
+                is_terminal_disconnect(&io::Error::from_raw_os_error(errno)),
+                "expected errno {errno} to be classified as terminal disconnect"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_steps_tolerates_disconnect_and_always_disables_raw_mode() {
+        let mut writes = 0usize;
+        let mut disabled = false;
+        let result = restore_steps(
+            true,
+            EXIT_SEQ,
+            |_| {
+                writes += 1;
+                #[cfg(unix)]
+                {
+                    Err(io::Error::from_raw_os_error(5))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                }
+            },
+            || {
+                disabled = true;
+                #[cfg(unix)]
+                {
+                    Err(io::Error::from_raw_os_error(25))
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(io::Error::from(io::ErrorKind::BrokenPipe))
+                }
+            },
+        );
+        assert!(result.is_ok(), "unexpected error: {result:?}");
+        assert_eq!(writes, 2);
+        assert!(disabled, "disable_raw_mode must still run on write EIO");
+    }
+
+    #[test]
+    fn restore_steps_propagates_non_disconnect_errors_after_disabling_raw_mode() {
+        let mut disabled = false;
+        let err = restore_steps(
+            false,
+            EXIT_SEQ,
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            || {
+                disabled = true;
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(disabled);
+    }
 }

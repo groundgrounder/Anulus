@@ -11,6 +11,45 @@ pub use guard::{
 };
 pub use writer::{FrameWriter, SYNC_BEGIN, SYNC_END, render_buffer_plain};
 
+use std::io;
+
+/// Return `true` when an I/O error indicates the controlling terminal or output stream
+/// has been closed, hung up, or revoked (e.g. PTY master closed -> `EIO`/`ENXIO`,
+/// broken pipe -> `EPIPE`, revoked terminal descriptor -> `EBADF`/`ENOTTY`).
+pub fn is_terminal_disconnect(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        // POSIX errno values shared across Linux and macOS:
+        // EIO (5), ENXIO (6), EBADF (9), ENOTTY (25).
+        const EIO: i32 = 5;
+        const ENXIO: i32 = 6;
+        const EBADF: i32 = 9;
+        const ENOTTY: i32 = 25;
+        if matches!(err.raw_os_error(), Some(EIO | ENXIO | EBADF | ENOTTY)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Convert terminal-disconnect I/O errors into `Ok(())`, preserving unexpected errors.
+pub fn ignore_terminal_disconnect(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(ref err) if is_terminal_disconnect(err) => Ok(()),
+        other => other,
+    }
+}
+
 /// Terminal rendering capabilities derived from environment variables.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TerminalMode {
