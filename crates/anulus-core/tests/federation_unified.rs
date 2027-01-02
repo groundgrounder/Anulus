@@ -6,7 +6,7 @@ use anulus_core::{
         DaemonServeOptions, MAX_REMOTE_DIR_ENTRIES, MAX_REMOTE_FILE_BYTES, RemoteEntryKind,
         pair_client, query_status, serve_daemon, stop_daemon,
     },
-    format_peer_session_id,
+    format_peer_session_id, format_role_workspace_key,
     guardrails::Tool,
     orchestrator::{HostOptions, SessionRequest},
     parse_peer_session_id,
@@ -1112,4 +1112,487 @@ fn offline_peer_nonblocking_startup_and_auto_recovery() {
     )
     .unwrap();
     handle_b2.join().unwrap();
+}
+
+#[test]
+fn remote_pending_dispatches_batches_confirm_and_reject_over_peer_namespace() {
+    let node_a = UnifiedNode::new("host_a", "127.0.0.1:0", &[], false);
+    let node_b = UnifiedNode::new("host_b", "127.0.0.1:0", &[], true);
+    node_b.init_git_repo();
+
+    // Prepare governance files on B for a 2-member batch with confirm_before_dispatch = true.
+    fs::write(
+        node_b.domain_dir.join("plan.yaml"),
+        "tasks:\n  - id: FED-BATCH-1\n    title: Federated batch confirm test\n",
+    )
+    .unwrap();
+    let brief_dir = node_b.domain_dir.join("prompts");
+    fs::create_dir_all(&brief_dir).unwrap();
+    let wait_file = node_b.root.join("release_batch_l3.flag");
+    let brief_path = brief_dir.join("FED-BATCH-1-v1.md");
+    fs::write(
+        &brief_path,
+        format!(
+            "## 1. 现状与材料指针\n\nTask FED-BATCH-1.\n\nWAIT_FILE:{}\n\n## 2. 交付物与可改白名单\n\n- `remote_worktree_marker.txt`\n\n## 3. 唯一验收清单\n\n- A1: Wait and deliver.\n",
+            wait_file.display()
+        ),
+    )
+    .unwrap();
+
+    let (_stop_b, handle_b) = node_b.start_daemon();
+    let (listen_b, fp_b) = node_b.tls_info();
+    let tok_b = node_b.pair("from-a");
+    node_a.write_config(&[("host_b", &listen_b, &fp_b, &tok_b)]);
+
+    // Enable confirm_before_dispatch on B and open a remote L2 session directly on B.
+    let client_b = AnulusHost::attach_or_spawn(
+        &node_b.config_path,
+        &node_b.root,
+        node_b.load_config(),
+        node_b.options(),
+    )
+    .unwrap();
+    let mut settings_b = client_b.runtime_settings();
+    settings_b.confirm_before_dispatch = true;
+    client_b.update_runtime_settings(settings_b, None).unwrap();
+
+    let b_l2_sess = client_b
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "domain",
+            "general",
+        ))
+        .unwrap();
+    let b_l2_creds = node_b.wait_creds(&b_l2_sess);
+
+    // Dispatch two read-only L3 jobs in the same batch on B (both await approval).
+    let d1 = invoke(
+        &client_b.bus_address(),
+        b_l2_creds.clone(),
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "FED-BATCH-1",
+            "brief_version": "v1",
+            "target_workspace": "repo",
+            "execution_cwd": node_b.repo_dir.to_string_lossy(),
+            "brief_path": brief_path.to_string_lossy(),
+            "report_path": node_b.domain_dir.join("reports/FED-BATCH-1-a.md").to_string_lossy(),
+            "access_mode": "read_only",
+            "batch_id": "batch-fed-1",
+            "auto_verify": false,
+            "profile": "general",
+        }),
+    )
+    .unwrap();
+    assert_eq!(d1["status"], "awaiting_approval", "{d1}");
+    let raw_job_1 = d1["job_id"].as_str().unwrap().to_owned();
+
+    let d2 = invoke(
+        &client_b.bus_address(),
+        b_l2_creds,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "FED-BATCH-1",
+            "brief_version": "v1",
+            "target_workspace": "repo",
+            "execution_cwd": node_b.repo_dir.to_string_lossy(),
+            "brief_path": brief_path.to_string_lossy(),
+            "report_path": node_b.domain_dir.join("reports/FED-BATCH-1-b.md").to_string_lossy(),
+            "access_mode": "read_only",
+            "batch_id": "batch-fed-1",
+            "auto_verify": false,
+            "profile": "general",
+        }),
+    )
+    .unwrap();
+    assert_eq!(d2["status"], "awaiting_approval", "{d2}");
+    let raw_job_2 = d2["job_id"].as_str().unwrap().to_owned();
+
+    let expected_job_1 = format_peer_session_id("host_b", &raw_job_1);
+    let expected_job_2 = format_peer_session_id("host_b", &raw_job_2);
+    let expected_parent = format_peer_session_id("host_b", &b_l2_sess);
+
+    // Host A should aggregate B's pending_dispatches and batches under peer:host_b:... namespace.
+    let host_a = AnulusHost::new(node_a.load_config(), node_a.options()).unwrap();
+    wait_until(
+        "A aggregates B pending_dispatches",
+        Duration::from_secs(6),
+        || {
+            let ov = host_a.overview_status().unwrap();
+            ov.pending_dispatches
+                .iter()
+                .any(|pd| pd.job_id == expected_job_1 && pd.parent_session_id == expected_parent)
+                && ov.pending_dispatches.iter().any(|pd| {
+                    pd.job_id == expected_job_2 && pd.parent_session_id == expected_parent
+                })
+        },
+    );
+
+    // Approve first pending dispatch through Host A using its namespaced peer ID.
+    let approved = host_a.confirm_dispatch(&expected_job_1, true).unwrap();
+    assert_eq!(approved["ok"], true, "{approved}");
+    assert_eq!(approved["job_id"], expected_job_1);
+    let approved_sess = approved["session_id"].as_str().unwrap().to_owned();
+    assert!(
+        parse_peer_session_id(&approved_sess).is_some_and(|(p, _)| p == "host_b"),
+        "confirm_dispatch must return namespaced peer session_id: {approved}"
+    );
+
+    // Immediate overview refresh on A should drop job_1 from pending_dispatches, show the running
+    // remote member session, and aggregate the remote batch with rewritten parent_session_id.
+    let ov_after_approve = host_a.overview_status().unwrap();
+    assert!(
+        !ov_after_approve
+            .pending_dispatches
+            .iter()
+            .any(|pd| pd.job_id == expected_job_1)
+    );
+    assert!(
+        ov_after_approve
+            .sessions
+            .iter()
+            .any(|s| s.session_id == approved_sess
+                && s.parent_session_id.as_deref() == Some(expected_parent.as_str())
+                && s.batch_id.as_deref() == Some("batch-fed-1")),
+        "expected remote batch member session in A overview: {:?}",
+        ov_after_approve.sessions
+    );
+    assert!(
+        ov_after_approve.batches.iter().any(|b| {
+            b.batch_id == "batch-fed-1" && b.parent_session_id == expected_parent && b.total == 2
+        }),
+        "expected remote batch aggregated into A overview: {:?}",
+        ov_after_approve.batches
+    );
+
+    // Reject second pending dispatch through Host A.
+    let rejected = host_a.confirm_dispatch(&expected_job_2, false).unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["job_id"], expected_job_2);
+    let ov_after_reject = host_a.overview_status().unwrap();
+    assert!(
+        !ov_after_reject
+            .pending_dispatches
+            .iter()
+            .any(|pd| pd.job_id == expected_job_2)
+    );
+
+    fs::write(&wait_file, "go\n").unwrap();
+    drop(host_a);
+    drop(client_b);
+    stop_daemon(
+        &node_b.config_path,
+        &node_b.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    handle_b.join().unwrap();
+}
+
+#[test]
+fn federated_history_merge_offline_nonblocking_and_peer_resume() {
+    // Allocate a closed port for a second offline peer to verify offline peers never block history.
+    let closed_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let offline_addr = closed_listener.local_addr().unwrap().to_string();
+    drop(closed_listener);
+
+    let node_a = UnifiedNode::new("host_a", "127.0.0.1:0", &[], false);
+    let node_b = UnifiedNode::new("host_b", "127.0.0.1:0", &[], false);
+
+    let (_stop_b, handle_b) = node_b.start_daemon();
+    let (listen_b, fp_b) = node_b.tls_info();
+    let tok_b = node_b.pair("from-a");
+    node_a.write_config(&[
+        ("host_b", &listen_b, &fp_b, &tok_b),
+        ("offline_peer", &offline_addr, &fp_b, &tok_b),
+    ]);
+
+    let host_a = AnulusHost::new(node_a.load_config(), node_a.options()).unwrap();
+    wait_until("A sees host_b online", Duration::from_secs(6), || {
+        host_a
+            .federation_overview()
+            .unwrap()
+            .peers
+            .iter()
+            .any(|p| p.peer_id == "host_b" && p.online)
+    });
+
+    // Create a local history session on A's "domain".
+    let local_sess = host_a
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "domain",
+            "general",
+        ))
+        .unwrap();
+    wait_until("local session ready", Duration::from_secs(5), || {
+        host_a
+            .session_protocol(&local_sess)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let (_, rx_local) = host_a.subscribe_session_events(&local_sess).unwrap();
+    host_a
+        .submit_turn(&local_sess, "PING local".into())
+        .unwrap();
+    drain_until(&rx_local, "local turn finished", |ev| {
+        matches!(ev, HostSessionEvent::Agent(AgentEvent::TurnFinished { .. }))
+    });
+    drop(rx_local);
+
+    // Create and then close a remote history session on B's "domain".
+    let peer_sess = host_a
+        .open_session_on_peer(
+            "host_b",
+            SessionRequest::new(Role::L2Interactive, "domain", "general"),
+        )
+        .unwrap();
+    wait_until("remote session ready", Duration::from_secs(5), || {
+        host_a
+            .session_protocol(&peer_sess)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let (_, rx_remote) = host_a.subscribe_session_events(&peer_sess).unwrap();
+    host_a
+        .submit_turn(&peer_sess, "PING remote".into())
+        .unwrap();
+    drain_until(&rx_remote, "remote turn finished", |ev| {
+        matches!(ev, HostSessionEvent::Agent(AgentEvent::TurnFinished { .. }))
+    });
+    drop(rx_remote);
+    host_a.kill_session(&peer_sess).unwrap();
+    wait_until("remote session exited", Duration::from_secs(5), || {
+        !host_a
+            .overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.session_id == peer_sess)
+    });
+
+    // list_session_history merges local + online peer entries without blocking on offline_peer.
+    let start_hist = Instant::now();
+    let history = host_a.list_session_history(Some("domain")).unwrap();
+    let hist_elapsed = start_hist.elapsed();
+    assert!(
+        hist_elapsed < Duration::from_secs(2),
+        "list_session_history blocked on offline peer: {hist_elapsed:?}"
+    );
+    assert!(
+        history.iter().any(|e| e.session_id == local_sess),
+        "local session missing from merged history: {history:?}"
+    );
+    assert!(
+        history.iter().any(|e| e.session_id == peer_sess),
+        "namespaced remote session missing from merged history: {history:?}"
+    );
+
+    // resume_history_session transparently forwards peer:host_b:<raw> and refreshes overview.
+    let resumed = host_a
+        .resume_history_session(
+            &peer_sess,
+            SessionRequest::new(Role::L2Interactive, "domain", "general"),
+        )
+        .unwrap();
+    assert_eq!(resumed, peer_sess);
+    assert!(
+        host_a
+            .overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.session_id == resumed),
+        "resumed remote history session must appear immediately in unified overview"
+    );
+    wait_until(
+        "resumed remote session ready",
+        Duration::from_secs(5),
+        || {
+            host_a
+                .session_protocol(&resumed)
+                .is_some_and(|p| p.state == SessionState::Ready)
+        },
+    );
+
+    drop(host_a);
+    stop_daemon(
+        &node_b.config_path,
+        &node_b.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    handle_b.join().unwrap();
+}
+
+#[test]
+fn same_name_different_role_workspace_ownership_and_routing() {
+    // Host A has L2 workspace "shared" (no L3 "shared").
+    // Host B has L3 workspace "shared" (no L2 "shared").
+    let node_a = UnifiedNode::new("host_a", "127.0.0.1:0", &["shared"], false);
+    let node_b = UnifiedNode::new("host_b", "127.0.0.1:0", &[], false);
+    let b_shared_l3 = node_b.root.join("shared_l3");
+    fs::create_dir_all(&b_shared_l3).unwrap();
+    let mut cfg_b = fs::read_to_string(&node_b.config_path).unwrap();
+    cfg_b.push_str("\n[[level3]]\nid = \"shared\"\npath = \"shared_l3\"\nlevel2 = \"domain\"\n");
+    fs::write(&node_b.config_path, cfg_b).unwrap();
+
+    let (_stop_b, handle_b) = node_b.start_daemon();
+    let (listen_b, fp_b) = node_b.tls_info();
+    let tok_b = node_b.pair("from-a");
+    node_a.write_config(&[("host_b", &listen_b, &fp_b, &tok_b)]);
+
+    let host_a = AnulusHost::new(node_a.load_config(), node_a.options()).unwrap();
+    wait_until(
+        "A sees B's L3 shared workspace",
+        Duration::from_secs(6),
+        || {
+            host_a
+                .overview_status()
+                .unwrap()
+                .workspaces
+                .iter()
+                .any(|w| w.id == "shared" && w.role == Role::L3)
+        },
+    );
+
+    let ov = host_a.overview_status().unwrap();
+    assert!(
+        ov.workspaces
+            .iter()
+            .any(|w| w.id == "shared" && w.role == Role::L2Interactive)
+    );
+    assert!(
+        ov.workspaces
+            .iter()
+            .any(|w| w.id == "shared" && w.role == Role::L3)
+    );
+
+    let fed = host_a.federation_overview().unwrap();
+    assert_eq!(fed.remote_only_peer(Role::L2Interactive, "shared"), None);
+    assert_eq!(fed.remote_only_peer(Role::L3, "shared"), Some("host_b"));
+    assert_eq!(
+        fed.remote_only_workspaces
+            .get(&format_role_workspace_key(Role::L3, "shared"))
+            .map(String::as_str),
+        Some("host_b")
+    );
+    assert!(
+        !fed.remote_only_workspaces.contains_key("shared"),
+        "local L2 workspace must not be shadowed as bare remote-only: {:?}",
+        fed.remote_only_workspaces
+    );
+    assert!(
+        fed.online_peers_for(Role::L2Interactive, "shared")
+            .is_empty()
+    );
+    assert_eq!(
+        fed.online_peers_for(Role::L3, "shared"),
+        &["host_b".to_owned()]
+    );
+
+    // Opening L2 "shared" routes locally; opening L3 "shared" routes transparently to host_b.
+    let local_l2 = host_a
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "shared",
+            "general",
+        ))
+        .unwrap();
+    assert!(parse_peer_session_id(&local_l2).is_none());
+
+    let remote_l3 = host_a
+        .open_session(SessionRequest::new(Role::L3, "shared", "general"))
+        .unwrap();
+    assert!(
+        parse_peer_session_id(&remote_l3).is_some_and(|(peer, _)| peer == "host_b"),
+        "expected remote-only L3 'shared' to route to host_b, got {remote_l3}"
+    );
+
+    drop(host_a);
+    stop_daemon(
+        &node_b.config_path,
+        &node_b.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    handle_b.join().unwrap();
+}
+
+#[test]
+fn update_settings_tables_hot_reconciles_disk_peers_added_and_removed() {
+    let node_a = UnifiedNode::new("host_a", "127.0.0.1:0", &[], false);
+    let node_b = UnifiedNode::new("host_b", "127.0.0.1:0", &["hot_ws"], false);
+
+    let (_stop_b, handle_b) = node_b.start_daemon();
+    let (listen_b, fp_b) = node_b.tls_info();
+    let tok_b = node_b.pair("from-a");
+
+    // Start Host A with zero peers.
+    let host_a = AnulusHost::new(node_a.load_config(), node_a.options()).unwrap();
+    assert!(host_a.federation_overview().unwrap().peers.is_empty());
+
+    // Add [peers.host_b] on disk, then invoke update_all_settings (three-way merge via
+    // update_settings_tables) WITHOUT calling reload_config.
+    node_a.write_config(&[("host_b", &listen_b, &fp_b, &tok_b)]);
+    host_a
+        .update_all_settings(
+            host_a.runtime_settings(),
+            host_a.configured_workspaces(),
+            host_a.configured_engines(),
+            &node_a.config_path,
+        )
+        .unwrap();
+
+    wait_until(
+        "update_settings_tables reconciled newly added peer on disk",
+        Duration::from_secs(6),
+        || {
+            host_a
+                .federation_overview()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.peer_id == "host_b" && p.online)
+        },
+    );
+    assert!(
+        host_a
+            .overview_status()
+            .unwrap()
+            .workspaces
+            .iter()
+            .any(|w| w.id == "hot_ws")
+    );
+
+    // Remove [peers.host_b] on disk, then invoke update_full_settings WITHOUT reload_config.
+    node_a.write_config(&[]);
+    host_a
+        .update_full_settings(
+            host_a.runtime_settings(),
+            host_a.configured_workspaces(),
+            host_a.configured_engines(),
+            host_a.configured_profiles(),
+            &node_a.config_path,
+        )
+        .unwrap();
+
+    assert!(host_a.federation_overview().unwrap().peers.is_empty());
+    assert!(
+        !host_a
+            .overview_status()
+            .unwrap()
+            .workspaces
+            .iter()
+            .any(|w| w.id == "hot_ws")
+    );
+
+    drop(host_a);
+    stop_daemon(
+        &node_b.config_path,
+        &node_b.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    handle_b.join().unwrap();
 }

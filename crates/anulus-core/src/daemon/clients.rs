@@ -159,9 +159,14 @@ pub fn pair_client(
     label: &str,
 ) -> io::Result<PairingBundle> {
     let live_status = query_status(config_path, data_dir).ok();
-    let host_id = live_status
-        .as_ref()
-        .and_then(|status| status.host_id.clone())
+    let host_id = config
+        .host_id
+        .clone()
+        .or_else(|| {
+            live_status
+                .as_ref()
+                .and_then(|status| status.host_id.clone())
+        })
         .unwrap_or_else(|| config.effective_host_id(fallback_host_id).to_owned());
     let listen = live_status
         .as_ref()

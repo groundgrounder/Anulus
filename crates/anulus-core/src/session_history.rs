@@ -22,6 +22,7 @@ type Result<T> = std::result::Result<T, HostError>;
 
 const MAX_TRANSCRIPT: usize = 8 * 1024 * 1024;
 const MAX_TRANSCRIPT_INPUT: usize = 32 * 1024 * 1024;
+const MAX_OPENING_META: usize = 256 * 1024;
 const FORMAT: u32 = 1;
 const RETAINED_TEXT_BYTES: usize = 4096;
 
@@ -138,6 +139,23 @@ pub struct SessionHistoryEntry {
     pub has_transcript: bool,
 }
 
+/// Origin metadata for an `L2_INTERACTIVE` session opened via `anulus_open_session`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionOrigin {
+    pub host_id: String,
+    pub session_id: String,
+}
+
+/// Persisted handoff metadata for a session opened via `anulus_open_session`:
+/// its `opened_by` origin and any unsubmitted `initial_draft` when `auto_submit = false`.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SessionOpeningMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opened_by: Option<SessionOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_draft: Option<String>,
+}
+
 pub(crate) struct HistoryStore {
     root: PathBuf,
     records: Mutex<BTreeMap<String, Record>>,
@@ -149,6 +167,7 @@ struct Record {
     entry: SessionHistoryEntry,
     needs_title: bool,
     transcript_version: u64,
+    opening: Option<SessionOpeningMeta>,
 }
 
 impl HistoryStore {
@@ -199,12 +218,14 @@ impl HistoryStore {
                     continue;
                 }
             }
+            let opening = read_opening_meta(&directory);
             records.insert(
                 id,
                 Record {
                     entry,
                     needs_title: false,
                     transcript_version: 0,
+                    opening,
                 },
             );
         }
@@ -261,8 +282,53 @@ impl HistoryStore {
                 entry,
                 needs_title: !has_preset_title,
                 transcript_version: 0,
+                opening: None,
             },
         );
+        Ok(())
+    }
+
+    pub(crate) fn set_opening_meta(
+        &self,
+        id: &str,
+        mut meta: SessionOpeningMeta,
+        filter: &RuntimeOutputFilter,
+    ) -> Result<()> {
+        if let Some(origin) = meta.opened_by.as_mut() {
+            origin.host_id = filter.text(std::mem::take(&mut origin.host_id));
+            origin.session_id = filter.text(std::mem::take(&mut origin.session_id));
+        }
+        if let Some(draft) = meta.initial_draft.as_mut() {
+            *draft = filter.text(std::mem::take(draft));
+        }
+        let directory = self.directory(id)?;
+        let mut records = self.records.lock().unwrap();
+        let record = records.get_mut(id).ok_or_else(unknown)?;
+        write_opening_meta(&directory, &meta)?;
+        record.opening = Some(meta);
+        Ok(())
+    }
+
+    pub(crate) fn get_opening_meta(&self, id: &str) -> Option<SessionOpeningMeta> {
+        self.records
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|record| record.opening.clone())
+    }
+
+    pub(crate) fn clear_initial_draft(&self, id: &str) -> Result<()> {
+        let directory = self.directory(id)?;
+        let mut records = self.records.lock().unwrap();
+        let Some(record) = records.get_mut(id) else {
+            return Ok(());
+        };
+        let Some(opening) = record.opening.as_mut() else {
+            return Ok(());
+        };
+        if opening.initial_draft.take().is_some() {
+            write_opening_meta(&directory, opening)?;
+        }
         Ok(())
     }
 
@@ -340,6 +406,7 @@ impl HistoryStore {
         let mut records = self.records.lock().unwrap();
         records.remove(id);
         let directory = self.directory(id)?;
+        let _ = fs::remove_file(directory.join("opening.json"));
         fs::remove_file(directory.join("meta.json")).map_err(operation)?;
         fs::remove_dir(directory).map_err(operation)
     }
@@ -568,6 +635,19 @@ fn read_regular(path: &Path, limit: usize) -> io::Result<String> {
 fn write_meta(directory: &Path, entry: &SessionHistoryEntry) -> Result<()> {
     let bytes = serde_json::to_vec(entry).map_err(operation)?;
     atomic_write(&directory.join("meta.json"), &bytes)
+}
+
+fn read_opening_meta(directory: &Path) -> Option<SessionOpeningMeta> {
+    let raw = read_regular(&directory.join("opening.json"), MAX_OPENING_META).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_opening_meta(directory: &Path, meta: &SessionOpeningMeta) -> Result<()> {
+    let bytes = serde_json::to_vec(meta).map_err(operation)?;
+    if bytes.len() > MAX_OPENING_META {
+        return Err(HostError::invalid("session opening metadata exceeds limit"));
+    }
+    atomic_write(&directory.join("opening.json"), &bytes)
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {

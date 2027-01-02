@@ -1,5 +1,6 @@
 use anulus_core::{
-    AnulusHost, Config, ErrorCode, FederationOverview, HostSessionEvent, Role, StatsFilter,
+    AnulusHost, Config, ErrorCode, FederationOverview, HostSessionEvent, Role, SessionOrigin,
+    StatsFilter, TurnOrigin,
     agent::{AgentEvent, SessionState},
     bus::{Credentials, invoke},
     daemon::{
@@ -824,6 +825,363 @@ fn l1_open_session_local_confirm_remote_peer_and_role_guards() {
     )
     .unwrap();
     remote_handle.join().unwrap();
+}
+
+#[test]
+fn anulus_open_session_draft_opened_by_l1_closed_approval_notifications_and_remote_faults() {
+    let remote = FederationFixture::new("node-remote-open", true);
+    let (_stop_remote, remote_handle) = remote.start_daemon();
+    let status = query_status(&remote.config_path, &remote.data_dir).unwrap();
+    let listen = status.tls_listen_addr.unwrap();
+    let cert_fp = status.tls_cert_sha256.unwrap();
+    let bundle = pair_client(
+        &remote.config_path,
+        &remote.load_config(),
+        &remote.data_dir,
+        "fallback",
+        "origin-open-test",
+    )
+    .unwrap();
+
+    let origin = FederationFixture::new("node-origin-open", false);
+    let token_dir = origin.data_dir.join("daemon/peer-tokens");
+    fs::create_dir_all(&token_dir).unwrap();
+    let token_path = token_dir.join("node-remote-open.token");
+    fs::write(&token_path, &bundle.token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut cfg_raw = fs::read_to_string(&origin.config_path).unwrap();
+    cfg_raw.push_str(&format!(
+        "\n[peers.node-remote-open]\ntransport = \"tls\"\naddress = \"{listen}\"\ncert_sha256 = \"{cert_fp}\"\ntoken_file = \"daemon/peer-tokens/node-remote-open.token\"\n"
+    ));
+    fs::write(&origin.config_path, cfg_raw).unwrap();
+
+    let host = AnulusHost::new(origin.load_config(), origin.options()).unwrap();
+    wait_until(
+        "origin sees remote peer online",
+        Duration::from_secs(5),
+        || {
+            host.federation_overview()
+                .unwrap()
+                .peers
+                .iter()
+                .any(|p| p.peer_id == "node-remote-open" && p.online)
+        },
+    );
+
+    let l1 = host
+        .open_session(SessionRequest::new(Role::L1, "root", "general"))
+        .unwrap();
+    let l1_creds = origin.wait_creds(&l1);
+    wait_until("L1 session ready", Duration::from_secs(5), || {
+        host.session_protocol(&l1)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let (_, l1_rx) = host.subscribe_session_events(&l1).unwrap();
+
+    // 1. auto_submit = false preserves initial_draft + opened_by locally AND notifies live L1.
+    let local_draft_opened = invoke(
+        &host.bus_address(),
+        l1_creds.clone(),
+        Tool::AnulusOpenSession,
+        json!({
+            "target_workspace": "domain",
+            "initial_prompt": "Keep this draft for L2 user review",
+            "title": "Local Draft Session",
+            "auto_submit": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(local_draft_opened["ok"], true, "{local_draft_opened}");
+    assert_eq!(local_draft_opened["auto_submitted"], false);
+    assert_eq!(
+        local_draft_opened["initial_draft"],
+        "Keep this draft for L2 user review"
+    );
+    assert_eq!(
+        local_draft_opened["opened_by"]["host_id"],
+        "node-origin-open"
+    );
+    assert_eq!(local_draft_opened["opened_by"]["session_id"], l1);
+    let local_draft_sess = local_draft_opened["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let expected_origin = SessionOrigin {
+        host_id: "node-origin-open".into(),
+        session_id: l1.clone(),
+    };
+    let meta = host
+        .session_opening_meta(&local_draft_sess)
+        .expect("opening meta persisted");
+    assert_eq!(meta.opened_by.as_ref(), Some(&expected_origin));
+    assert_eq!(
+        meta.initial_draft.as_deref(),
+        Some("Keep this draft for L2 user review")
+    );
+    assert!(
+        origin
+            .data_dir
+            .join("sessions")
+            .join(&local_draft_sess)
+            .join("opening.json")
+            .is_file()
+    );
+
+    let expected_local_notice = format!(
+        "[ANULUS SESSION OPENED] host=node-origin-open workspace=domain session_id={local_draft_sess}"
+    );
+    drain_until(&l1_rx, "L1 receives direct open receipt", |ev| {
+        matches!(
+            ev,
+            HostSessionEvent::TurnSubmitted {
+                origin: TurnOrigin::Receipt,
+                text,
+                ..
+            } if text == &expected_local_notice
+        )
+    });
+
+    // 2. Remote auto_submit = false persists initial_draft + opened_by on peer and notifies L1.
+    let remote_draft_opened = invoke(
+        &host.bus_address(),
+        l1_creds.clone(),
+        Tool::AnulusOpenSession,
+        json!({
+            "target_host": "node-remote-open",
+            "target_workspace": "domain",
+            "initial_prompt": "Remote draft prompt",
+            "auto_submit": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(remote_draft_opened["ok"], true, "{remote_draft_opened}");
+    let remote_draft_sess = remote_draft_opened["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let remote_meta = host
+        .session_opening_meta(&remote_draft_sess)
+        .expect("remote opening meta persisted");
+    assert_eq!(remote_meta.opened_by.as_ref(), Some(&expected_origin));
+    assert_eq!(
+        remote_meta.initial_draft.as_deref(),
+        Some("Remote draft prompt")
+    );
+    let expected_remote_notice = format!(
+        "[ANULUS SESSION OPENED] host=node-remote-open workspace=domain session_id={remote_draft_sess}"
+    );
+    drain_until(&l1_rx, "L1 receives remote open receipt", |ev| {
+        matches!(
+            ev,
+            HostSessionEvent::TurnSubmitted {
+                origin: TurnOrigin::Receipt,
+                text,
+                ..
+            } if text == &expected_remote_notice
+        )
+    });
+
+    // 3. Remote invalid workspace returns ERR_INVALID_ARGUMENT.
+    let bad_ws = invoke(
+        &host.bus_address(),
+        l1_creds.clone(),
+        Tool::AnulusOpenSession,
+        json!({
+            "target_host": "node-remote-open",
+            "target_workspace": "does_not_exist",
+            "initial_prompt": "Should fail with invalid argument"
+        }),
+    )
+    .unwrap();
+    assert_eq!(bad_ws["ok"], false, "{bad_ws}");
+    assert_eq!(bad_ws["error_code"], "ERR_INVALID_ARGUMENT", "{bad_ws}");
+
+    // 4. Remote open succeeds while submit_turn fails (>128 KiB prompt):
+    // must immediately refresh federation and preserve peer:<peer_id>:<sess> + draft.
+    let oversized_prompt = "P".repeat(130 * 1024);
+    let submit_failed = invoke(
+        &host.bus_address(),
+        l1_creds.clone(),
+        Tool::AnulusOpenSession,
+        json!({
+            "target_host": "node-remote-open",
+            "target_workspace": "domain",
+            "initial_prompt": oversized_prompt,
+            "title": "Submit Failure Recovery",
+            "auto_submit": true
+        }),
+    )
+    .unwrap();
+    assert_eq!(submit_failed["ok"], false, "{submit_failed}");
+    assert_eq!(
+        submit_failed["error_code"], "ERR_RUNTIME",
+        "{submit_failed}"
+    );
+    let preserved_peer_sess = submit_failed["session_id"]
+        .as_str()
+        .expect("session_id must be preserved on submit_turn failure")
+        .to_owned();
+    assert!(
+        anulus_core::parse_peer_session_id(&preserved_peer_sess)
+            .is_some_and(|(p, _)| p == "node-remote-open"),
+        "expected namespaced peer session_id in failure receipt: {submit_failed}"
+    );
+    assert!(
+        host.overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.session_id == preserved_peer_sess),
+        "created remote session must be immediately visible in overview, not an invisible orphan"
+    );
+    assert_eq!(
+        host.session_initial_draft(&preserved_peer_sess)
+            .map(|d| d.len()),
+        Some(130 * 1024)
+    );
+
+    // 5. confirm_before_dispatch = true:
+    // (a) When L1 stays alive, approval creates L2 and notifies L1 with [ANULUS SESSION OPENED].
+    // (b) When L1 closes BEFORE approval, approval STILL succeeds creating L2.
+    let mut settings = host.runtime_settings();
+    settings.confirm_before_dispatch = true;
+    host.update_runtime_settings(settings, None).unwrap();
+
+    let pending_alive = invoke(
+        &host.bus_address(),
+        l1_creds.clone(),
+        Tool::AnulusOpenSession,
+        json!({
+            "target_workspace": "domain",
+            "initial_prompt": "Approved while L1 alive",
+            "auto_submit": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(pending_alive["status"], "awaiting_approval");
+    let alive_job = pending_alive["job_id"].as_str().unwrap().to_owned();
+    let approved_alive = host.confirm_dispatch(&alive_job, true).unwrap();
+    assert_eq!(approved_alive["ok"], true, "{approved_alive}");
+    let approved_alive_sess = approved_alive["session_id"].as_str().unwrap().to_owned();
+    let expected_approved_notice = format!(
+        "[ANULUS SESSION OPENED] host=node-origin-open workspace=domain session_id={approved_alive_sess}"
+    );
+    drain_until(&l1_rx, "L1 receives approved open receipt", |ev| {
+        matches!(
+            ev,
+            HostSessionEvent::TurnSubmitted {
+                origin: TurnOrigin::Receipt,
+                text,
+                ..
+            } if text == &expected_approved_notice
+        )
+    });
+
+    // Queue another open_session, then close L1 BEFORE approving.
+    let pending_after_close = invoke(
+        &host.bus_address(),
+        l1_creds.clone(),
+        Tool::AnulusOpenSession,
+        json!({
+            "target_workspace": "domain",
+            "initial_prompt": "Approved after L1 closed",
+            "auto_submit": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(pending_after_close["status"], "awaiting_approval");
+    let closed_l1_job = pending_after_close["job_id"].as_str().unwrap().to_owned();
+
+    drop(l1_rx);
+    host.kill_session(&l1).unwrap();
+    wait_until("L1 session fully exited", Duration::from_secs(5), || {
+        !host
+            .overview_status()
+            .unwrap()
+            .sessions
+            .iter()
+            .any(|s| s.session_id == l1)
+    });
+    assert!(
+        host.overview_status()
+            .unwrap()
+            .pending_dispatches
+            .iter()
+            .any(|pd| pd.job_id == closed_l1_job),
+        "pending open_session must not be discarded when L1 closes"
+    );
+    let approved_after_close = host.confirm_dispatch(&closed_l1_job, true).unwrap();
+    assert_eq!(approved_after_close["ok"], true, "{approved_after_close}");
+    let survivor_sess = approved_after_close["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        host.session_initial_draft(&survivor_sess).as_deref(),
+        Some("Approved after L1 closed")
+    );
+    assert_eq!(
+        host.session_opened_by(&survivor_sess).as_ref(),
+        Some(&expected_origin)
+    );
+
+    // Submitting a turn clears initial_draft while preserving opened_by.
+    host.submit_turn(&survivor_sess, "Submitted by human".into())
+        .unwrap();
+    assert_eq!(host.session_initial_draft(&survivor_sess), None);
+    assert_eq!(
+        host.session_opened_by(&survivor_sess).as_ref(),
+        Some(&expected_origin)
+    );
+
+    // 6. Stop remote peer daemon: remote anulus_open_session must return ERR_RUNTIME,
+    // NEVER misreporting transport outage as ERR_INVALID_ARGUMENT.
+    let mut settings_direct = host.runtime_settings();
+    settings_direct.confirm_before_dispatch = false;
+    host.update_runtime_settings(settings_direct, None).unwrap();
+
+    stop_daemon(
+        &remote.config_path,
+        &remote.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    remote_handle.join().unwrap();
+
+    let l1_new = host
+        .open_session(SessionRequest::new(Role::L1, "root", "general"))
+        .unwrap();
+    let l1_new_creds = origin.wait_creds(&l1_new);
+    let offline_err = invoke(
+        &host.bus_address(),
+        l1_new_creds,
+        Tool::AnulusOpenSession,
+        json!({
+            "target_host": "node-remote-open",
+            "target_workspace": "domain",
+            "initial_prompt": "Peer is offline"
+        }),
+    )
+    .unwrap();
+    assert_eq!(offline_err["ok"], false, "{offline_err}");
+    assert_eq!(
+        offline_err["error_code"], "ERR_RUNTIME",
+        "offline remote peer must report ERR_RUNTIME, not ERR_INVALID_ARGUMENT: {offline_err}"
+    );
+
+    // 7. Verify initial_draft & opened_by survive host restart via HistoryStore.
+    drop(host);
+    let restarted = AnulusHost::new(origin.load_config(), origin.options()).unwrap();
+    let reloaded_meta = restarted
+        .session_opening_meta(&local_draft_sess)
+        .expect("opening meta must survive host restart");
+    assert_eq!(reloaded_meta.opened_by.as_ref(), Some(&expected_origin));
+    assert_eq!(
+        reloaded_meta.initial_draft.as_deref(),
+        Some("Keep this draft for L2 user review")
+    );
+    drop(restarted);
 }
 
 fn assert_permission_denied<T: std::fmt::Debug>(res: Result<T, HostError>, label: &str) {

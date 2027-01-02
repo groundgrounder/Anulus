@@ -2,7 +2,7 @@
 
 use super::{HostOverview, HostOverviewUpdate, RuntimeOutputFilter, State};
 use crate::{
-    Config, PeerConfig, PeerTransport,
+    Config, PeerConfig, PeerTransport, Role,
     daemon::{DaemonClient, DaemonTransport},
 };
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,20 @@ pub fn parse_peer_session_id(session_id: &str) -> Option<(&str, &str)> {
     Some((peer_id, raw_session_id))
 }
 
+pub(crate) const fn workspace_role_tier(role: Role) -> &'static str {
+    match role {
+        Role::L1 => "L1",
+        Role::L2Interactive | Role::L2Handoff => "L2",
+        Role::L3 | Role::Verify => "L3",
+    }
+}
+
+/// Format a role-scoped workspace key (`<L1|L2|L3>:<workspace_id>`) used to disambiguate
+/// workspaces that share an ID across different hierarchy layers.
+pub fn format_role_workspace_key(role: Role, workspace_id: &str) -> String {
+    format!("{}:{workspace_id}", workspace_role_tier(role))
+}
+
 /// Live connection status for a configured `[peers.<id>]` node.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PeerConnectionStatus {
@@ -56,6 +70,50 @@ pub struct FederationOverview {
     pub session_peers: BTreeMap<String, String>,
     pub remote_only_workspaces: BTreeMap<String, String>,
     pub workspace_online_peers: BTreeMap<String, Vec<String>>,
+}
+
+impl FederationOverview {
+    /// Resolve the owning remote peer for `(role, workspace_id)` when that role-layer workspace
+    /// exists only on remote peers (not locally). Falls back to unqualified keys for legacy snapshots.
+    pub fn remote_only_peer(&self, role: Role, workspace_id: &str) -> Option<&str> {
+        let scoped = format_role_workspace_key(role, workspace_id);
+        if let Some(peer) = self.remote_only_workspaces.get(&scoped) {
+            return Some(peer.as_str());
+        }
+        let has_scoped = ["L1", "L2", "L3"].iter().any(|tier| {
+            let key = format!("{tier}:{workspace_id}");
+            self.remote_only_workspaces.contains_key(&key)
+                || self.workspace_online_peers.contains_key(&key)
+        });
+        if has_scoped {
+            None
+        } else {
+            self.remote_only_workspaces
+                .get(workspace_id)
+                .map(String::as_str)
+        }
+    }
+
+    /// Return online peers exposing `(role, workspace_id)`, falling back to unqualified keys for
+    /// legacy snapshots.
+    pub fn online_peers_for(&self, role: Role, workspace_id: &str) -> &[String] {
+        let scoped = format_role_workspace_key(role, workspace_id);
+        if let Some(peers) = self.workspace_online_peers.get(&scoped) {
+            return peers.as_slice();
+        }
+        let has_scoped = ["L1", "L2", "L3"].iter().any(|tier| {
+            let key = format!("{tier}:{workspace_id}");
+            self.workspace_online_peers.contains_key(&key)
+        });
+        if has_scoped {
+            &[]
+        } else {
+            self.workspace_online_peers
+                .get(workspace_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[])
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -264,6 +322,13 @@ fn sanitize_local_overview(mut overview: HostOverview) -> HostOverview {
     overview
         .sessions
         .retain(|session| parse_peer_session_id(&session.session_id).is_none());
+    overview.pending_dispatches.retain(|pending| {
+        parse_peer_session_id(&pending.job_id).is_none()
+            && parse_peer_session_id(&pending.parent_session_id).is_none()
+    });
+    overview
+        .batches
+        .retain(|batch| parse_peer_session_id(&batch.parent_session_id).is_none());
     overview
 }
 
@@ -546,6 +611,44 @@ impl PeerFederation {
         worker.shared.lock().unwrap().client.clone()
     }
 
+    pub(super) fn online_peer_clients(&self) -> Vec<(String, Arc<DaemonClient>)> {
+        let workers = self.workers.lock().unwrap();
+        workers
+            .iter()
+            .filter_map(|(peer_id, worker)| {
+                let state = worker.shared.lock().unwrap();
+                if !state.status.online {
+                    return None;
+                }
+                state.client.clone().map(|client| (peer_id.clone(), client))
+            })
+            .collect()
+    }
+
+    pub(super) fn first_online_peer_for_workspace(
+        &self,
+        role: Role,
+        workspace_id: &str,
+    ) -> Option<String> {
+        let wanted_tier = workspace_role_tier(role);
+        let workers = self.workers.lock().unwrap();
+        for (peer_id, worker) in workers.iter() {
+            let state = worker.shared.lock().unwrap();
+            if !state.status.online {
+                continue;
+            }
+            if let Some(snapshot) = &state.snapshot
+                && snapshot
+                    .workspaces
+                    .iter()
+                    .any(|ws| ws.id == workspace_id && workspace_role_tier(ws.role) == wanted_tier)
+            {
+                return Some(peer_id.clone());
+            }
+        }
+        None
+    }
+
     pub(super) fn install_or_get_client(
         &self,
         peer_id: &str,
@@ -613,11 +716,12 @@ pub(super) fn merge_with_peers(
         .iter()
         .map(|workspace| workspace.id.clone())
         .collect();
-    let mut seen_role_workspaces: BTreeSet<(&'static str, String)> = local
+    let local_role_workspaces: BTreeSet<(&'static str, String)> = local
         .workspaces
         .iter()
-        .map(|workspace| (workspace.role.as_str(), workspace.id.clone()))
+        .map(|workspace| (workspace_role_tier(workspace.role), workspace.id.clone()))
         .collect();
+    let mut seen_role_workspaces = local_role_workspaces.clone();
 
     for (status, snapshot) in &bundle.peers {
         let mut scrubbed_status = status.clone();
@@ -634,20 +738,35 @@ pub(super) fn merge_with_peers(
         };
 
         for ws in &remote_overview.workspaces {
+            let tier = workspace_role_tier(ws.role);
+            let role_key = format_role_workspace_key(ws.role, &ws.id);
+            let scoped_online = federation
+                .workspace_online_peers
+                .entry(role_key.clone())
+                .or_default();
+            if !scoped_online.iter().any(|peer| peer == &status.peer_id) {
+                scoped_online.push(status.peer_id.clone());
+            }
             let online_list = federation
                 .workspace_online_peers
                 .entry(ws.id.clone())
                 .or_default();
-            if online_list.last().map(String::as_str) != Some(status.peer_id.as_str()) {
+            if !online_list.iter().any(|peer| peer == &status.peer_id) {
                 online_list.push(status.peer_id.clone());
             }
-            if seen_role_workspaces.insert((ws.role.as_str(), ws.id.clone())) {
+            if seen_role_workspaces.insert((tier, ws.id.clone())) {
                 local.workspaces.push(ws.clone());
-                if !local_workspace_ids.contains(&ws.id) {
+                if !local_role_workspaces.contains(&(tier, ws.id.clone())) {
                     federation
                         .remote_only_workspaces
-                        .entry(ws.id.clone())
+                        .entry(role_key)
                         .or_insert_with(|| status.peer_id.clone());
+                    if !local_workspace_ids.contains(&ws.id) {
+                        federation
+                            .remote_only_workspaces
+                            .entry(ws.id.clone())
+                            .or_insert_with(|| status.peer_id.clone());
+                    }
                 }
             }
         }
@@ -678,6 +797,34 @@ pub(super) fn merge_with_peers(
                 .session_peers
                 .insert(merged.session_id.clone(), status.peer_id.clone());
             local.sessions.push(merged);
+        }
+
+        for remote_pending in &remote_overview.pending_dispatches {
+            // Never import a second-hop pending dispatch.
+            if parse_peer_session_id(&remote_pending.job_id).is_some()
+                || parse_peer_session_id(&remote_pending.parent_session_id).is_some()
+            {
+                continue;
+            }
+            if state.remote_jobs.contains_key(&remote_pending.job_id) {
+                continue;
+            }
+            let mut merged = remote_pending.clone();
+            merged.job_id = format_peer_session_id(&status.peer_id, &remote_pending.job_id);
+            merged.parent_session_id =
+                format_peer_session_id(&status.peer_id, &remote_pending.parent_session_id);
+            local.pending_dispatches.push(merged);
+        }
+
+        for remote_batch in &remote_overview.batches {
+            // Never import a second-hop batch.
+            if parse_peer_session_id(&remote_batch.parent_session_id).is_some() {
+                continue;
+            }
+            let mut merged = remote_batch.clone();
+            merged.parent_session_id =
+                format_peer_session_id(&status.peer_id, &remote_batch.parent_session_id);
+            local.batches.push(merged);
         }
     }
 

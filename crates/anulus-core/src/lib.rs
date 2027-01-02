@@ -34,14 +34,17 @@ pub use orchestrator::{
     AnulusHost, BatchOverview, FederationOverview, HostOverview, HostOverviewUpdate,
     HostSessionEvent, PeerConnectionStatus, PendingDispatch, ProtocolSessionOverview,
     QueuedUserTurn, SessionExit, SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt,
-    WorkspaceOverview, format_peer_session_id, parse_peer_session_id,
+    WorkspaceOverview, format_peer_session_id, format_role_workspace_key, parse_peer_session_id,
 };
 pub use paths::normalize_lexical_absolute;
 pub use routing::{
     ProfileDescriptions, RECOMMENDED_PROFILES, REQUIRED_PROFILES, StackCandidate,
     default_profile_description,
 };
-pub use session_history::{HistorySessionStatus, SessionHistoryEntry, trim_transcript_json};
+pub use session_history::{
+    HistorySessionStatus, SessionHistoryEntry, SessionOpeningMeta, SessionOrigin,
+    trim_transcript_json,
+};
 pub use stats::{StatsFilter, StatsReport};
 
 use serde::{Deserialize, Serialize};

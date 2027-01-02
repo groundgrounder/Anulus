@@ -14,7 +14,7 @@ use super::{
 use crate::{
     EngineCatalogEntry, FederationOverview, HostOverview, HostOverviewUpdate, HostSessionEvent,
     PendingDispatch, ProtocolPermissionMode, ProtocolSessionOverview, RuntimeSettings,
-    SessionHistoryEntry, WorkspacesConfig,
+    SessionHistoryEntry, SessionOpeningMeta, SessionOrigin, WorkspacesConfig,
     config::EngineConfig,
     engines::Observability,
     ledger::{EventKind, Timestamp},
@@ -162,6 +162,10 @@ pub(crate) enum RpcRequest {
     HasRunningWork,
     OpenSession {
         request: WireSessionRequest,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        opened_by: Option<SessionOrigin>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_draft: Option<String>,
     },
     ResumeSession {
         request: WireSessionRequest,
@@ -173,6 +177,11 @@ pub(crate) enum RpcRequest {
     },
     ListSessionHistory {
         workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        local_only: bool,
+    },
+    SessionOpeningMeta {
+        session_id: String,
     },
     SaveSessionTranscript {
         session_id: String,
@@ -414,6 +423,9 @@ pub(crate) enum RpcResponse {
     HistoryEntry {
         value: SessionHistoryEntry,
     },
+    SessionOpeningMeta {
+        value: Option<SessionOpeningMeta>,
+    },
     Controls {
         value: Option<SessionControls>,
     },
@@ -463,6 +475,10 @@ pub(crate) enum RpcResponse {
 
 const fn default_cancel_abort() -> bool {
     true
+}
+
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -16,6 +16,7 @@ use super::{
 use crate::{
     Config, FederationOverview, HostOverview, HostOverviewUpdate, HostSessionEvent,
     PendingDispatch, ProtocolPermissionMode, ProtocolSessionOverview, SessionHistoryEntry,
+    SessionOpeningMeta, SessionOrigin,
     bus::{IDENTITY_ENV, random_hex},
     config::HostUiClosePolicy,
     engines::Observability,
@@ -884,8 +885,19 @@ impl DaemonClient {
     }
 
     pub fn open_session(&self, request: SessionRequest) -> Result<String, HostError> {
+        self.open_session_with_opening(request, None, None)
+    }
+
+    pub fn open_session_with_opening(
+        &self,
+        request: SessionRequest,
+        opened_by: Option<SessionOrigin>,
+        initial_draft: Option<String>,
+    ) -> Result<String, HostError> {
         self.call_string(RpcRequest::OpenSession {
             request: request.into(),
+            opened_by,
+            initial_draft,
         })
     }
 
@@ -917,9 +929,36 @@ impl DaemonClient {
     ) -> Result<Vec<SessionHistoryEntry>, HostError> {
         match self.call(RpcRequest::ListSessionHistory {
             workspace: workspace.map(str::to_owned),
+            local_only: false,
         })? {
             RpcResponse::HistoryList { value } => Ok(value),
             other => Err(unexpected("history list", other)),
+        }
+    }
+
+    pub(crate) fn list_local_session_history_with_timeout(
+        &self,
+        workspace: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Vec<SessionHistoryEntry>, HostError> {
+        match self.call_with_timeout(
+            RpcRequest::ListSessionHistory {
+                workspace: workspace.map(str::to_owned),
+                local_only: true,
+            },
+            timeout,
+        )? {
+            RpcResponse::HistoryList { value } => Ok(value),
+            other => Err(unexpected("history list", other)),
+        }
+    }
+
+    pub fn session_opening_meta(&self, session_id: &str) -> Option<SessionOpeningMeta> {
+        match self.call(RpcRequest::SessionOpeningMeta {
+            session_id: session_id.to_owned(),
+        }) {
+            Ok(RpcResponse::SessionOpeningMeta { value }) => value,
+            _ => None,
         }
     }
 

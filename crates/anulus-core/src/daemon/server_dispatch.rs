@@ -259,9 +259,26 @@ pub(super) fn dispatch_request(
                 value: host.has_running_work(),
             };
         }
-        RpcRequest::OpenSession { request } => host
-            .open_session(request.into())
-            .map(|value| RpcResponse::String { value }),
+        RpcRequest::OpenSession {
+            request,
+            opened_by,
+            initial_draft,
+        } => {
+            let opening = if opened_by.is_some() || initial_draft.is_some() {
+                Some(crate::SessionOpeningMeta {
+                    opened_by,
+                    initial_draft,
+                })
+            } else {
+                None
+            };
+            let result = if matches!(principal, AuthPrincipal::PairedPeer { .. }) {
+                host.open_session_local_with_opening(request.into(), opening)
+            } else {
+                host.open_session_with_opening(request.into(), opening)
+            };
+            result.map(|value| RpcResponse::String { value })
+        }
         RpcRequest::ResumeSession {
             request,
             external_id,
@@ -274,9 +291,22 @@ pub(super) fn dispatch_request(
         } => host
             .resume_history_session(&history_session_id, request.into())
             .map(|value| RpcResponse::String { value }),
-        RpcRequest::ListSessionHistory { workspace } => host
-            .list_session_history(workspace.as_deref())
-            .map(|value| RpcResponse::HistoryList { value }),
+        RpcRequest::ListSessionHistory {
+            workspace,
+            local_only,
+        } => {
+            let result = if local_only || matches!(principal, AuthPrincipal::PairedPeer { .. }) {
+                host.list_local_session_history(workspace.as_deref())
+            } else {
+                host.list_session_history(workspace.as_deref())
+            };
+            result.map(|value| RpcResponse::HistoryList { value })
+        }
+        RpcRequest::SessionOpeningMeta { session_id } => {
+            return RpcResponse::SessionOpeningMeta {
+                value: host.session_opening_meta(&session_id),
+            };
+        }
         RpcRequest::SaveSessionTranscript { session_id, json } => host
             .save_session_transcript(&session_id, &json)
             .map(|()| RpcResponse::Unit),

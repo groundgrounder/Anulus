@@ -410,6 +410,7 @@ impl State {
                 caller.introduced = true;
             }
         }
+        self.clear_session_initial_draft(session_id);
         if let (Some(history), Some(title)) = (&self.history, title)
             && history.first_user_message(session_id, &title).is_err()
         {

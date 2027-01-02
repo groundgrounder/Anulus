@@ -457,18 +457,23 @@ impl DaemonClient {
         })
     }
 
+    pub fn try_configured_workspaces(&self) -> Result<WorkspacesConfig, HostError> {
+        match self.call(RpcRequest::ConfiguredWorkspaces)? {
+            RpcResponse::Workspaces { value } => Ok(value),
+            other => Err(unexpected("workspaces", other)),
+        }
+    }
+
     pub fn configured_workspaces(&self) -> WorkspacesConfig {
-        match self.call(RpcRequest::ConfiguredWorkspaces) {
-            Ok(RpcResponse::Workspaces { value }) => value,
-            _ => WorkspacesConfig {
+        self.try_configured_workspaces()
+            .unwrap_or_else(|_| WorkspacesConfig {
                 level1: crate::WorkspaceConfigEntry {
                     id: String::new(),
                     path: String::new(),
                 },
                 level2: Vec::new(),
                 level3: Vec::new(),
-            },
-        }
+            })
     }
 
     pub fn update_all_settings(

@@ -7,6 +7,7 @@ use crate::daemon::{DaemonClient, DaemonTransport};
 pub(super) struct PendingOpenSession {
     pub id: String,
     pub caller_session: String,
+    pub opened_by: SessionOrigin,
     pub target_host_id: String,
     pub remote_transport: Option<DaemonTransport>,
     pub home_dir: PathBuf,
@@ -32,6 +33,26 @@ fn derive_title(explicit: Option<String>, prompt: &str) -> Result<String> {
         .find(|line| !line.is_empty())
         .unwrap_or("Session");
     Ok(derived.chars().take(80).collect())
+}
+
+fn notify_session_opened(
+    state: &mut State,
+    caller_session: &str,
+    host_id: &str,
+    workspace: &str,
+    session_id: &str,
+) {
+    if state.caller_closed(caller_session) {
+        return;
+    }
+    let envelope = format!(
+        "[ANULUS SESSION OPENED] host={host_id} workspace={workspace} session_id={session_id}"
+    );
+    if let Some(protocol) = state.protocols.get(caller_session)
+        && let Ok(wakes) = protocol.enqueue_receipts(envelope, Vec::new())
+    {
+        state.defer_wakes(wakes);
+    }
 }
 
 fn prepare_open_session(
@@ -64,6 +85,10 @@ fn prepare_open_session(
         .config
         .effective_host_id(&state.options.host)
         .to_owned();
+    let opened_by = SessionOrigin {
+        host_id: local_host_id.clone(),
+        session_id: identity.session_id.clone(),
+    };
     let requested_host = request
         .target_host
         .as_deref()
@@ -88,6 +113,7 @@ fn prepare_open_session(
     Ok(PendingOpenSession {
         id: new_id("job")?,
         caller_session: identity.session_id.clone(),
+        opened_by,
         target_host_id,
         remote_transport,
         home_dir: state.config.home_dir().to_path_buf(),
@@ -144,21 +170,64 @@ fn execute_local_open(state: &mut State, pending: &PendingOpenSession) -> Result
         permission_mode: pending.permission_mode,
         reuse_history: false,
     })?;
+    state.record_session_opening_meta(
+        &session_id,
+        SessionOpeningMeta {
+            opened_by: Some(pending.opened_by.clone()),
+            initial_draft: Some(pending.initial_prompt.clone()),
+        },
+    );
     state.activate_protocol(&session_id);
-    if pending.auto_submit {
-        state.submit_user_turn(&session_id, pending.initial_prompt.clone())?;
+    if pending.auto_submit
+        && let Err(submit_error) =
+            state.submit_user_turn(&session_id, pending.initial_prompt.clone())
+    {
+        notify_session_opened(
+            state,
+            &pending.caller_session,
+            &pending.target_host_id,
+            &target_ws.id,
+            &session_id,
+        );
+        return Ok(json!({
+            "ok": false,
+            "error_code": "ERR_RUNTIME",
+            "message": format!(
+                "opened session {session_id}, but initial prompt submission failed: {submit_error}"
+            ),
+            "host_id": pending.target_host_id,
+            "workspace": target_ws.id,
+            "session_id": session_id,
+            "title": pending.title,
+            "opened_by": pending.opened_by,
+            "initial_draft": pending.initial_prompt,
+            "auto_submitted": false,
+        }));
     }
-    Ok(json!({
+    notify_session_opened(
+        state,
+        &pending.caller_session,
+        &pending.target_host_id,
+        &target_ws.id,
+        &session_id,
+    );
+    let mut response = json!({
         "ok": true,
         "host_id": pending.target_host_id,
         "workspace": target_ws.id,
         "session_id": session_id,
         "title": pending.title,
+        "opened_by": pending.opened_by,
         "auto_submitted": pending.auto_submit,
-    }))
+    });
+    if !pending.auto_submit {
+        response["initial_draft"] = json!(pending.initial_prompt);
+    }
+    Ok(response)
 }
 
 fn execute_remote_open(
+    state: &StateLock,
     pending: &PendingOpenSession,
     federation: Option<&Arc<peer_federation::PeerFederation>>,
 ) -> Result<Value> {
@@ -167,9 +236,9 @@ fn execute_remote_open(
         .clone()
         .expect("remote transport must be present");
     let client = DaemonClient::attach_transport(transport, pending.home_dir.clone(), false)?;
-    let result = (|| {
+    let outcome = (|| -> Result<(Value, String, String)> {
         let hello = client.hello()?;
-        let workspaces = client.configured_workspaces();
+        let workspaces = client.try_configured_workspaces()?;
         if !workspaces
             .level2
             .iter()
@@ -186,26 +255,67 @@ fn execute_remote_open(
         );
         req.label = Some(pending.title.clone());
         req.permission_mode = pending.permission_mode;
-        let raw_session_id = client.open_session(req)?;
-        if pending.auto_submit {
-            client.submit_turn(&raw_session_id, pending.initial_prompt.clone())?;
+        let raw_session_id = client.open_session_with_opening(
+            req,
+            Some(pending.opened_by.clone()),
+            Some(pending.initial_prompt.clone()),
+        )?;
+        let session_id = format_peer_session_id(&pending.target_host_id, &raw_session_id);
+        if pending.auto_submit
+            && let Err(submit_error) =
+                client.submit_turn(&raw_session_id, pending.initial_prompt.clone())
+        {
+            if let Some(federation) = federation {
+                federation.refresh_peer_with_client(&pending.target_host_id, &client);
+            }
+            let payload = json!({
+                "ok": false,
+                "error_code": "ERR_RUNTIME",
+                "message": format!(
+                    "opened remote session {session_id}, but initial prompt submission failed: {submit_error}"
+                ),
+                "host_id": hello.host_id,
+                "workspace": pending.target_workspace,
+                "session_id": session_id,
+                "raw_session_id": raw_session_id,
+                "title": pending.title,
+                "opened_by": pending.opened_by,
+                "initial_draft": pending.initial_prompt,
+                "auto_submitted": false,
+            });
+            return Ok((payload, hello.host_id, session_id));
         }
         if let Some(federation) = federation {
             federation.refresh_peer_with_client(&pending.target_host_id, &client);
         }
-        let session_id = format_peer_session_id(&pending.target_host_id, &raw_session_id);
-        Ok(json!({
+        let mut payload = json!({
             "ok": true,
             "host_id": hello.host_id,
             "workspace": pending.target_workspace,
             "session_id": session_id,
             "raw_session_id": raw_session_id,
             "title": pending.title,
+            "opened_by": pending.opened_by,
             "auto_submitted": pending.auto_submit,
-        }))
+        });
+        if !pending.auto_submit {
+            payload["initial_draft"] = json!(pending.initial_prompt);
+        }
+        Ok((payload, hello.host_id, session_id))
     })();
     client.detach();
-    result
+    let (payload, host_id, session_id) = outcome?;
+    {
+        let mut guard = state.lock().unwrap();
+        notify_session_opened(
+            &mut guard,
+            &pending.caller_session,
+            &host_id,
+            &pending.target_workspace,
+            &session_id,
+        );
+    }
+    Ok(payload)
 }
 
 pub(super) fn open_session(
@@ -224,6 +334,7 @@ pub(super) fn open_session(
                 "host_id": pending.target_host_id,
                 "workspace": pending.target_workspace,
                 "title": pending.title,
+                "opened_by": pending.opened_by,
                 "auto_submitted": pending.auto_submit,
             });
             guard
@@ -236,7 +347,7 @@ pub(super) fn open_session(
         }
         (pending, guard.peer_federation.clone())
     };
-    execute_remote_open(&pending, federation.as_ref())
+    execute_remote_open(state, &pending, federation.as_ref())
 }
 
 pub(super) fn confirm_open_session(state: &StateLock, job_id: &str, allow: bool) -> Result<Value> {
@@ -253,13 +364,10 @@ pub(super) fn confirm_open_session(state: &StateLock, job_id: &str, allow: bool)
                 "status": "rejected",
             }));
         }
-        if !guard.registry.contains(&pending.caller_session) {
-            return Err(HostError::invalid("the calling session has ended"));
-        }
         if pending.remote_transport.is_none() {
             return execute_local_open(&mut guard, &pending);
         }
         (pending, guard.peer_federation.clone())
     };
-    execute_remote_open(&pending, federation.as_ref())
+    execute_remote_open(state, &pending, federation.as_ref())
 }

@@ -18,7 +18,8 @@ pub use overview::{
     TaskOverview, WorkspaceOverview,
 };
 pub use peer_federation::{
-    FederationOverview, PeerConnectionStatus, format_peer_session_id, parse_peer_session_id,
+    FederationOverview, PeerConnectionStatus, format_peer_session_id, format_role_workspace_key,
+    parse_peer_session_id,
 };
 pub(crate) use probe::run_protocol_probe;
 pub use receipts::UndeliveredReceipt;
@@ -34,7 +35,7 @@ pub use structured::{
 
 use crate::{
     Config, EngineCatalogEntry, EngineCatalogStore, GuardrailError, HistorySessionStatus,
-    ProtocolPermissionMode, Role, SessionHistoryEntry,
+    ProtocolPermissionMode, Role, SessionHistoryEntry, SessionOpeningMeta, SessionOrigin,
     bus::{Bus, Credentials, Identity, Registry, random_hex, unauthorized},
     config::{ProxyOverride, TaskPaths, resolve_proxy_plan},
     engines::{Observability, build_session_prompt},
@@ -65,6 +66,7 @@ use std::{
 
 const TICK: Duration = Duration::from_millis(25);
 const SUPERVISOR_IDLE_TICK: Duration = Duration::from_millis(250);
+const PEER_HISTORY_RPC_TIMEOUT: Duration = Duration::from_secs(3);
 const EXIT_ATTEMPTS: u8 = 3;
 pub(crate) const MAX_EXITED_SESSIONS: usize = 64;
 pub(crate) const MAX_COMPLETED_JOBS: usize = 256;
@@ -850,6 +852,20 @@ fn percent_decode(value: &str) -> Option<String> {
     String::from_utf8(decoded).ok()
 }
 
+fn scrub_opening_meta(
+    mut meta: SessionOpeningMeta,
+    filter: &RuntimeOutputFilter,
+) -> SessionOpeningMeta {
+    if let Some(origin) = meta.opened_by.as_mut() {
+        origin.host_id = filter.text(std::mem::take(&mut origin.host_id));
+        origin.session_id = filter.text(std::mem::take(&mut origin.session_id));
+    }
+    if let Some(draft) = meta.initial_draft.as_mut() {
+        *draft = filter.text(std::mem::take(draft));
+    }
+    meta
+}
+
 fn build_timeouts(config: &Config) -> anulus_agent::Timeouts {
     let mut timeouts = anulus_agent::Timeouts::default();
     if let Some(seconds) = config.first_response_timeout_sec {
@@ -1124,6 +1140,7 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
+            session_opening_meta: BTreeMap::new(),
             remote_job_store: remote_job_store.clone(),
             origin_remote_store: origin_remote_store.clone(),
             hosted_remote_jobs: BTreeMap::new(),
@@ -1226,6 +1243,7 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
+            session_opening_meta: BTreeMap::new(),
             remote_job_store: remote_job_store.clone(),
             origin_remote_store: origin_remote_store.clone(),
             hosted_remote_jobs: BTreeMap::new(),
@@ -1534,8 +1552,32 @@ impl AnulusHost {
             .and_then(crate::daemon::DaemonClient::remote_peer_id)
     }
 
+    pub(super) fn reject_remote_peer(&self, operation: &str) -> Result<()> {
+        if self.is_remote_peer() {
+            return Err(HostError::invalid(format!(
+                "{operation} is not available in remote peer thin-client mode"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return the effective host ID for this host (respecting `[host].id` over the fallback).
+    pub fn effective_host_id(&self) -> String {
+        if let Some(remote) = &self.remote
+            && let Ok(hello) = remote.hello()
+        {
+            return hello.host_id;
+        }
+        let state = self.state.lock().unwrap();
+        state
+            .config
+            .effective_host_id(&state.options.host)
+            .to_owned()
+    }
+
     /// Gracefully stop the connected shared daemon process (or request shutdown for a local host).
     pub fn shutdown_shared_daemon(&self) -> Result<()> {
+        self.reject_remote_peer("shutdown_shared_daemon")?;
         if let Some(remote) = &self.remote {
             remote.shutdown_daemon()
         } else {
@@ -1652,6 +1694,7 @@ impl AnulusHost {
             exit_retries: BTreeMap::new(),
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
+            session_opening_meta: BTreeMap::new(),
             remote_job_store: remote_job_store.clone(),
             origin_remote_store: origin_remote_store.clone(),
             hosted_remote_jobs: BTreeMap::new(),
@@ -1814,20 +1857,74 @@ impl AnulusHost {
     }
 
     pub fn open_session(&self, request: SessionRequest) -> Result<String> {
+        self.open_session_with_opening(request, None)
+    }
+
+    pub(crate) fn open_session_with_opening(
+        &self,
+        request: SessionRequest,
+        opening: Option<SessionOpeningMeta>,
+    ) -> Result<String> {
         if let Some(remote) = &self.remote {
-            return remote.open_session(request);
+            let (opened_by, initial_draft) = opening
+                .map(|meta| (meta.opened_by, meta.initial_draft))
+                .unwrap_or((None, None));
+            return remote.open_session_with_opening(request, opened_by, initial_draft);
         }
-        self.open_or_resume(request, None, None)
+        let has_local = self
+            .state
+            .lock()
+            .unwrap()
+            .has_local_workspace(request.role, &request.workspace);
+        if !has_local
+            && let Some(federation) = &self.peer_federation
+            && let Some(peer_id) =
+                federation.first_online_peer_for_workspace(request.role, &request.workspace)
+        {
+            return self.open_session_on_peer_with_opening(&peer_id, request, opening);
+        }
+        self.open_or_resume(request, None, None, opening)
+    }
+
+    pub(crate) fn open_session_local_with_opening(
+        &self,
+        request: SessionRequest,
+        opening: Option<SessionOpeningMeta>,
+    ) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            let (opened_by, initial_draft) = opening
+                .map(|meta| (meta.opened_by, meta.initial_draft))
+                .unwrap_or((None, None));
+            return remote.open_session_with_opening(request, opened_by, initial_draft);
+        }
+        self.open_or_resume(request, None, None, opening)
     }
 
     /// Open a new session on a configured remote peer, immediately refresh its federated snapshot,
     /// and return the unified namespaced session ID (`peer:<peer_id>:<raw_session_id>`).
     pub fn open_session_on_peer(&self, peer_id: &str, request: SessionRequest) -> Result<String> {
+        self.open_session_on_peer_with_opening(peer_id, request, None)
+    }
+
+    fn open_session_on_peer_with_opening(
+        &self,
+        peer_id: &str,
+        request: SessionRequest,
+        opening: Option<SessionOpeningMeta>,
+    ) -> Result<String> {
         if let Some(remote) = &self.remote {
             return remote.open_session_on_peer(peer_id, request);
         }
         let client = self.peer_client(peer_id)?;
-        let raw_session_id = client.open_session(request)?;
+        let (opened_by, initial_draft) = opening
+            .map(|meta| (meta.opened_by, meta.initial_draft))
+            .unwrap_or((None, None));
+        let raw_session_id = client.open_session_with_opening(request, opened_by, initial_draft)?;
+        if parse_peer_session_id(&raw_session_id).is_some() {
+            return Err(HostError::operation(
+                "remote peer returned a nested peer session ID",
+            ));
+        }
         if let Some(federation) = &self.peer_federation {
             federation.refresh_peer_with_client(peer_id, &client);
         }
@@ -1845,7 +1942,22 @@ impl AnulusHost {
         if external_id.0.trim().is_empty() {
             return Err(HostError::invalid("external session ID must not be blank"));
         }
-        self.open_or_resume(request, Some(external_id), None)
+        self.open_or_resume(request, Some(external_id), None, None)
+    }
+
+    pub(crate) fn list_local_session_history(
+        &self,
+        workspace: Option<&str>,
+    ) -> Result<Vec<SessionHistoryEntry>> {
+        let filter = self.runtime_output_filter();
+        let mut entries = self
+            .history
+            .as_ref()
+            .map_or_else(Vec::new, |history| history.list(workspace));
+        for entry in &mut entries {
+            filter.scrub_history(entry);
+        }
+        Ok(entries)
     }
 
     pub fn list_session_history(
@@ -1856,14 +1968,79 @@ impl AnulusHost {
             return remote.list_session_history(workspace);
         }
         let filter = self.runtime_output_filter();
-        let mut entries = self
-            .history
-            .as_ref()
-            .map_or_else(Vec::new, |history| history.list(workspace));
-        for entry in &mut entries {
-            filter.scrub_history(entry);
+        let mut entries = self.list_local_session_history(workspace)?;
+        let local_job_ids: BTreeSet<String> = entries
+            .iter()
+            .filter_map(|entry| entry.job_id.clone())
+            .collect();
+        if let Some(federation) = &self.peer_federation {
+            for (peer_id, client) in federation.online_peer_clients() {
+                let Ok(remote_entries) = client
+                    .list_local_session_history_with_timeout(workspace, PEER_HISTORY_RPC_TIMEOUT)
+                else {
+                    continue;
+                };
+                for mut remote_entry in remote_entries {
+                    if parse_peer_session_id(&remote_entry.session_id).is_some() {
+                        continue;
+                    }
+                    if remote_entry
+                        .job_id
+                        .as_deref()
+                        .is_some_and(|job_id| local_job_ids.contains(job_id))
+                    {
+                        continue;
+                    }
+                    remote_entry.session_id =
+                        format_peer_session_id(&peer_id, &remote_entry.session_id);
+                    filter.scrub_history(&mut remote_entry);
+                    entries.push(remote_entry);
+                }
+            }
         }
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.updated_at_ms));
         Ok(entries)
+    }
+
+    /// Return persisted opening metadata (`opened_by`, `initial_draft`) for a session opened
+    /// via `anulus_open_session`. Supports local sessions, shared daemon, and `peer:<id>:<raw>`.
+    pub fn session_opening_meta(&self, session_id: &str) -> Option<SessionOpeningMeta> {
+        if let Some(remote) = &self.remote {
+            return remote.session_opening_meta(session_id);
+        }
+        let filter = self.runtime_output_filter();
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)
+                .ok()?
+                .session_opening_meta(raw_id)
+                .map(|meta| scrub_opening_meta(meta, &filter));
+        }
+        let in_memory = self
+            .state
+            .lock()
+            .unwrap()
+            .session_opening_meta
+            .get(session_id)
+            .cloned();
+        let meta = in_memory.or_else(|| {
+            self.history
+                .as_ref()
+                .and_then(|history| history.get_opening_meta(session_id))
+        })?;
+        Some(scrub_opening_meta(meta, &filter))
+    }
+
+    /// Return any unsubmitted initial draft preserved for a session opened with `auto_submit = false`.
+    pub fn session_initial_draft(&self, session_id: &str) -> Option<String> {
+        self.session_opening_meta(session_id)
+            .and_then(|meta| meta.initial_draft)
+    }
+
+    /// Return the `opened_by` origin metadata for a session created via `anulus_open_session`.
+    pub fn session_opened_by(&self, session_id: &str) -> Option<SessionOrigin> {
+        self.session_opening_meta(session_id)
+            .and_then(|meta| meta.opened_by)
     }
 
     pub fn save_session_transcript(&self, session_id: &str, json: &str) -> Result<()> {
@@ -1955,7 +2132,20 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.resume_history_session(history_session_id, request);
         }
-        self.open_or_resume(request, None, Some(history_session_id))
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(history_session_id) {
+            let client = self.peer_client(peer_id)?;
+            let resumed_raw = client.resume_history_session(raw_id, request)?;
+            if let Some(federation) = &self.peer_federation {
+                federation.refresh_peer_with_client(peer_id, &client);
+            }
+            let namespaced = if parse_peer_session_id(&resumed_raw).is_some() {
+                resumed_raw
+            } else {
+                format_peer_session_id(peer_id, &resumed_raw)
+            };
+            return Ok(namespaced);
+        }
+        self.open_or_resume(request, None, Some(history_session_id), None)
     }
 
     fn open_or_resume(
@@ -1963,6 +2153,7 @@ impl AnulusHost {
         request: SessionRequest,
         mut external_id: Option<anulus_agent::EngineSessionId>,
         history_id: Option<&str>,
+        opening: Option<SessionOpeningMeta>,
     ) -> Result<String> {
         let mut state = self.state.lock().unwrap();
         let cwd = match request.role {
@@ -2040,6 +2231,9 @@ impl AnulusHost {
             permission_mode: request.permission_mode,
             reuse_history: history_id.is_some(),
         })?;
+        if let Some(meta) = opening {
+            state.record_session_opening_meta(&id, meta);
+        }
         if history_id.is_some() {
             state.exited.remove(&id);
             state.exited_order.retain(|old| old != &id);
@@ -2064,6 +2258,7 @@ impl AnulusHost {
     }
 
     pub fn set_inherited_proxy_env(&self, env: BTreeMap<String, String>) -> Result<()> {
+        self.reject_remote_peer("set_inherited_proxy_env")?;
         if let Some(remote) = &self.remote {
             let os_env: BTreeMap<OsString, OsString> = env
                 .iter()
@@ -2409,6 +2604,33 @@ impl AnulusHost {
     pub fn confirm_dispatch(&self, job_id: &str, allow: bool) -> Result<Value> {
         if let Some(remote) = &self.remote {
             return remote.confirm_dispatch(job_id, allow);
+        }
+        if let Some((peer_id, raw_job_id)) = parse_peer_session_id(job_id) {
+            let client = self.peer_client(peer_id)?;
+            let mut value = client.confirm_dispatch(raw_job_id, allow)?;
+            if let Some(obj) = value.as_object_mut() {
+                if let Some(raw_sid) = obj.get("session_id").and_then(Value::as_str)
+                    && parse_peer_session_id(raw_sid).is_none()
+                {
+                    obj.insert(
+                        "session_id".into(),
+                        json!(format_peer_session_id(peer_id, raw_sid)),
+                    );
+                }
+                if let Some(raw_jid) = obj.get("job_id").and_then(Value::as_str)
+                    && parse_peer_session_id(raw_jid).is_none()
+                {
+                    obj.insert(
+                        "job_id".into(),
+                        json!(format_peer_session_id(peer_id, raw_jid)),
+                    );
+                }
+            }
+            self.runtime_output_filter().scrub_value(&mut value);
+            if let Some(federation) = &self.peer_federation {
+                federation.refresh_peer_with_client(peer_id, &client);
+            }
+            return Ok(value);
         }
         dispatch::confirm_dispatch(&self.state, job_id, allow)
     }
@@ -2791,6 +3013,7 @@ struct State {
     exit_retries: BTreeMap<String, (u8, Instant)>,
     jobs: BTreeMap<String, Job>,
     pending_open_sessions: BTreeMap<String, open_session::PendingOpenSession>,
+    session_opening_meta: BTreeMap<String, SessionOpeningMeta>,
     remote_job_store: Arc<crate::daemon::remote_jobs::RemoteJobStore>,
     origin_remote_store: Arc<crate::daemon::remote_jobs::OriginRemoteJobStore>,
     hosted_remote_jobs: BTreeMap<String, remote_dispatch::HostedRemoteJob>,
@@ -3293,8 +3516,6 @@ impl State {
                 }
             }
             self.cancel_pending_dispatches(id);
-            self.pending_open_sessions
-                .retain(|_, pending| pending.caller_session != id);
             let overview = self.structured_overview_raw(id, &session, &protocol);
             let killed_explicitly = self.killed_sessions.remove(id);
             let clean_exit = self.compute_clean_exit(
@@ -3657,6 +3878,49 @@ impl State {
             }
         }
         self.sessions.remove(id);
+        self.session_opening_meta.remove(id);
+    }
+
+    fn has_local_workspace(&self, role: Role, workspace: &str) -> bool {
+        match role {
+            Role::L1 => self.config.level1.id == workspace,
+            Role::L2Interactive | Role::L2Handoff => {
+                self.config.level2.iter().any(|entry| entry.id == workspace)
+            }
+            Role::L3 | Role::Verify => self
+                .config
+                .level3
+                .iter()
+                .any(|entry| entry.workspace.id == workspace),
+        }
+    }
+
+    pub(super) fn record_session_opening_meta(
+        &mut self,
+        session_id: &str,
+        meta: SessionOpeningMeta,
+    ) {
+        let scrubbed = scrub_opening_meta(meta, &self.output_filter);
+        self.session_opening_meta
+            .insert(session_id.to_owned(), scrubbed.clone());
+        if let Some(history) = &self.history
+            && let Err(error) = history.set_opening_meta(session_id, scrubbed, &self.output_filter)
+        {
+            self.diagnostics
+                .insert(session_id.into(), error.to_string());
+        }
+    }
+
+    pub(super) fn clear_session_initial_draft(&mut self, session_id: &str) {
+        if let Some(meta) = self.session_opening_meta.get_mut(session_id) {
+            meta.initial_draft = None;
+        }
+        if let Some(history) = &self.history
+            && let Err(error) = history.clear_initial_draft(session_id)
+        {
+            self.diagnostics
+                .insert(session_id.into(), error.to_string());
+        }
     }
 
     fn kill_live_session(&mut self, id: &str) -> Result<()> {

@@ -236,7 +236,6 @@ pub(super) struct SharedDaemon {
     pub(super) logical_config_path: PathBuf,
     pub(super) data_dir: PathBuf,
     socket_path: PathBuf,
-    host_id: String,
     tls_listen_addr: Option<String>,
     tls_cert_sha256: Option<String>,
 }
@@ -266,9 +265,10 @@ impl SharedDaemon {
                 "host.network.listen is not configured and no TLS listener is running",
             )
         })?;
+        let host_id = self.host.effective_host_id();
         clients::pair_client_with_identity(
             &self.data_dir,
-            self.host_id.clone(),
+            host_id,
             listen,
             self.tls_cert_sha256.clone(),
             label,
@@ -319,7 +319,7 @@ impl SharedDaemon {
             socket_path: Some(self.socket_path.clone()),
             config_path: self.config_path.clone(),
             data_dir: self.data_dir.clone(),
-            host_id: Some(self.host_id.clone()),
+            host_id: Some(self.host.effective_host_id()),
             tls_listen_addr: self.tls_listen_addr.clone(),
             tls_cert_sha256: self.tls_cert_sha256.clone(),
         }
@@ -449,7 +449,6 @@ pub fn serve_daemon(
         logical_config_path,
         data_dir: data_dir.clone(),
         socket_path: socket_path.clone(),
-        host_id: host_id.clone(),
         tls_listen_addr: tls_listen_addr.clone(),
         tls_cert_sha256: tls_cert_sha256.clone(),
     });

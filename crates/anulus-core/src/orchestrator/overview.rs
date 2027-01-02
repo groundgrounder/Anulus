@@ -267,6 +267,7 @@ impl AnulusHost {
         let state = self.state.lock().unwrap();
         unacked
             || active_outbound
+            || !state.pending_open_sessions.is_empty()
             || !state.remote_sessions.is_empty()
             || !state.pending_auto_verify.is_empty()
             || !state.pending_completions.is_empty()
@@ -528,6 +529,7 @@ impl AnulusHost {
         engines: BTreeMap<String, crate::config::EngineConfig>,
         path: Option<&Path>,
     ) -> Result<()> {
+        self.reject_remote_peer("update_engines")?;
         if let Some(remote) = &self.remote {
             return remote.update_engines(engines, path);
         }
@@ -561,6 +563,7 @@ impl AnulusHost {
         settings: RuntimeSettings,
         path: Option<&Path>,
     ) -> Result<()> {
+        self.reject_remote_peer("update_runtime_settings")?;
         if let Some(remote) = &self.remote {
             return remote.update_runtime_settings(settings, path);
         }
@@ -587,6 +590,7 @@ impl AnulusHost {
         engines: BTreeMap<String, crate::config::EngineConfig>,
         path: Option<&Path>,
     ) -> Result<()> {
+        self.reject_remote_peer("update_settings_and_engines")?;
         if let Some(remote) = &self.remote {
             return remote.update_settings_and_engines(settings, engines, path);
         }
@@ -635,6 +639,7 @@ impl AnulusHost {
         engines: BTreeMap<String, EngineConfig>,
         path: &Path,
     ) -> Result<()> {
+        self.reject_remote_peer("update_all_settings")?;
         if let Some(remote) = &self.remote {
             return remote.update_all_settings(settings, workspaces, engines, path);
         }
@@ -658,6 +663,7 @@ impl AnulusHost {
         profiles: Profiles,
         path: &Path,
     ) -> Result<()> {
+        self.reject_remote_peer("update_full_settings")?;
         if let Some(remote) = &self.remote {
             return remote.update_full_settings(settings, workspaces, engines, profiles, path);
         }
@@ -682,6 +688,7 @@ impl AnulusHost {
         profile_descriptions: ProfileDescriptions,
         path: &Path,
     ) -> Result<()> {
+        self.reject_remote_peer("update_full_settings_with_descriptions")?;
         if let Some(remote) = &self.remote {
             return remote.update_full_settings_with_descriptions(
                 settings,
@@ -705,22 +712,31 @@ impl AnulusHost {
     }
 
     fn update_settings_tables(&self, path: &Path, update: SettingsMerge<'_>) -> Result<()> {
-        let mut state = self.state.lock().unwrap();
-        let saved = state
-            .config
-            .merge_all_settings(path, update, |saved| {
-                state.validate_workspace_changes(saved)
+        let peer_specs = {
+            let mut state = self.state.lock().unwrap();
+            let saved = state
+                .config
+                .merge_all_settings(path, update, |saved| {
+                    state.validate_workspace_changes(saved)
+                })
+                .map_err(|error| match error {
+                    ConfigError::Workspace(message) => HostError::invalid(message),
+                    error => HostError::operation(error),
+                })?;
+            state.apply_validated_config(saved);
+            self.peer_federation.as_ref().map(|_| {
+                peer_federation::collect_peer_specs(&state.config, state.data_dir.as_deref())
             })
-            .map_err(|error| match error {
-                ConfigError::Workspace(message) => HostError::invalid(message),
-                error => HostError::operation(error),
-            })?;
-        state.apply_validated_config(saved);
+        };
+        if let (Some(federation), Some(specs)) = (&self.peer_federation, peer_specs) {
+            federation.reconcile_specs(specs);
+        }
         Ok(())
     }
 
     /// Replace the active configuration in place without interrupting live sessions.
     pub fn apply_config(&self, loaded: Config) -> Result<()> {
+        self.reject_remote_peer("apply_config")?;
         if let Some(remote) = &self.remote {
             return remote.apply_config(loaded);
         }
@@ -742,6 +758,7 @@ impl AnulusHost {
 
     /// Load `path` from disk outside the state lock and apply it in place.
     pub fn reload_config(&self, path: &Path) -> Result<()> {
+        self.reject_remote_peer("reload_config")?;
         if let Some(remote) = &self.remote {
             return remote.reload_config(path);
         }

@@ -49,6 +49,7 @@ impl AnulusHost {
         timeout: Duration,
         cancellation: Option<Arc<AtomicBool>>,
     ) -> Result<ProbeOutcome> {
+        self.reject_remote_peer("probe_protocol_engine")?;
         if let Some(remote) = &self.remote {
             return remote.probe_protocol_engine(
                 engine_id,
