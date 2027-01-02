@@ -143,6 +143,15 @@ pub(super) fn dispatch_request(shared: &SharedDaemon, request: RpcRequest) -> Rp
         RpcRequest::OverviewIfChanged { since_revision } => host
             .overview_if_changed(since_revision)
             .map(|value| RpcResponse::OverviewUpdate { value }),
+        RpcRequest::LocalOverview { since_revision } => host
+            .local_overview_if_changed(since_revision)
+            .map(|value| RpcResponse::OverviewUpdate { value }),
+        RpcRequest::FederationOverview => host
+            .federation_overview()
+            .map(|value| RpcResponse::FederationOverview { value }),
+        RpcRequest::OpenPeerSession { peer_id, request } => host
+            .open_session_on_peer(&peer_id, request.into())
+            .map(|value| RpcResponse::String { value }),
         RpcRequest::InteractiveActivity => {
             let (sessions, pending) = host.interactive_activity();
             return RpcResponse::InteractiveActivity { sessions, pending };

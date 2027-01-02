@@ -105,11 +105,22 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.overview_status();
         }
+        let peer_bundle = self
+            .peer_federation
+            .as_ref()
+            .map(|federation| federation.snapshot());
+        let federation_version = peer_bundle.as_ref().map_or(0, |bundle| bundle.version);
         let mut state = self.state.lock().unwrap();
-        let current = state.overview(state.receipts.list()?);
+        let local = state.overview(state.receipts.list()?, true);
+        let current = match &peer_bundle {
+            Some(bundle) => peer_federation::merge_with_peers(&state, local, bundle).0,
+            None => local,
+        };
         let filter_version = state.output_filter.version();
         let unchanged = state.overview_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot.filter_version == filter_version && snapshot.overview == current
+            snapshot.filter_version == filter_version
+                && snapshot.federation_version == federation_version
+                && snapshot.overview == current
         });
         if !unchanged {
             let revision = state
@@ -119,22 +130,33 @@ impl AnulusHost {
             state.overview_snapshot = Some(OverviewSnapshot {
                 revision,
                 filter_version,
+                federation_version,
                 overview: current.clone(),
             });
         }
         Ok(current)
     }
 
-    /// Return the current overview only when its contents or redaction filter version changed since `since_revision`.
+    /// Return the current overview only when its contents, federation state, or redaction filter version changed since `since_revision`.
     pub fn overview_if_changed(&self, since_revision: Option<u64>) -> Result<HostOverviewUpdate> {
         if let Some(remote) = &self.remote {
             return remote.overview_if_changed(since_revision);
         }
+        let peer_bundle = self
+            .peer_federation
+            .as_ref()
+            .map(|federation| federation.snapshot());
+        let federation_version = peer_bundle.as_ref().map_or(0, |bundle| bundle.version);
         let mut state = self.state.lock().unwrap();
-        let current = state.overview(state.receipts.list()?);
+        let local = state.overview(state.receipts.list()?, true);
+        let current = match &peer_bundle {
+            Some(bundle) => peer_federation::merge_with_peers(&state, local, bundle).0,
+            None => local,
+        };
         let filter_version = state.output_filter.version();
         if let Some(snapshot) = &state.overview_snapshot
             && snapshot.filter_version == filter_version
+            && snapshot.federation_version == federation_version
             && snapshot.overview == current
         {
             return Ok(HostOverviewUpdate {
@@ -149,12 +171,69 @@ impl AnulusHost {
         state.overview_snapshot = Some(OverviewSnapshot {
             revision,
             filter_version,
+            federation_version,
             overview: current.clone(),
         });
         Ok(HostOverviewUpdate {
             revision,
             overview: Some(current),
         })
+    }
+
+    /// Return only pure local native workspaces and sessions (excluding `PeerFederation` imports
+    /// and cross-host `remote_sessions` proxies) to prevent bidirectional peer mirroring loops.
+    pub fn local_overview_if_changed(
+        &self,
+        since_revision: Option<u64>,
+    ) -> Result<HostOverviewUpdate> {
+        if let Some(remote) = &self.remote {
+            return remote.local_overview_if_changed(since_revision);
+        }
+        let mut state = self.state.lock().unwrap();
+        let current = state.overview(state.receipts.list()?, false);
+        let filter_version = state.output_filter.version();
+        if let Some(snapshot) = &state.local_overview_snapshot
+            && snapshot.filter_version == filter_version
+            && snapshot.overview == current
+        {
+            return Ok(HostOverviewUpdate {
+                revision: snapshot.revision,
+                overview: (since_revision != Some(snapshot.revision)).then_some(current),
+            });
+        }
+        let revision = state
+            .local_overview_snapshot
+            .as_ref()
+            .map_or(1, |snapshot| snapshot.revision.wrapping_add(1).max(1));
+        state.local_overview_snapshot = Some(OverviewSnapshot {
+            revision,
+            filter_version,
+            federation_version: 0,
+            overview: current.clone(),
+        });
+        Ok(HostOverviewUpdate {
+            revision,
+            overview: Some(current),
+        })
+    }
+
+    /// Return federation connection statuses, session-to-peer ownership, remote-only workspaces,
+    /// and per-workspace online peers aligned with the current `overview_status()`.
+    pub fn federation_overview(&self) -> Result<FederationOverview> {
+        if let Some(remote) = &self.remote {
+            return remote.federation_overview();
+        }
+        let peer_bundle = self
+            .peer_federation
+            .as_ref()
+            .map(|federation| federation.snapshot())
+            .unwrap_or_else(|| peer_federation::PeerSnapshotBundle {
+                version: 0,
+                peers: Vec::new(),
+            });
+        let state = self.state.lock().unwrap();
+        let local = state.overview(state.receipts.list()?, true);
+        Ok(peer_federation::merge_with_peers(&state, local, &peer_bundle).1)
     }
 
     pub fn interactive_activity(&self) -> (Vec<String>, Vec<PendingDispatch>) {
@@ -641,11 +720,19 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.apply_config(loaded);
         }
-        let mut state = self.state.lock().unwrap();
-        state
-            .validate_workspace_changes(&loaded)
-            .map_err(|error| HostError::invalid(error.to_string()))?;
-        state.apply_validated_config(loaded);
+        let peer_specs = {
+            let mut state = self.state.lock().unwrap();
+            state
+                .validate_workspace_changes(&loaded)
+                .map_err(|error| HostError::invalid(error.to_string()))?;
+            state.apply_validated_config(loaded);
+            self.peer_federation.as_ref().map(|_| {
+                peer_federation::collect_peer_specs(&state.config, state.data_dir.as_deref())
+            })
+        };
+        if let (Some(federation), Some(specs)) = (&self.peer_federation, peer_specs) {
+            federation.reconcile_specs(specs);
+        }
         Ok(())
     }
 
@@ -885,7 +972,11 @@ impl State {
         overview
     }
 
-    fn overview(&self, undelivered_receipts: Vec<UndeliveredReceipt>) -> HostOverview {
+    fn overview(
+        &self,
+        undelivered_receipts: Vec<UndeliveredReceipt>,
+        include_remote_proxies: bool,
+    ) -> HostOverview {
         let projects = std::iter::once((&self.config.level1, Role::L1)).chain(
             self.config
                 .level2
@@ -1038,37 +1129,50 @@ impl State {
                     .map(|protocol| self.structured_overview(id, session, protocol))
             })
             .collect();
-        sessions.extend(self.remote_sessions.iter().map(|(id, proxy)| {
-            let job = self.jobs.get(&proxy.job_id);
-            SessionOverview {
-                session_id: id.clone(),
-                label: None,
-                title: None,
-                brief_version: job.map(|j| j.version.to_string()),
-                role: job.map_or(Role::L3, |j| j.role),
-                workspace: job.map_or_else(String::new, |j| j.target.clone()),
-                cwd: job.map_or_else(PathBuf::new, |j| j.cwd.clone()),
-                engine: job.map_or_else(|| "remote".into(), |j| j.stack.engine.clone()),
-                model: proxy.observed.model.clone(),
-                requested_model: job.and_then(|j| j.stack.model.clone()),
-                job_id: Some(proxy.job_id.clone()),
-                task_id: job.map(|j| j.task.clone()),
-                governance_workspace: job.map(|j| j.workspace.clone()),
-                parent_session_id: job.map(|j| j.caller_session.clone()),
-                parent_job_id: job.and_then(|j| j.parent.clone()),
-                handoff_origin: None,
-                batch_id: job.and_then(|j| j.batch.clone()),
-                waiting_reply: job.is_some_and(|j| j.phase == Phase::GapBlocked),
-                protocol: proxy.protocol.clone(),
-            }
-        }));
+        if include_remote_proxies {
+            sessions.extend(self.remote_sessions.iter().map(|(id, proxy)| {
+                let job = self.jobs.get(&proxy.job_id);
+                SessionOverview {
+                    session_id: id.clone(),
+                    label: None,
+                    title: None,
+                    brief_version: job.map(|j| j.version.to_string()),
+                    role: job.map_or(Role::L3, |j| j.role),
+                    workspace: job.map_or_else(String::new, |j| j.target.clone()),
+                    cwd: job.map_or_else(PathBuf::new, |j| j.cwd.clone()),
+                    engine: job.map_or_else(|| "remote".into(), |j| j.stack.engine.clone()),
+                    model: proxy.observed.model.clone(),
+                    requested_model: job.and_then(|j| j.stack.model.clone()),
+                    job_id: Some(proxy.job_id.clone()),
+                    task_id: job.map(|j| j.task.clone()),
+                    governance_workspace: job.map(|j| j.workspace.clone()),
+                    parent_session_id: job.map(|j| j.caller_session.clone()),
+                    parent_job_id: job.and_then(|j| j.parent.clone()),
+                    handoff_origin: None,
+                    batch_id: job.and_then(|j| j.batch.clone()),
+                    waiting_reply: job.is_some_and(|j| j.phase == Phase::GapBlocked),
+                    protocol: proxy.protocol.clone(),
+                }
+            }));
+        }
         sessions.extend(self.closing_rollbacks.values().cloned());
         sessions.extend(
             self.exited
                 .values()
-                .filter(|entry| !entry.clean_exit)
+                .filter(|entry| {
+                    !entry.clean_exit
+                        && (include_remote_proxies
+                            || !entry
+                                .overview
+                                .job_id
+                                .as_deref()
+                                .is_some_and(|jid| self.remote_jobs.contains_key(jid)))
+                })
                 .map(|entry| entry.overview.clone()),
         );
+        if !include_remote_proxies {
+            sessions.retain(|session| parse_peer_session_id(&session.session_id).is_none());
+        }
         let pending_dispatches = self.pending_dispatches();
         let visible_job_ids: BTreeSet<&str> = sessions
             .iter()

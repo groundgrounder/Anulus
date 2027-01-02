@@ -13,6 +13,9 @@ mod tls;
 mod transport;
 pub(crate) mod wire_types;
 
+pub use crate::orchestrator::{
+    FederationOverview, PeerConnectionStatus, format_peer_session_id, parse_peer_session_id,
+};
 pub use bridge::{BridgeOptions, bridge_stdio};
 pub use client::DaemonClient;
 pub use clients::{

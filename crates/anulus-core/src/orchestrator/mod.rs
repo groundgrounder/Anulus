@@ -6,6 +6,7 @@ mod handoff;
 mod open_session;
 mod outcome;
 mod overview;
+mod peer_federation;
 mod probe;
 mod protocol;
 mod receipts;
@@ -15,6 +16,9 @@ mod structured;
 pub use overview::{
     BatchOverview, HostOverview, HostOverviewUpdate, PendingDispatch, SessionOverview,
     TaskOverview, WorkspaceOverview,
+};
+pub use peer_federation::{
+    FederationOverview, PeerConnectionStatus, format_peer_session_id, parse_peer_session_id,
 };
 pub(crate) use probe::run_protocol_probe;
 pub use receipts::UndeliveredReceipt;
@@ -877,6 +881,7 @@ pub struct AnulusHost {
     catalog: Arc<EngineCatalogStore>,
     remote: Option<Arc<crate::daemon::DaemonClient>>,
     remote_job_store: Arc<crate::daemon::remote_jobs::RemoteJobStore>,
+    peer_federation: Option<Arc<peer_federation::PeerFederation>>,
 }
 
 impl AnulusHost {
@@ -975,6 +980,8 @@ impl AnulusHost {
             plan_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),
             overview_snapshot: None,
+            local_overview_snapshot: None,
+            peer_federation: None,
         }));
         Ok(Self {
             bus: None,
@@ -986,6 +993,7 @@ impl AnulusHost {
             catalog,
             remote: Some(remote),
             remote_job_store,
+            peer_federation: None,
         })
     }
 
@@ -1057,6 +1065,8 @@ impl AnulusHost {
             plan_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),
             overview_snapshot: None,
+            local_overview_snapshot: None,
+            peer_federation: None,
         }));
         Ok(Self {
             bus: None,
@@ -1068,6 +1078,7 @@ impl AnulusHost {
             catalog,
             remote: Some(remote),
             remote_job_store,
+            peer_federation: None,
         })
     }
 
@@ -1113,6 +1124,44 @@ impl AnulusHost {
         })
     }
 
+    fn peer_client(&self, peer_id: &str) -> Result<Arc<crate::daemon::DaemonClient>> {
+        if let Some(federation) = &self.peer_federation
+            && let Some(client) = federation.cached_client(peer_id)
+        {
+            return Ok(client);
+        }
+        let (transport, home_dir) = {
+            let state = self.state.lock().unwrap();
+            let transport = crate::daemon::DaemonTransport::from_peer(
+                peer_id,
+                &state.config,
+                state.data_dir.as_deref(),
+            )?;
+            (transport, state.config.home_dir().to_path_buf())
+        };
+        let client = crate::daemon::DaemonClient::attach_transport(transport, home_dir, false)?;
+        if let Some(federation) = &self.peer_federation {
+            return Ok(federation.install_or_get_client(peer_id, client));
+        }
+        Ok(client)
+    }
+
+    fn remote_proxy_fs_target(&self, session_id: &str) -> Option<RemoteProxyFsTarget> {
+        let state = self.state.lock().unwrap();
+        let proxy = state.remote_sessions.get(session_id)?;
+        let peer_id = state
+            .remote_jobs
+            .get(&proxy.job_id)
+            .map(|job| job.peer_id.clone());
+        Some(RemoteProxyFsTarget {
+            peer_id,
+            remote_session_id: proxy.remote_session_id.clone(),
+            transport: proxy.transport.clone(),
+            home_dir: proxy.home_dir.clone(),
+            filter: state.output_filter.clone(),
+        })
+    }
+
     pub fn list_session_dir(
         &self,
         session_id: &str,
@@ -1121,6 +1170,40 @@ impl AnulusHost {
     ) -> Result<crate::daemon::RemoteDirListing> {
         if let Some(remote) = &self.remote {
             return remote.list_session_dir(session_id, rel_path, max_entries);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            let client = self.peer_client(peer_id)?;
+            let mut listing = client.list_session_dir(raw_id, rel_path, max_entries)?;
+            listing.session_id = session_id.to_owned();
+            return Ok(listing);
+        }
+        if let Some(target) = self.remote_proxy_fs_target(session_id) {
+            let remote_sid = target
+                .remote_session_id
+                .ok_or_else(|| HostError::operation("remote session is still starting"))?;
+            let cached = target.peer_id.as_deref().and_then(|pid| {
+                self.peer_federation
+                    .as_ref()
+                    .and_then(|fed| fed.cached_client(pid))
+            });
+            let (client, transient) = match cached {
+                Some(client) => (client, false),
+                None => (
+                    crate::daemon::DaemonClient::attach_transport(
+                        target.transport,
+                        target.home_dir,
+                        false,
+                    )?,
+                    true,
+                ),
+            };
+            let result = client.list_session_dir(&remote_sid, rel_path, max_entries);
+            if transient {
+                client.detach();
+            }
+            let mut listing = result?;
+            listing.session_id = session_id.to_owned();
+            return Ok(listing);
         }
         let root = {
             let state = self.state.lock().unwrap();
@@ -1147,6 +1230,46 @@ impl AnulusHost {
     ) -> Result<crate::daemon::RemoteFileContent> {
         if let Some(remote) = &self.remote {
             return remote.read_session_file(session_id, rel_path, max_bytes);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            let client = self.peer_client(peer_id)?;
+            let mut content = client.read_session_file(raw_id, rel_path, max_bytes)?;
+            content.session_id = session_id.to_owned();
+            if let Some(text) = content.content.take() {
+                content.content = Some(self.runtime_output_filter().text(text));
+            }
+            return Ok(content);
+        }
+        if let Some(target) = self.remote_proxy_fs_target(session_id) {
+            let remote_sid = target
+                .remote_session_id
+                .ok_or_else(|| HostError::operation("remote session is still starting"))?;
+            let cached = target.peer_id.as_deref().and_then(|pid| {
+                self.peer_federation
+                    .as_ref()
+                    .and_then(|fed| fed.cached_client(pid))
+            });
+            let (client, transient) = match cached {
+                Some(client) => (client, false),
+                None => (
+                    crate::daemon::DaemonClient::attach_transport(
+                        target.transport,
+                        target.home_dir,
+                        false,
+                    )?,
+                    true,
+                ),
+            };
+            let result = client.read_session_file(&remote_sid, rel_path, max_bytes);
+            if transient {
+                client.detach();
+            }
+            let mut content = result?;
+            content.session_id = session_id.to_owned();
+            if let Some(text) = content.content.take() {
+                content.content = Some(target.filter.text(text));
+            }
+            return Ok(content);
         }
         let (root, filter) = {
             let state = self.state.lock().unwrap();
@@ -1260,6 +1383,11 @@ impl AnulusHost {
         let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(
             data_dir.as_deref(),
         )?);
+        let peer_federation = Some(peer_federation::PeerFederation::new(
+            &config,
+            data_dir.as_deref(),
+            output_filter.clone(),
+        ));
         let state = Arc::new(Mutex::new(State {
             config,
             data_dir,
@@ -1303,6 +1431,8 @@ impl AnulusHost {
             plan_cache: Arc::default(),
             checkout_rollbacks: Vec::new(),
             overview_snapshot: None,
+            local_overview_snapshot: None,
+            peer_federation: peer_federation.clone(),
         }));
         let weak = Arc::downgrade(&state);
         let bus = Bus::start(registry, move |identity, tool, args| {
@@ -1351,6 +1481,7 @@ impl AnulusHost {
             catalog,
             remote: None,
             remote_job_store,
+            peer_federation,
         })
     }
 
@@ -1372,6 +1503,20 @@ impl AnulusHost {
             return remote.open_session(request);
         }
         self.open_or_resume(request, None, None)
+    }
+
+    /// Open a new session on a configured remote peer, immediately refresh its federated snapshot,
+    /// and return the unified namespaced session ID (`peer:<peer_id>:<raw_session_id>`).
+    pub fn open_session_on_peer(&self, peer_id: &str, request: SessionRequest) -> Result<String> {
+        if let Some(remote) = &self.remote {
+            return remote.open_session_on_peer(peer_id, request);
+        }
+        let client = self.peer_client(peer_id)?;
+        let raw_session_id = client.open_session(request)?;
+        if let Some(federation) = &self.peer_federation {
+            federation.refresh_peer_with_client(peer_id, &client);
+        }
+        Ok(format_peer_session_id(peer_id, &raw_session_id))
     }
 
     pub fn resume_session(
@@ -1410,6 +1555,11 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.save_session_transcript(session_id, json);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .save_session_transcript(raw_id, json);
+        }
         self.history.as_ref().map_or(Ok(()), |history| {
             history.save_transcript(session_id, json, &self.runtime_output_filter())
         })
@@ -1419,6 +1569,11 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.save_session_transcript_bounded(session_id, json);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .save_session_transcript_bounded(raw_id, json);
+        }
         self.history.as_ref().map_or(Ok(false), |history| {
             history.save_transcript_bounded(session_id, json, &self.runtime_output_filter())
         })
@@ -1427,6 +1582,13 @@ impl AnulusHost {
     pub fn load_session_transcript(&self, session_id: &str) -> Result<Option<String>> {
         if let Some(remote) = &self.remote {
             return remote.load_session_transcript(session_id);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .load_session_transcript(raw_id)?
+                .map(|json| self.runtime_output_filter().scrub_json(&json))
+                .transpose();
         }
         let Some(history) = &self.history else {
             return Ok(None);
@@ -1444,6 +1606,17 @@ impl AnulusHost {
     ) -> Result<SessionHistoryEntry> {
         if let Some(remote) = &self.remote {
             return remote.update_session_title(session_id, title);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            let client = self.peer_client(peer_id)?;
+            let filter = self.runtime_output_filter();
+            let mut entry = client.update_session_title(raw_id, &filter.text(title.into()))?;
+            filter.scrub_history(&mut entry);
+            entry.session_id = session_id.to_owned();
+            if let Some(federation) = &self.peer_federation {
+                federation.refresh_peer_with_client(peer_id, &client);
+            }
+            return Ok(entry);
         }
         let filter = self.runtime_output_filter();
         let mut entry = self
@@ -1566,6 +1739,9 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.submit_turn(session_id, text);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self.peer_client(peer_id)?.submit_turn(raw_id, text);
+        }
         self.state
             .lock()
             .unwrap()
@@ -1601,6 +1777,11 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.cancel_queued_turn(session_id, queued_id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .cancel_queued_turn(raw_id, queued_id);
+        }
         let state = self.state.lock().unwrap();
         if let Some(session) = state.protocols.get(session_id) {
             return Ok(session.cancel_queued_turn(queued_id));
@@ -1615,12 +1796,22 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.set_session_model(session_id, model_id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .set_session_model(raw_id, model_id);
+        }
         self.change_session(session_id, SessionChange::Model(model_id))
     }
 
     pub fn set_session_thought_level(&self, session_id: &str, level_id: String) -> Result<()> {
         if let Some(remote) = &self.remote {
             return remote.set_session_thought_level(session_id, level_id);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .set_session_thought_level(raw_id, level_id);
         }
         self.change_session(session_id, SessionChange::ThoughtLevel(level_id))
     }
@@ -1632,6 +1823,11 @@ impl AnulusHost {
     ) -> Result<()> {
         if let Some(remote) = &self.remote {
             return remote.set_session_permission_mode(session_id, mode);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .set_session_permission_mode(raw_id, mode);
         }
         self.change_session(session_id, SessionChange::PermissionMode(mode.into()))
     }
@@ -1656,6 +1852,9 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.session_controls(session_id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self.peer_client(peer_id).ok()?.session_controls(raw_id);
+        }
         self.session_protocol(session_id)
             .map(|overview| overview.controls)
     }
@@ -1663,6 +1862,12 @@ impl AnulusHost {
     pub fn session_replayed_entries(&self, session_id: &str) -> Vec<anulus_agent::ReplayedEntry> {
         if let Some(remote) = &self.remote {
             return remote.session_replayed_entries(session_id);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self.peer_client(peer_id).map_or_else(
+                |_| Vec::new(),
+                |client| client.session_replayed_entries(raw_id),
+            );
         }
         self.state
             .lock()
@@ -1675,6 +1880,9 @@ impl AnulusHost {
     pub fn cancel_turn(&self, session_id: &str) -> Result<()> {
         if let Some(remote) = &self.remote {
             return remote.cancel_turn(session_id);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self.peer_client(peer_id)?.cancel_turn(raw_id);
         }
         let remote_handle = self.state.lock().unwrap().remote_session_handle(session_id);
         if let Some(handle) = remote_handle {
@@ -1696,6 +1904,11 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.decide_approval(session_id, approval_id, decision);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .decide_approval(raw_id, approval_id, decision);
+        }
         let remote_handle = self.state.lock().unwrap().remote_session_handle(session_id);
         if let Some(handle) = remote_handle {
             return remote_dispatch::remote_decide_approval(&handle, approval_id, decision);
@@ -1715,6 +1928,11 @@ impl AnulusHost {
     ) -> Result<()> {
         if let Some(remote) = &self.remote {
             return remote.respond_user_input(session_id, id, response);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)?
+                .respond_user_input(raw_id, id, response);
         }
         let remote_handle = self.state.lock().unwrap().remote_session_handle(session_id);
         if let Some(handle) = remote_handle {
@@ -1746,6 +1964,9 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.pending_user_inputs(session_id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self.peer_client(peer_id)?.pending_user_inputs(raw_id);
+        }
         let state = self.state.lock().unwrap();
         if let Some(proxy) = state.remote_sessions.get(session_id) {
             return Ok(proxy.pending_user_inputs.clone());
@@ -1776,6 +1997,12 @@ impl AnulusHost {
     )> {
         if let Some(remote) = &self.remote {
             return remote.subscribe_session_events_with_wake(session_id, wake);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            return self
+                .peer_client(peer_id)
+                .ok()?
+                .subscribe_session_events_with_wake(raw_id, wake);
         }
         let fallback_exit = {
             let mut state = self.state.lock().unwrap();
@@ -1810,6 +2037,14 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.dismiss_exited_session(session_id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
+            let client = self.peer_client(peer_id)?;
+            client.dismiss_exited_session(raw_id)?;
+            if let Some(federation) = &self.peer_federation {
+                federation.refresh_peer_with_client(peer_id, &client);
+            }
+            return Ok(());
+        }
         let mut state = self.state.lock().unwrap();
         if state.protocols.contains_key(session_id)
             || state.closing_rollbacks.contains_key(session_id)
@@ -1842,12 +2077,21 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.session_protocol(id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(id) {
+            return self.peer_client(peer_id).ok()?.session_protocol(raw_id);
+        }
         self.state.lock().unwrap().protocol_overview(id)
     }
 
     pub fn session_observability(&self, id: &str) -> Option<Observability> {
         if let Some(remote) = &self.remote {
             return remote.session_observability(id);
+        }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(id) {
+            return self
+                .peer_client(peer_id)
+                .ok()?
+                .session_observability(raw_id);
         }
         self.state.lock().unwrap().live_observability(id)
     }
@@ -1875,6 +2119,14 @@ impl AnulusHost {
         if let Some(remote) = &self.remote {
             return remote.kill_session(id);
         }
+        if let Some((peer_id, raw_id)) = parse_peer_session_id(id) {
+            let client = self.peer_client(peer_id)?;
+            client.kill_session(raw_id)?;
+            if let Some(federation) = &self.peer_federation {
+                federation.refresh_peer_with_client(peer_id, &client);
+            }
+            return Ok(());
+        }
         let remote_handle = self.state.lock().unwrap().remote_session_handle(id);
         if let Some(handle) = remote_handle {
             return remote_dispatch::remote_cancel(&handle, true);
@@ -1892,6 +2144,9 @@ impl Drop for AnulusHost {
         drop(self.bus.take());
         self.stopping.store(true, Ordering::Release);
         self.shutdown_requested.store(true, Ordering::Release);
+        if let Some(federation) = self.peer_federation.take() {
+            federation.shutdown();
+        }
         {
             let state = self.state.lock().unwrap();
             for proxy in state.remote_sessions.values() {
@@ -1974,6 +2229,14 @@ impl Drop for AnulusHost {
             git::rollback_isolated_worktree(path_env.as_deref(), &pending.created);
         }
     }
+}
+
+struct RemoteProxyFsTarget {
+    peer_id: Option<String>,
+    remote_session_id: Option<String>,
+    transport: crate::daemon::DaemonTransport,
+    home_dir: PathBuf,
+    filter: Arc<RuntimeOutputFilter>,
 }
 
 struct Session {
@@ -2109,6 +2372,7 @@ pub(super) struct ExitedSessionEntry {
 struct OverviewSnapshot {
     revision: u64,
     filter_version: u64,
+    federation_version: u64,
     overview: HostOverview,
 }
 
@@ -2155,6 +2419,8 @@ struct State {
     plan_cache: Arc<Mutex<status::PlanCache>>,
     checkout_rollbacks: Vec<PendingRollback>,
     overview_snapshot: Option<OverviewSnapshot>,
+    local_overview_snapshot: Option<OverviewSnapshot>,
+    peer_federation: Option<Arc<peer_federation::PeerFederation>>,
 }
 
 impl State {

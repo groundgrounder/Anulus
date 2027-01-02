@@ -158,7 +158,10 @@ fn execute_local_open(state: &mut State, pending: &PendingOpenSession) -> Result
     }))
 }
 
-fn execute_remote_open(pending: &PendingOpenSession) -> Result<Value> {
+fn execute_remote_open(
+    pending: &PendingOpenSession,
+    federation: Option<&Arc<peer_federation::PeerFederation>>,
+) -> Result<Value> {
     let transport = pending
         .remote_transport
         .clone()
@@ -183,15 +186,20 @@ fn execute_remote_open(pending: &PendingOpenSession) -> Result<Value> {
         );
         req.label = Some(pending.title.clone());
         req.permission_mode = pending.permission_mode;
-        let session_id = client.open_session(req)?;
+        let raw_session_id = client.open_session(req)?;
         if pending.auto_submit {
-            client.submit_turn(&session_id, pending.initial_prompt.clone())?;
+            client.submit_turn(&raw_session_id, pending.initial_prompt.clone())?;
         }
+        if let Some(federation) = federation {
+            federation.refresh_peer_with_client(&pending.target_host_id, &client);
+        }
+        let session_id = format_peer_session_id(&pending.target_host_id, &raw_session_id);
         Ok(json!({
             "ok": true,
             "host_id": hello.host_id,
             "workspace": pending.target_workspace,
             "session_id": session_id,
+            "raw_session_id": raw_session_id,
             "title": pending.title,
             "auto_submitted": pending.auto_submit,
         }))
@@ -205,7 +213,7 @@ pub(super) fn open_session(
     identity: &Identity,
     request: protocol::OpenSession,
 ) -> Result<Value> {
-    let (pending, confirm_required) = {
+    let (pending, federation) = {
         let mut guard = state.lock().unwrap();
         let pending = prepare_open_session(&guard, identity, request)?;
         if guard.config.confirm_before_dispatch {
@@ -226,10 +234,9 @@ pub(super) fn open_session(
         if pending.remote_transport.is_none() {
             return execute_local_open(&mut guard, &pending);
         }
-        (pending, false)
+        (pending, guard.peer_federation.clone())
     };
-    let _ = confirm_required;
-    execute_remote_open(&pending)
+    execute_remote_open(&pending, federation.as_ref())
 }
 
 pub(super) fn confirm_open_session(
@@ -237,7 +244,7 @@ pub(super) fn confirm_open_session(
     job_id: &str,
     allow: bool,
 ) -> Result<Value> {
-    let pending = {
+    let (pending, federation) = {
         let mut guard = state.lock().unwrap();
         let pending = guard
             .pending_open_sessions
@@ -256,7 +263,7 @@ pub(super) fn confirm_open_session(
         if pending.remote_transport.is_none() {
             return execute_local_open(&mut guard, &pending);
         }
-        pending
+        (pending, guard.peer_federation.clone())
     };
-    execute_remote_open(&pending)
+    execute_remote_open(&pending, federation.as_ref())
 }

@@ -727,6 +727,11 @@ fn l1_open_session_local_confirm_remote_peer_and_role_guards() {
     assert_eq!(remote_opened["workspace"], "domain");
     assert_eq!(remote_opened["auto_submitted"], true);
     let remote_sess = remote_opened["session_id"].as_str().unwrap().to_owned();
+    let raw_remote_sess = remote_opened["raw_session_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        anulus_core::parse_peer_session_id(&remote_sess),
+        Some(("node-remote", raw_remote_sess.as_str()))
+    );
     let remote_client = DaemonClient::attach_transport(
         DaemonTransport::from_peer("node-remote", &origin.load_config(), Some(&origin.data_dir))
             .unwrap(),
@@ -739,7 +744,7 @@ fn l1_open_session_local_confirm_remote_peer_and_role_guards() {
         Duration::from_secs(8),
         || {
             remote_client
-                .subscribe_session_events_with_wake(&remote_sess, None)
+                .subscribe_session_events_with_wake(&raw_remote_sess, None)
                 .is_some_and(|(events, _)| {
                     events.iter().any(|ev| {
                         matches!(
@@ -750,7 +755,7 @@ fn l1_open_session_local_confirm_remote_peer_and_role_guards() {
                 })
         },
     );
-    remote_client.kill_session(&remote_sess).unwrap();
+    remote_client.kill_session(&raw_remote_sess).unwrap();
     remote_client.detach();
 
     // confirm_before_dispatch = true: deny and allow flows.

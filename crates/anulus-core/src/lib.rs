@@ -31,9 +31,10 @@ pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};
 pub use ledger::{AccessMode, Event, EventKind, Plan, ReasonCode, Usage};
 pub use orchestrator::{
-    AnulusHost, BatchOverview, HostOverview, HostOverviewUpdate, HostSessionEvent, PendingDispatch,
-    ProtocolSessionOverview, QueuedUserTurn, SessionExit, SessionOverview, TaskOverview,
-    TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
+    AnulusHost, BatchOverview, FederationOverview, HostOverview, HostOverviewUpdate,
+    HostSessionEvent, PeerConnectionStatus, PendingDispatch, ProtocolSessionOverview,
+    QueuedUserTurn, SessionExit, SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt,
+    WorkspaceOverview, format_peer_session_id, parse_peer_session_id,
 };
 pub use paths::normalize_lexical_absolute;
 pub use routing::{

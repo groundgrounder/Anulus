@@ -12,12 +12,12 @@ use super::{
     wire_types::EndpointInfo,
 };
 use crate::{
-    Config, HostOverview, HostOverviewUpdate, HostSessionEvent, PendingDispatch,
-    ProtocolPermissionMode, ProtocolSessionOverview, SessionHistoryEntry,
+    Config, FederationOverview, HostOverview, HostOverviewUpdate, HostSessionEvent,
+    PendingDispatch, ProtocolPermissionMode, ProtocolSessionOverview, SessionHistoryEntry,
     bus::{IDENTITY_ENV, random_hex},
     config::HostUiClosePolicy,
     engines::Observability,
-    orchestrator::{HostError, HostOptions, SessionRequest},
+    orchestrator::{HostError, HostOptions, SessionRequest, parse_peer_session_id},
     paths::normalize_lexical_absolute,
 };
 use anulus_agent::{
@@ -531,6 +531,58 @@ impl DaemonClient {
             RpcResponse::OverviewUpdate { value } => Ok(value),
             other => Err(unexpected("overview update", other)),
         }
+    }
+
+    pub fn local_overview_if_changed(
+        &self,
+        since_revision: Option<u64>,
+    ) -> Result<HostOverviewUpdate, HostError> {
+        self.local_overview_if_changed_with_timeout(since_revision, RPC_TIMEOUT)
+    }
+
+    pub(crate) fn local_overview_if_changed_with_timeout(
+        &self,
+        since_revision: Option<u64>,
+        timeout: Duration,
+    ) -> Result<HostOverviewUpdate, HostError> {
+        match self.call_with_timeout(RpcRequest::LocalOverview { since_revision }, timeout) {
+            Ok(RpcResponse::OverviewUpdate { value }) => Ok(value),
+            Ok(other) => Err(unexpected("local overview update", other)),
+            Err(local_error) => {
+                // Gracefully fall back for older daemons that do not implement LocalOverview.
+                let fallback_resp = self
+                    .call_with_timeout(RpcRequest::OverviewIfChanged { since_revision }, timeout)
+                    .map_err(|_| local_error)?;
+                let mut update = match fallback_resp {
+                    RpcResponse::OverviewUpdate { value } => value,
+                    other => return Err(unexpected("overview update", other)),
+                };
+                if let Some(overview) = update.overview.as_mut() {
+                    overview
+                        .sessions
+                        .retain(|session| parse_peer_session_id(&session.session_id).is_none());
+                }
+                Ok(update)
+            }
+        }
+    }
+
+    pub fn federation_overview(&self) -> Result<FederationOverview, HostError> {
+        match self.call(RpcRequest::FederationOverview)? {
+            RpcResponse::FederationOverview { value } => Ok(value),
+            other => Err(unexpected("federation overview", other)),
+        }
+    }
+
+    pub fn open_session_on_peer(
+        &self,
+        peer_id: &str,
+        request: SessionRequest,
+    ) -> Result<String, HostError> {
+        self.call_string(RpcRequest::OpenPeerSession {
+            peer_id: peer_id.to_owned(),
+            request: request.into(),
+        })
     }
 
     pub fn interactive_activity(&self) -> (Vec<String>, Vec<PendingDispatch>) {

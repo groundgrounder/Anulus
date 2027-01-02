@@ -11,9 +11,9 @@ use super::{
     },
 };
 use crate::{
-    EngineCatalogEntry, HostOverview, HostOverviewUpdate, HostSessionEvent, PendingDispatch,
-    ProtocolPermissionMode, ProtocolSessionOverview, RuntimeSettings, SessionHistoryEntry,
-    WorkspacesConfig,
+    EngineCatalogEntry, FederationOverview, HostOverview, HostOverviewUpdate, HostSessionEvent,
+    PendingDispatch, ProtocolPermissionMode, ProtocolSessionOverview, RuntimeSettings,
+    SessionHistoryEntry, WorkspacesConfig,
     config::EngineConfig,
     engines::Observability,
     ledger::{EventKind, Timestamp},
@@ -134,6 +134,14 @@ pub(crate) enum RpcRequest {
     OverviewStatus,
     OverviewIfChanged {
         since_revision: Option<u64>,
+    },
+    LocalOverview {
+        since_revision: Option<u64>,
+    },
+    FederationOverview,
+    OpenPeerSession {
+        peer_id: String,
+        request: WireSessionRequest,
     },
     InteractiveActivity,
     HasActiveSessions,
@@ -372,6 +380,9 @@ pub(crate) enum RpcResponse {
     },
     OverviewUpdate {
         value: HostOverviewUpdate,
+    },
+    FederationOverview {
+        value: FederationOverview,
     },
     InteractiveActivity {
         sessions: Vec<String>,
