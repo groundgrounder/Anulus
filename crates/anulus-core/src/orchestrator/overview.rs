@@ -293,6 +293,14 @@ impl AnulusHost {
         self.state.lock().unwrap().config.profiles.clone()
     }
 
+    /// Return the configured routing profiles of a federated remote peer.
+    pub fn peer_configured_profiles(&self, peer_id: &str) -> Result<Profiles> {
+        if let Some(remote) = &self.remote {
+            return remote.peer_configured_profiles(peer_id);
+        }
+        self.peer_client(peer_id)?.try_configured_profiles()
+    }
+
     pub fn configured_profile_descriptions(&self) -> ProfileDescriptions {
         if let Some(remote) = &self.remote {
             return remote.configured_profile_descriptions();

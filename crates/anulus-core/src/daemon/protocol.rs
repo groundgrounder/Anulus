@@ -263,6 +263,9 @@ pub(crate) enum RpcRequest {
         session_id: String,
     },
     ConfiguredProfiles,
+    PeerConfiguredProfiles {
+        peer_id: String,
+    },
     ConfiguredProfileDescriptions,
     ConfiguredEngines,
     CachedEngineCatalog,

@@ -409,6 +409,9 @@ pub(super) fn dispatch_request(
                 value: host.configured_profiles(),
             };
         }
+        RpcRequest::PeerConfiguredProfiles { peer_id } => host
+            .peer_configured_profiles(&peer_id)
+            .map(|value| RpcResponse::Profiles { value }),
         RpcRequest::ConfiguredProfileDescriptions => {
             return RpcResponse::ProfileDescriptions {
                 value: host.configured_profile_descriptions(),

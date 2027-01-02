@@ -268,10 +268,23 @@ impl DaemonClient {
         })
     }
 
+    pub fn try_configured_profiles(&self) -> Result<Profiles, HostError> {
+        match self.call(RpcRequest::ConfiguredProfiles)? {
+            RpcResponse::Profiles { value } => Ok(value),
+            other => Err(unexpected("profiles", other)),
+        }
+    }
+
     pub fn configured_profiles(&self) -> Profiles {
-        match self.call(RpcRequest::ConfiguredProfiles) {
-            Ok(RpcResponse::Profiles { value }) => value,
-            _ => Profiles::new(),
+        self.try_configured_profiles().unwrap_or_default()
+    }
+
+    pub fn peer_configured_profiles(&self, peer_id: &str) -> Result<Profiles, HostError> {
+        match self.call(RpcRequest::PeerConfiguredProfiles {
+            peer_id: peer_id.to_owned(),
+        })? {
+            RpcResponse::Profiles { value } => Ok(value),
+            other => Err(unexpected("peer profiles", other)),
         }
     }
 
