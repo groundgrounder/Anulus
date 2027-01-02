@@ -262,8 +262,15 @@ pub(crate) fn apply_picker_choice(sync: &mut HostSync, state: &mut AppState, ind
             ..
         } => match step {
             NewSessionStep::Workspace => {
-                if let Some((ws_id, _)) = workspaces.get(index).cloned() {
-                    if engines.len() == 1 {
+                if let Some((ws_id, ws_role)) = workspaces.get(index).cloned() {
+                    if !state.is_remote_peer
+                        && let Some(peer_id) = state
+                            .federation
+                            .remote_only_peer(ws_role, &ws_id)
+                            .map(str::to_owned)
+                    {
+                        actions::create_session_on_peer(sync, state, &peer_id, ws_id);
+                    } else if engines.len() == 1 {
                         actions::create_session(sync, state, ws_id, engines[0].clone());
                     } else if engines.is_empty() {
                         state.set_toast(text(state.lang, Key::NewSessionNoTools), false);

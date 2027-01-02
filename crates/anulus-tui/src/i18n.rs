@@ -331,6 +331,8 @@ resources! {
     SettingsPairingClientIdLabel => ("Client ID", "客户端 ID"),
     SettingsClientPairedToast => ("Client paired", "已生成配对凭据"),
     SettingsClientRevokedToast => ("Client revoked", "已吊销客户端"),
+    SettingsRevokeConfirmToast => ("Press again to revoke client", "再次操作以吊销该客户端"),
+    SettingsRemoteReadOnlyToast => ("Remote host settings are read-only", "远端节点设置仅支持只读查看"),
     SettingsConfigMissingToast => ("Configuration path unavailable", "配置路径不可用"),
     SettingsHostSyncHint => ("Enter adjust · p pair · x revoke", "Enter 调整 · p 配对 · x 吊销"),
     SettingsSavedRestartHint => ("Settings saved. Applies to new sessions or restart.", "设置已保存，将在新建会话或重启后生效。"),

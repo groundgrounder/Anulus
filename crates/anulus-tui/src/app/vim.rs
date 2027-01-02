@@ -94,7 +94,9 @@ impl VimState {
 pub enum ExCommand {
     Quit,
     Write,
+    WriteForce,
     WriteQuit,
+    WriteQuitForce,
     Editor,
     Settings,
     Stats,
@@ -105,7 +107,9 @@ pub fn parse_ex_command(raw: &str) -> Option<ExCommand> {
     match raw.trim() {
         "q" | "q!" | "quit" => Some(ExCommand::Quit),
         "w" | "write" => Some(ExCommand::Write),
+        "w!" | "write!" => Some(ExCommand::WriteForce),
         "wq" | "x" => Some(ExCommand::WriteQuit),
+        "wq!" | "x!" => Some(ExCommand::WriteQuitForce),
         "e" | "edit" | "editor" => Some(ExCommand::Editor),
         "set" | "settings" => Some(ExCommand::Settings),
         "stats" | "stat" => Some(ExCommand::Stats),

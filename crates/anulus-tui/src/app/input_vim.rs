@@ -5,7 +5,7 @@ use super::{
     editor_state::SaveOutcome,
     input_modes::{
         reload_inspector_file_guarded, save_inspector_file, save_inspector_file_outcome,
-        toggle_inspector_source_with_toast,
+        save_inspector_file_outcome_with_force, toggle_inspector_source_with_toast,
     },
     overlays::SettingsTab,
     settings_actions,
@@ -77,15 +77,32 @@ fn execute_ex_command(sync: &mut HostSync, state: &mut AppState, raw: &str) {
         Some(ExCommand::Write) => {
             save_inspector_file(state);
         }
+        Some(ExCommand::WriteForce) => {
+            let _ = save_inspector_file_outcome_with_force(state, true);
+        }
         Some(ExCommand::WriteQuit) => {
             if state.inspector.selected_file.is_some()
-                && state.inspector.mode == PreviewMode::Source
+                && (state.inspector.mode == PreviewMode::Source || state.inspector.editor_dirty())
             {
                 if matches!(save_inspector_file_outcome(state), Some(SaveOutcome::Saved)) {
                     state.inspector.mode = PreviewMode::Reading;
                 }
             } else {
                 actions::request_quit(state);
+            }
+        }
+        Some(ExCommand::WriteQuitForce) => {
+            if state.inspector.selected_file.is_some()
+                && (state.inspector.mode == PreviewMode::Source || state.inspector.editor_dirty())
+            {
+                if matches!(
+                    save_inspector_file_outcome_with_force(state, true),
+                    Some(SaveOutcome::Saved)
+                ) {
+                    state.inspector.mode = PreviewMode::Reading;
+                }
+            } else {
+                state.should_quit = true;
             }
         }
         Some(ExCommand::Editor) => actions::request_open_editor(state),

@@ -30,7 +30,7 @@ use anulus_core::{
     agent::{PermissionMode, SessionState},
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
     time::Instant,
@@ -187,6 +187,9 @@ pub enum DirtyConfirmKind {
     OpenFile(PathBuf),
     ReloadFile,
     OpenEditor,
+    SwitchSession(String),
+    SwitchWorkspace(String),
+    RevokeClient(String),
 }
 
 pub struct AppState {
@@ -228,6 +231,8 @@ pub struct AppState {
     pub active_session_id: Option<String>,
     pub history_preview: Option<HistoryPreview>,
     pub transcripts: BTreeMap<String, SessionTranscript>,
+    pub pending_initial_drafts: BTreeMap<String, String>,
+    pub applied_initial_drafts: BTreeSet<String>,
     pub sidebar_scroll: usize,
     pub sidebar_selected: usize,
     pub stream_target_idx: Option<usize>,
@@ -314,6 +319,8 @@ impl AppState {
             active_session_id: None,
             history_preview: None,
             transcripts: BTreeMap::new(),
+            pending_initial_drafts: BTreeMap::new(),
+            applied_initial_drafts: BTreeSet::new(),
             sidebar_scroll: 0,
             sidebar_selected: 0,
             stream_target_idx: None,
@@ -486,7 +493,110 @@ impl AppState {
         )
     }
 
+    pub fn apply_active_initial_draft(&mut self) -> bool {
+        let Some(active_id) = self.active_session_id.clone() else {
+            return false;
+        };
+        if self.applied_initial_drafts.contains(&active_id) || !self.composer.is_empty() {
+            return false;
+        }
+        let has_turns = self
+            .transcripts
+            .get(&active_id)
+            .is_some_and(|tr| !tr.turns.is_empty());
+        if has_turns {
+            self.applied_initial_drafts.insert(active_id);
+            return false;
+        }
+        let Some(draft) = self.pending_initial_drafts.get(&active_id).cloned() else {
+            return false;
+        };
+        if draft.trim().is_empty() {
+            self.applied_initial_drafts.insert(active_id);
+            return false;
+        }
+        self.composer.insert_str(&draft);
+        self.applied_initial_drafts.insert(active_id);
+        true
+    }
+
+    fn would_change_inspector_for_session(&self, session_id: &str) -> bool {
+        let Some(session) = self
+            .overview
+            .sessions
+            .iter()
+            .find(|s| s.session_id == session_id)
+        else {
+            return false;
+        };
+        if self.is_remote_peer || self.session_peer_id(session_id).is_some() {
+            self.inspector.remote_session_id.as_deref() != Some(session_id)
+        } else {
+            self.inspector.remote_session_id.is_some()
+                || self.inspector.root.as_ref() != Some(&session.cwd)
+        }
+    }
+
+    fn would_change_inspector_for_workspace(&self, workspace_id: &str) -> bool {
+        if self.is_remote_peer {
+            return false;
+        }
+        let Some(ws) = self
+            .overview
+            .workspaces
+            .iter()
+            .find(|w| w.id == workspace_id)
+        else {
+            return false;
+        };
+        if self.federation.remote_only_peer(ws.role, &ws.id).is_some() {
+            self.inspector.remote_session_id.is_some() || self.inspector.root.is_some()
+        } else {
+            self.inspector.remote_session_id.is_some()
+                || self.inspector.root.as_ref() != Some(&ws.path)
+        }
+    }
+
+    /// Guarded user-initiated session switch that confirms before discarding dirty inspector edits.
+    pub fn select_session_guarded(&mut self, session_id: String) -> bool {
+        if self.inspector.editor_dirty()
+            && self.would_change_inspector_for_session(&session_id)
+            && !self.consume_dirty_confirm(&DirtyConfirmKind::SwitchSession(session_id.clone()))
+        {
+            self.arm_dirty_confirm(DirtyConfirmKind::SwitchSession(session_id));
+            self.set_toast(
+                crate::i18n::text(self.lang, Key::StatusUnsavedSwitchConfirm),
+                false,
+            );
+            return false;
+        }
+        self.select_session(session_id);
+        true
+    }
+
+    /// Guarded user-initiated workspace switch that confirms before discarding dirty inspector edits.
+    pub fn select_workspace_guarded(&mut self, workspace_id: String) -> bool {
+        if self.inspector.editor_dirty()
+            && self.would_change_inspector_for_workspace(&workspace_id)
+            && !self.consume_dirty_confirm(&DirtyConfirmKind::SwitchWorkspace(workspace_id.clone()))
+        {
+            self.arm_dirty_confirm(DirtyConfirmKind::SwitchWorkspace(workspace_id));
+            self.set_toast(
+                crate::i18n::text(self.lang, Key::StatusUnsavedSwitchConfirm),
+                false,
+            );
+            return false;
+        }
+        self.selected_workspace = Some(workspace_id);
+        self.refresh_inspector_root();
+        true
+    }
+
     pub fn select_session(&mut self, session_id: String) {
+        self.select_session_inner(session_id, true);
+    }
+
+    fn select_session_inner(&mut self, session_id: String, allow_inspector_replace: bool) {
         self.history_preview = None;
         if let Some(session) = self
             .overview
@@ -501,10 +611,12 @@ impl AppState {
             self.selected_workspace = Some(ws.clone());
             self.last_session_parent = parent;
             self.last_session_workspace = Some(ws);
-            if self.is_remote_peer || self.session_peer_id(&sid).is_some() {
-                self.inspector.load_remote_session(sid, cwd);
-            } else {
-                self.inspector.load_root(cwd);
+            if allow_inspector_replace || !self.inspector.editor_dirty() {
+                if self.is_remote_peer || self.session_peer_id(&sid).is_some() {
+                    self.inspector.load_remote_session(sid, cwd);
+                } else {
+                    self.inspector.load_root(cwd);
+                }
             }
         }
         self.active_session_id = Some(session_id);
@@ -512,10 +624,18 @@ impl AppState {
         self.approval_selected = 0;
         self.cancel_armed_until = None;
         self.compact_pane = CompactPane::Session;
+        self.apply_active_initial_draft();
     }
 
     /// Update inspector root from active session or selected workspace.
     pub fn refresh_inspector_root(&mut self) {
+        self.refresh_inspector_root_inner(true);
+    }
+
+    fn refresh_inspector_root_inner(&mut self, allow_dirty_replace: bool) {
+        if !allow_dirty_replace && self.inspector.editor_dirty() {
+            return;
+        }
         if self.is_remote_peer {
             if let Some(session) = self.active_session() {
                 let sid = session.session_id.clone();
@@ -539,14 +659,14 @@ impl AppState {
         if let Some(ws_id) = self.selected_workspace.as_deref()
             && let Some(ws) = self.overview.workspaces.iter().find(|w| w.id == ws_id)
         {
-            if self.federation.remote_only_workspaces.contains_key(ws_id) {
+            if self.federation.remote_only_peer(ws.role, &ws.id).is_some() {
                 self.inspector.clear_remote_session();
             } else {
                 let path = ws.path.clone();
                 self.inspector.load_root(path);
             }
         } else if let Some(ws) = self.overview.workspaces.first() {
-            if self.federation.remote_only_workspaces.contains_key(&ws.id) {
+            if self.federation.remote_only_peer(ws.role, &ws.id).is_some() {
                 self.inspector.clear_remote_session();
             } else {
                 let path = ws.path.clone();
@@ -556,6 +676,7 @@ impl AppState {
     }
 
     /// Apply a new `HostOverview` snapshot and perform 3-level focus fallback on clean exit.
+    /// Passive overview updates never clear or overwrite a dirty right-column editor buffer.
     pub fn apply_overview(&mut self, overview: HostOverview) {
         let prev_active = self.active_session_id.clone();
         let prev_parent = self.last_session_parent.clone();
@@ -586,7 +707,7 @@ impl AppState {
         if let Some(hint) = self.initial_session_hint.take()
             && self.overview.sessions.iter().any(|s| s.session_id == hint)
         {
-            self.select_session(hint);
+            self.select_session_inner(hint, false);
             return;
         }
 
@@ -600,8 +721,6 @@ impl AppState {
                 self.last_session_parent = current.parent_session_id.clone();
                 self.last_session_workspace = Some(current.workspace.clone());
             } else if self.history_preview.is_none() {
-                // Three-level fallback when focused session exited cleanly and left overview:
-                // 1) surviving parent -> 2) surviving sibling in same workspace -> 3) welcome empty state
                 let parent_candidate = prev_parent.filter(|pid| {
                     self.overview
                         .sessions
@@ -616,7 +735,7 @@ impl AppState {
                         .map(|s| s.session_id.clone())
                 });
                 if let Some(next_id) = parent_candidate.or(sibling_candidate) {
-                    self.select_session(next_id);
+                    self.select_session_inner(next_id, false);
                 } else {
                     self.active_session_id = None;
                     self.last_session_parent = None;
@@ -642,10 +761,10 @@ impl AppState {
                 })
                 .map(|s| s.session_id.clone())
         {
-            self.select_session(first);
+            self.select_session_inner(first, false);
         }
 
-        self.refresh_inspector_root();
+        self.refresh_inspector_root_inner(false);
     }
 }
 

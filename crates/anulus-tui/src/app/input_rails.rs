@@ -208,16 +208,16 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
                 clamp_sidebar_selection(state);
             }
             SidebarItem::Workspace { id } => {
-                state.selected_workspace = Some(id);
-                state.refresh_inspector_root();
+                state.select_workspace_guarded(id);
             }
             SidebarItem::Session {
                 session_id,
                 exited: false,
                 ..
             } => {
-                state.select_session(session_id);
-                state.focus = Focus::Composer;
+                if state.select_session_guarded(session_id) {
+                    state.focus = Focus::Composer;
+                }
             }
             SidebarItem::Session {
                 session_id,
@@ -281,8 +281,7 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
                     .sessions
                     .iter()
                     .any(|session| session.session_id == *parent_id);
-                if parent_exists {
-                    state.select_session(parent_id.clone());
+                if parent_exists && state.select_session_guarded(parent_id.clone()) {
                     state.focus = Focus::Composer;
                 }
             }

@@ -164,6 +164,7 @@ pub(super) fn render_host_sync_federation(
     state: &AppState,
     area: Rect,
     mut y: u16,
+    selected_client: Option<usize>,
     buf: &mut Buffer,
     hits: &mut HitMap,
 ) -> u16 {
@@ -298,9 +299,21 @@ pub(super) fn render_host_sync_federation(
             );
             y += 1;
         } else {
-            for client in state.paired_clients.iter().take(4) {
+            let start = selected_client
+                .filter(|&sel| sel >= 4)
+                .map_or(0, |sel| sel + 1 - 4);
+            for (idx, client) in state.paired_clients.iter().enumerate().skip(start).take(4) {
                 if y >= area.bottom() {
                     break;
+                }
+                let is_selected = selected_client == Some(idx);
+                let bg = if is_selected {
+                    theme.row_active
+                } else {
+                    theme.mantle
+                };
+                if is_selected {
+                    fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
                 }
                 let tag = text(
                     state.lang,
@@ -316,7 +329,8 @@ pub(super) fn render_host_sync_federation(
                 } else {
                     layout::display_width(rev_btn) as u16 + 1
                 };
-                let line = format!("  {} · {} · {tag}", client.label, client.client_id);
+                let prefix = if is_selected { "› " } else { "  " };
+                let line = format!("{prefix}{} · {} · {tag}", client.label, client.client_id);
                 put_text(
                     buf,
                     area.left(),
@@ -326,10 +340,12 @@ pub(super) fn render_host_sync_federation(
                     Style::default()
                         .fg(if client.revoked {
                             theme.muted
+                        } else if is_selected {
+                            theme.fg
                         } else {
                             theme.fg_secondary
                         })
-                        .bg(theme.mantle),
+                        .bg(bg),
                 );
                 if !client.revoked {
                     let rx = max_x.saturating_sub(rw);
@@ -339,7 +355,7 @@ pub(super) fn render_host_sync_federation(
                         y,
                         max_x,
                         rev_btn,
-                        Style::default().fg(theme.err).bg(theme.mantle),
+                        Style::default().fg(theme.err).bg(bg),
                     );
                     hits.push(
                         Rect::new(rx, y, rend.saturating_sub(rx), 1),

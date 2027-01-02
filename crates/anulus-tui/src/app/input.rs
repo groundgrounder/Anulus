@@ -78,7 +78,7 @@ fn cycle_focus(state: &mut AppState, forward: bool) {
     apply_focus(state, next);
 }
 
-fn close_overlay_layer(state: &mut AppState) {
+pub(super) fn close_overlay_layer(state: &mut AppState) {
     if matches!(
         &state.overlay,
         Some(OverlayState::Settings(s)) if s.custom_theme_editor.is_some()
@@ -290,7 +290,7 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
             state.set_toast(text(state.lang, Key::StatusRemoteReadOnly), false);
             return true;
         }
-        if state.inspector.mode == PreviewMode::Source {
+        if state.inspector.mode == PreviewMode::Source || state.inspector.editor_dirty() {
             return input_modes::save_inspector_file(state);
         }
     }
@@ -704,7 +704,7 @@ pub fn handle_mouse(
         MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
             let Some(action) = hits.hit_test(mouse.column, mouse.row).cloned() else {
                 if state.overlay.is_some() {
-                    state.overlay = None;
+                    close_overlay_layer(state);
                     return true;
                 }
                 return false;

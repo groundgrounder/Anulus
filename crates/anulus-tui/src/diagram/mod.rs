@@ -130,6 +130,7 @@ impl DiagramCache {
         if theme.is_ansi {
             return None;
         }
+        let max_cols = max_cols.clamp(16, kitty::MAX_PLACEHOLDER_INDEX);
         let base_rgb = theme_base_rgb(theme);
         let key = compute_cache_key(source, max_cols, cell_px, theme.is_dark, base_rgb);
         let mut inner = self.inner.lock().unwrap();
@@ -150,7 +151,6 @@ impl DiagramCache {
             }
         }
         let renderer = inner.renderer.as_mut()?;
-        let max_cols = max_cols.max(16);
         let logical_width = f64::from(max_cols) * f64::from(cell_px.0.max(1));
         let rendered = renderer.render_png(source, logical_width, theme.is_dark, base_rgb)?;
         let cols = ((rendered.logical_width / f64::from(cell_px.0.max(1))).ceil() as u16)

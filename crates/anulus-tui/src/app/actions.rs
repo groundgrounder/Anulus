@@ -617,24 +617,51 @@ pub fn open_new_session_picker(sync: &HostSync, state: &mut AppState) {
     });
 }
 
+pub(super) fn resolve_default_profile(host: &anulus_core::AnulusHost) -> String {
+    let profiles = host.configured_profiles();
+    if profiles.contains_key("general") {
+        "general".to_owned()
+    } else {
+        profiles
+            .keys()
+            .next()
+            .cloned()
+            .unwrap_or_else(|| "general".to_owned())
+    }
+}
+
+pub(super) fn resolve_peer_profile(host: &anulus_core::AnulusHost, peer_id: &str) -> String {
+    if let Ok(profiles) = host.peer_configured_profiles(peer_id)
+        && !profiles.is_empty()
+    {
+        if profiles.contains_key("general") {
+            return "general".to_owned();
+        }
+        if let Some(first) = profiles.keys().next() {
+            return first.clone();
+        }
+    }
+    resolve_default_profile(host)
+}
+
 pub fn create_session(
     sync: &mut HostSync,
     state: &mut AppState,
     workspace_id: String,
     engine: String,
 ) {
+    let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
     if !state.is_remote_peer
         && let Some(peer_id) = state
             .federation
-            .remote_only_workspaces
-            .get(&workspace_id)
-            .cloned()
+            .remote_only_peer(role, &workspace_id)
+            .map(str::to_owned)
     {
         create_session_on_peer(sync, state, &peer_id, workspace_id);
         return;
     }
-    let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
-    let mut req = SessionRequest::new(role, workspace_id, "general");
+    let profile = resolve_default_profile(sync.host());
+    let mut req = SessionRequest::new(role, workspace_id, profile);
     req.stack_override.push(StackCandidate {
         engine,
         model: None,
@@ -661,7 +688,8 @@ pub fn create_session_on_peer(
     workspace_id: String,
 ) {
     let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
-    let req = SessionRequest::new(role, workspace_id, "general");
+    let profile = resolve_peer_profile(sync.host(), peer_id);
+    let req = SessionRequest::new(role, workspace_id, profile);
     match sync.host().open_session_on_peer(peer_id, req) {
         Ok(session_id) => {
             state.set_toast(text(state.lang, Key::StatusSessionStarted), false);
@@ -687,7 +715,11 @@ pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_i
     else {
         return;
     };
-    let mut req = SessionRequest::new(session.role, session.workspace, "general");
+    let profile = match anulus_core::parse_peer_session_id(&session_id) {
+        Some((peer_id, _)) => resolve_peer_profile(sync.host(), peer_id),
+        None => resolve_default_profile(sync.host()),
+    };
+    let mut req = SessionRequest::new(session.role, session.workspace, profile);
     req.stack_override.push(StackCandidate {
         engine: session.engine,
         model: session.requested_model,
@@ -727,7 +759,16 @@ pub fn dismiss_exited_session(sync: &mut HostSync, state: &mut AppState, session
 
 pub fn confirm_dispatch(sync: &mut HostSync, state: &mut AppState, job_id: String, allow: bool) {
     match sync.host().confirm_dispatch(&job_id, allow) {
-        Ok(_) => {
+        Ok(value) => {
+            if allow
+                && let Some(session_id) = value
+                    .get("session_id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            {
+                state.initial_session_hint = Some(session_id.to_owned());
+            }
             sync.poll(state);
         }
         Err(error) => state.set_toast(

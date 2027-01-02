@@ -882,7 +882,13 @@ fn local_host_sync_pairs_and_revokes_clients_without_persisting_plaintext_token(
         "Revoke client hit region missing"
     );
 
-    // Revoke via keyboard (`x`) clears active bundle and hides Revoke button on revoked client.
+    // Revoke via keyboard (`x`) arms confirmation first, then second `x` revokes and clears active bundle.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    );
+    assert!(!state.paired_clients[0].revoked);
     input::handle_key(
         &mut sync,
         &mut state,
@@ -974,7 +980,14 @@ fn local_shared_daemon_host_sync_pairs_and_revokes_clients() {
     let clients_raw = fs::read_to_string(env.data_dir.join("daemon/clients.json")).unwrap();
     assert!(!clients_raw.contains(&bundle.token));
     assert!(!format!("{bundle:?}").contains(&bundle.token));
+    assert_eq!(bundle.host_id, "tui-local-node");
 
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE),
+    );
+    assert!(!state.paired_clients[0].revoked);
     input::handle_key(
         &mut sync,
         &mut state,

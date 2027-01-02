@@ -193,7 +193,9 @@ where
             );
             return false;
         }
-        if let Err(error) = sync.host().reload_config(&cfg_path) {
+        if !state.is_remote_peer
+            && let Err(error) = sync.host().reload_config(&cfg_path)
+        {
             state.set_toast(
                 fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
                 false,
@@ -245,9 +247,13 @@ where
                     .map_err(|e| e.to_string())
             })
             .and_then(|_| {
-                sync.host()
-                    .reload_config(&cfg_path)
-                    .map_err(|e| e.to_string())
+                if state.is_remote_peer {
+                    Ok(())
+                } else {
+                    sync.host()
+                        .reload_config(&cfg_path)
+                        .map_err(|e| e.to_string())
+                }
             });
         if let Err(error) = save_res {
             state.lang = prev_lang;
@@ -426,6 +432,10 @@ fn apply_host_change<F>(sync: &HostSync, state: &mut AppState, mutate: F)
 where
     F: FnOnce(&mut HostDaemonConfig),
 {
+    if state.is_remote_peer {
+        state.set_toast(text(state.lang, Key::SettingsRemoteReadOnlyToast), false);
+        return;
+    }
     if !matches!(state.overlay, Some(OverlayState::Settings(_))) {
         return;
     }
@@ -471,6 +481,10 @@ where
 }
 
 pub fn promote_selected_candidate(sync: &HostSync, state: &mut AppState) {
+    if state.is_remote_peer {
+        state.set_toast(text(state.lang, Key::SettingsRemoteReadOnlyToast), false);
+        return;
+    }
     let Some(OverlayState::Settings(s)) = &state.overlay else {
         return;
     };
@@ -597,7 +611,8 @@ pub fn save_custom_theme(sync: &HostSync, state: &mut AppState) {
         set_editor_error(state, error);
         return;
     }
-    if let Some((cfg_path, _, _)) = &config_backup
+    if !state.is_remote_peer
+        && let Some((cfg_path, _, _)) = &config_backup
         && let Err(error) = sync.host().reload_config(cfg_path)
     {
         set_editor_error(state, error.to_string());
@@ -636,6 +651,10 @@ fn set_editor_error(state: &mut AppState, message: String) {
 /// Spawn a non-blocking background thread to probe the selected configured tool.
 /// Probe state is persisted on `AppState` so closing/reopening Settings deduplicates in-flight work.
 pub fn trigger_tool_probe(sync: &HostSync, state: &mut AppState, engine_id: String) {
+    if state.is_remote_peer {
+        state.set_toast(text(state.lang, Key::SettingsRemoteReadOnlyToast), false);
+        return;
+    }
     if matches!(
         state.tool_probes.get(&engine_id),
         Some(ProbeStatus::Probing)
@@ -731,7 +750,9 @@ pub fn reload_after_config_edit(sync: &HostSync, state: &mut AppState) {
             return;
         }
     };
-    if let Err(error) = sync.host().reload_config(&cfg_path) {
+    if !state.is_remote_peer
+        && let Err(error) = sync.host().reload_config(&cfg_path)
+    {
         state.set_toast(
             fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
             false,

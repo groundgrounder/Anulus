@@ -366,48 +366,80 @@ fn handle_settings_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent)
             }
             _ => {}
         },
-        SettingsTab::HostSync => match key.code {
-            KeyCode::Up => {
-                if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                    s.selected = s.selected.saturating_sub(1);
+        SettingsTab::HostSync => {
+            let max_idx = if state.is_remote_peer {
+                2
+            } else {
+                2 + state.paired_clients.len()
+            };
+            match key.code {
+                KeyCode::Up => {
+                    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                        s.selected = s.selected.saturating_sub(1);
+                    }
                 }
-            }
-            KeyCode::Char('k') if plain => {
-                if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                    s.selected = s.selected.saturating_sub(1);
+                KeyCode::Char('k') if plain => {
+                    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                        s.selected = s.selected.saturating_sub(1);
+                    }
                 }
-            }
-            KeyCode::Down => {
-                if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                    s.selected = (s.selected + 1).min(2);
+                KeyCode::Down => {
+                    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                        s.selected = (s.selected + 1).min(max_idx);
+                    }
                 }
-            }
-            KeyCode::Char('j') if plain => {
-                if let Some(OverlayState::Settings(s)) = &mut state.overlay {
-                    s.selected = (s.selected + 1).min(2);
+                KeyCode::Char('j') if plain => {
+                    if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                        s.selected = (s.selected + 1).min(max_idx);
+                    }
                 }
-            }
-            KeyCode::Left => adjust_host_row(sync, state, false),
-            KeyCode::Char('h') if plain => adjust_host_row(sync, state, false),
-            KeyCode::Right | KeyCode::Enter => adjust_host_row(sync, state, true),
-            KeyCode::Char('l') | KeyCode::Char(' ') if plain => {
-                adjust_host_row(sync, state, true);
-            }
-            KeyCode::Char('p' | 'P') if plain && !state.is_remote_peer => {
-                pair_new_client(state);
-            }
-            KeyCode::Char('x' | 'd') if plain && !state.is_remote_peer => {
-                let target = state
-                    .paired_clients
-                    .iter()
-                    .find(|c| !c.revoked)
-                    .map(|c| c.client_id.clone());
-                if let Some(client_id) = target {
-                    revoke_client(state, client_id);
+                KeyCode::Left => adjust_host_row(sync, state, false),
+                KeyCode::Char('h') if plain => adjust_host_row(sync, state, false),
+                KeyCode::Right | KeyCode::Enter => {
+                    let sel = settings_selected(state);
+                    if sel >= 3 && !state.is_remote_peer {
+                        if key.code == KeyCode::Enter
+                            && let Some(client) = state.paired_clients.get(sel - 3)
+                            && !client.revoked
+                        {
+                            request_revoke_client(state, client.client_id.clone());
+                        }
+                    } else {
+                        adjust_host_row(sync, state, true);
+                    }
                 }
+                KeyCode::Char('l') | KeyCode::Char(' ') if plain => {
+                    adjust_host_row(sync, state, true);
+                }
+                KeyCode::Char('p' | 'P') if plain && !state.is_remote_peer => {
+                    pair_new_client(state);
+                }
+                KeyCode::Char('x' | 'd') if plain && !state.is_remote_peer => {
+                    let sel = settings_selected(state);
+                    let target = if let Some(client_idx) = sel.checked_sub(3) {
+                        state
+                            .paired_clients
+                            .get(client_idx)
+                            .filter(|c| !c.revoked)
+                            .map(|c| (client_idx, c.client_id.clone()))
+                    } else {
+                        state
+                            .paired_clients
+                            .iter()
+                            .enumerate()
+                            .find(|(_, c)| !c.revoked)
+                            .map(|(idx, c)| (idx, c.client_id.clone()))
+                    };
+                    if let Some((client_idx, client_id)) = target {
+                        if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                            s.selected = 3 + client_idx;
+                        }
+                        request_revoke_client(state, client_id);
+                    }
+                }
+                _ => {}
             }
-            _ => {}
-        },
+        }
         SettingsTab::Tools => {
             let count = match &state.overlay {
                 Some(OverlayState::Settings(s)) => s.tools.len(),
@@ -670,8 +702,22 @@ pub(super) fn resolve_settings_data_dir(state: &AppState) -> Option<std::path::P
     })
 }
 
+fn fallback_host_id() -> String {
+    if let Ok(output) = std::process::Command::new("hostname").output()
+        && output.status.success()
+    {
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "local".to_owned()
+}
+
 pub fn pair_new_client(state: &mut AppState) {
     if state.is_remote_peer {
+        state.set_toast(text(state.lang, Key::SettingsRemoteReadOnlyToast), false);
         return;
     }
     let (Some(cfg_path), Some(data_dir)) =
@@ -687,7 +733,9 @@ pub fn pair_new_client(state: &mut AppState) {
             return;
         }
     };
-    match anulus_core::daemon::pair_client(&cfg_path, &cfg, &data_dir, "local", "tui-client") {
+    let fallback = fallback_host_id();
+    let host_id = cfg.effective_host_id(&fallback);
+    match anulus_core::daemon::pair_client(&cfg_path, &cfg, &data_dir, host_id, "tui-client") {
         Ok(bundle) => {
             state.last_pairing = Some(bundle);
             state.paired_clients =
@@ -699,6 +747,20 @@ pub fn pair_new_client(state: &mut AppState) {
             false,
         ),
     }
+}
+
+pub fn request_revoke_client(state: &mut AppState, client_id: String) {
+    if state.is_remote_peer {
+        state.set_toast(text(state.lang, Key::SettingsRemoteReadOnlyToast), false);
+        return;
+    }
+    let kind = super::state::DirtyConfirmKind::RevokeClient(client_id.clone());
+    if !state.consume_dirty_confirm(&kind) {
+        state.arm_dirty_confirm(kind);
+        state.set_toast(text(state.lang, Key::SettingsRevokeConfirmToast), false);
+        return;
+    }
+    revoke_client(state, client_id);
 }
 
 pub fn revoke_client(state: &mut AppState, client_id: String) {
@@ -719,6 +781,10 @@ pub fn revoke_client(state: &mut AppState, client_id: String) {
             }
             state.paired_clients =
                 anulus_core::daemon::list_paired_clients(&data_dir).unwrap_or_default();
+            if let Some(OverlayState::Settings(s)) = &mut state.overlay {
+                let max_idx = 2 + state.paired_clients.len();
+                s.selected = s.selected.min(max_idx);
+            }
             state.set_toast(text(state.lang, Key::SettingsClientRevokedToast), false);
         }
         Ok(false) => {}

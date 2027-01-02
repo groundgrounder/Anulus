@@ -39,9 +39,19 @@ pub fn online_peers_for_workspace(state: &AppState, workspace_id: &str) -> Vec<S
     if state.is_remote_peer {
         return Vec::new();
     }
-    let Some(peers) = state.federation.workspace_online_peers.get(workspace_id) else {
-        return Vec::new();
+    let role = super::state::workspace_role_for(&state.overview, workspace_id);
+    let peers = match role {
+        Some(role) => state.federation.online_peers_for(role, workspace_id),
+        None => state
+            .federation
+            .workspace_online_peers
+            .get(workspace_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
     };
+    if peers.is_empty() {
+        return Vec::new();
+    }
     peers
         .iter()
         .filter(|peer_id| {
@@ -88,7 +98,10 @@ pub fn sidebar_remote_only_target(state: &AppState) -> Option<(String, String)> 
         return None;
     }
     let ws_id = sidebar_target_workspace(state)?;
-    let peer_id = state.federation.remote_only_workspaces.get(&ws_id)?.clone();
+    let peer_id = match super::state::workspace_role_for(&state.overview, &ws_id) {
+        Some(role) => state.federation.remote_only_peer(role, &ws_id)?.to_owned(),
+        None => state.federation.remote_only_workspaces.get(&ws_id)?.clone(),
+    };
     Some((ws_id, peer_id))
 }
 

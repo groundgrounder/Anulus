@@ -407,7 +407,8 @@ fn render_host_sync(
             HitAction::SettingsStepIdleTimeout(true),
         ),
     ];
-    let sel = cfg.selected.min(rows.len() - 1);
+    let selected_host = (cfg.selected < rows.len()).then_some(cfg.selected);
+    let selected_client = cfg.selected.checked_sub(rows.len());
     for (idx, (label, val, action)) in rows.into_iter().enumerate() {
         if y >= area.bottom() {
             break;
@@ -417,7 +418,7 @@ fn render_host_sync(
             SettingRow {
                 area,
                 y,
-                selected: sel == idx,
+                selected: selected_host == Some(idx),
                 label,
                 value: val,
                 action,
@@ -427,11 +428,11 @@ fn render_host_sync(
         );
         y += 1;
     }
-    y = super::render_host_sync_federation(state, area, y, buf, hits);
+    y = super::render_host_sync_federation(state, area, y, selected_client, buf, hits);
     let note_y = area.bottom().saturating_sub(1);
     if note_y >= y && note_y < area.bottom() {
         let hint = if state.is_remote_peer {
-            Key::SettingsSavedRestartHint
+            Key::SettingsRemoteReadOnlyToast
         } else {
             Key::SettingsHostSyncHint
         };
@@ -550,7 +551,8 @@ fn render_tools(
             ),
         };
         let left = format!("{mark}{} ({origin})  {status_str}", tool.id);
-        let btn_w = if tool.configured {
+        let can_probe = tool.configured && !state.is_remote_peer;
+        let btn_w = if can_probe {
             display_width(text(state.lang, Key::SettingsProbeBtn)) as u16 + 2
         } else {
             0
@@ -563,7 +565,7 @@ fn render_tools(
             &truncate_width(&left, area.width.saturating_sub(btn_w) as usize),
             Style::default().fg(status_color).bg(bg),
         );
-        if tool.configured {
+        if can_probe {
             let btn = text(state.lang, Key::SettingsProbeBtn);
             let bx = area.right().saturating_sub(btn_w);
             let end = put_text(
@@ -718,7 +720,8 @@ fn render_routing(
                 };
                 fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
                 let btn = text(state.lang, Key::SettingsPromoteBtn);
-                let bw = if *c_idx > 0 {
+                let can_promote = *c_idx > 0 && !state.is_remote_peer;
+                let bw = if can_promote {
                     display_width(btn) as u16 + 1
                 } else {
                     0
@@ -744,7 +747,7 @@ fn render_routing(
                         candidate_idx: *c_idx,
                     },
                 );
-                if *c_idx > 0 {
+                if can_promote {
                     let bx = area.right().saturating_sub(bw);
                     let end = put_text(
                         buf,

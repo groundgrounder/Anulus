@@ -161,7 +161,9 @@ pub fn activate_quick_jump(sync: &mut HostSync, state: &mut AppState) {
             QuickJumpCommand::NewSession => actions::open_new_session_picker(sync, state),
             QuickJumpCommand::Detach => actions::request_quit(state),
         },
-        QuickJumpTarget::Session(id) => state.select_session(id),
+        QuickJumpTarget::Session(id) => {
+            state.select_session_guarded(id);
+        }
         QuickJumpTarget::History(entry) => activate_history_entry(sync, state, &entry),
         QuickJumpTarget::File(path) => settings_actions::open_inspector_path(state, path, None),
     }
@@ -286,7 +288,11 @@ pub fn activate_history_entry(
 ) {
     match entry.role {
         Role::L1 | Role::L2Interactive => {
-            let mut req = SessionRequest::new(entry.role, entry.workspace.clone(), "general");
+            let profile = match anulus_core::parse_peer_session_id(&entry.session_id) {
+                Some((peer_id, _)) => actions::resolve_peer_profile(sync.host(), peer_id),
+                None => actions::resolve_default_profile(sync.host()),
+            };
+            let mut req = SessionRequest::new(entry.role, entry.workspace.clone(), profile);
             req.stack_override.push(StackCandidate {
                 engine: entry.engine.clone(),
                 model: entry.model.clone(),

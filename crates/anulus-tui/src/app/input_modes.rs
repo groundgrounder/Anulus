@@ -22,8 +22,11 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 pub use input_settings::handle_overlay_key;
 
-pub fn save_inspector_file_outcome(state: &mut AppState) -> Option<SaveOutcome> {
-    let outcome = state.inspector.save_editor(false)?;
+pub fn save_inspector_file_outcome_with_force(
+    state: &mut AppState,
+    force: bool,
+) -> Option<SaveOutcome> {
+    let outcome = state.inspector.save_editor(force)?;
     match &outcome {
         SaveOutcome::Saved => {
             state.dirty_confirm = None;
@@ -37,6 +40,10 @@ pub fn save_inspector_file_outcome(state: &mut AppState) -> Option<SaveOutcome> 
         }
     }
     Some(outcome)
+}
+
+pub fn save_inspector_file_outcome(state: &mut AppState) -> Option<SaveOutcome> {
+    save_inspector_file_outcome_with_force(state, false)
 }
 
 pub fn save_inspector_file(state: &mut AppState) -> bool {
@@ -262,8 +269,9 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
         }
         HitAction::OpenNewSession => actions::open_new_session_picker(sync, state),
         HitAction::SelectSession(id) => {
-            state.select_session(id);
-            state.focus = Focus::Composer;
+            if state.select_session_guarded(id) {
+                state.focus = Focus::Composer;
+            }
         }
         HitAction::RetryExited(id) => actions::retry_exited_session(sync, state, id),
         HitAction::DismissExited(id) => actions::dismiss_exited_session(sync, state, id),
@@ -381,8 +389,7 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
             settings_actions::open_settings(sync, state, SettingsTab::Appearance);
         }
         HitAction::CloseOverlay => {
-            state.last_pairing = None;
-            state.overlay = None;
+            super::input::close_overlay_layer(state);
         }
         HitAction::QuickJumpPick(idx) => {
             if let Some(OverlayState::QuickJump(qj)) = &mut state.overlay {
@@ -437,7 +444,7 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
             input_settings::pair_new_client(state);
         }
         HitAction::SettingsRevokeClient(client_id) => {
-            input_settings::revoke_client(state, client_id);
+            input_settings::request_revoke_client(state, client_id);
         }
         HitAction::SettingsProbeTool(engine_id) => {
             settings_actions::trigger_tool_probe(sync, state, engine_id);
@@ -467,11 +474,9 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
         HitAction::FocusFiles => state.focus = Focus::Files,
         HitAction::Noop => {}
         HitAction::SelectWorkspace(ws_id) => {
-            state.selected_workspace = Some(ws_id);
-            if state.left_tab == LeftTab::History {
+            if state.select_workspace_guarded(ws_id) && state.left_tab == LeftTab::History {
                 sync.refresh_history(state);
             }
-            state.refresh_inspector_root();
         }
     }
 }
