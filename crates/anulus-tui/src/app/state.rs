@@ -4,6 +4,7 @@ pub use super::{
     composer_state::{ComposerState, PastedBlock, next_char_boundary, prev_char_boundary},
     editor_state::{SaveOutcome, SourceEditorState},
     external_editor::PendingEditorLaunch,
+    federation_state::{RemotePeerPicker, resolve_session_peer_id},
     inspector_state::{InspectorState, InspectorTab, PreviewMode, SourceModeToggleError, TreeRow},
     overlays::{
         CustomThemeEditor, OverlayState, ProbeStatus, QuickJumpCommand, QuickJumpItem,
@@ -24,8 +25,8 @@ use crate::{
     theme::Theme,
 };
 use anulus_core::{
-    HostOverview, ProtocolPermissionMode, Role, SessionHistoryEntry, TuiGraphicsProtocol,
-    TuiKeymapMode,
+    FederationOverview, HostOverview, ProtocolPermissionMode, Role, SessionHistoryEntry,
+    TuiGraphicsProtocol, TuiKeymapMode,
     agent::{PermissionMode, SessionState},
 };
 use std::{
@@ -208,6 +209,7 @@ pub struct AppState {
     pub is_remote_host: bool,
     pub is_remote_peer: bool,
     pub remote_peer_id: Option<String>,
+    pub federation: FederationOverview,
     pub configured_peers: Vec<(String, String, String)>,
     pub paired_clients: Vec<anulus_core::daemon::PairedClientInfo>,
     pub last_pairing: Option<anulus_core::daemon::PairingBundle>,
@@ -236,6 +238,7 @@ pub struct AppState {
     pub viewport_rows: u16,
     pub composer: ComposerState,
     pub picker: Option<PickerState>,
+    pub remote_peer_picker: Option<RemotePeerPicker>,
     pub overlay: Option<OverlayState>,
     pub inspector: InspectorState,
     pub toast: Option<(String, Option<Instant>)>,
@@ -283,6 +286,7 @@ impl AppState {
             is_remote_host,
             is_remote_peer: false,
             remote_peer_id: None,
+            federation: FederationOverview::default(),
             configured_peers: Vec::new(),
             paired_clients: Vec::new(),
             last_pairing: None,
@@ -320,6 +324,7 @@ impl AppState {
             viewport_rows: 36,
             composer: ComposerState::default(),
             picker: None,
+            remote_peer_picker: None,
             overlay: None,
             inspector: InspectorState::default(),
             toast: None,
@@ -471,6 +476,16 @@ impl AppState {
             })
     }
 
+    /// Resolve the owning peer ID for `session_id`, returning `None` for local sessions.
+    pub fn session_peer_id<'a>(&'a self, session_id: &'a str) -> Option<&'a str> {
+        resolve_session_peer_id(
+            self.is_remote_peer,
+            self.remote_peer_id.as_deref(),
+            &self.federation,
+            session_id,
+        )
+    }
+
     pub fn select_session(&mut self, session_id: String) {
         self.history_preview = None;
         if let Some(session) = self
@@ -479,14 +494,17 @@ impl AppState {
             .iter()
             .find(|s| s.session_id == session_id)
         {
-            self.selected_workspace = Some(session.workspace.clone());
-            self.last_session_parent = session.parent_session_id.clone();
-            self.last_session_workspace = Some(session.workspace.clone());
-            if self.inspector.is_remote() {
-                self.inspector
-                    .load_remote_session(session.session_id.clone(), session.cwd.clone());
+            let sid = session.session_id.clone();
+            let cwd = session.cwd.clone();
+            let ws = session.workspace.clone();
+            let parent = session.parent_session_id.clone();
+            self.selected_workspace = Some(ws.clone());
+            self.last_session_parent = parent;
+            self.last_session_workspace = Some(ws);
+            if self.is_remote_peer || self.session_peer_id(&sid).is_some() {
+                self.inspector.load_remote_session(sid, cwd);
             } else {
-                self.inspector.load_root(session.cwd.clone());
+                self.inspector.load_root(cwd);
             }
         }
         self.active_session_id = Some(session_id);
@@ -498,7 +516,7 @@ impl AppState {
 
     /// Update inspector root from active session or selected workspace.
     pub fn refresh_inspector_root(&mut self) {
-        if self.inspector.is_remote() {
+        if self.is_remote_peer {
             if let Some(session) = self.active_session() {
                 let sid = session.session_id.clone();
                 let cwd = session.cwd.clone();
@@ -509,18 +527,31 @@ impl AppState {
             return;
         }
         if let Some(session) = self.active_session() {
+            let sid = session.session_id.clone();
             let cwd = session.cwd.clone();
-            self.inspector.load_root(cwd);
+            if self.session_peer_id(&sid).is_some() {
+                self.inspector.load_remote_session(sid, cwd);
+            } else {
+                self.inspector.load_root(cwd);
+            }
             return;
         }
         if let Some(ws_id) = self.selected_workspace.as_deref()
             && let Some(ws) = self.overview.workspaces.iter().find(|w| w.id == ws_id)
         {
-            let path = ws.path.clone();
-            self.inspector.load_root(path);
+            if self.federation.remote_only_workspaces.contains_key(ws_id) {
+                self.inspector.clear_remote_session();
+            } else {
+                let path = ws.path.clone();
+                self.inspector.load_root(path);
+            }
         } else if let Some(ws) = self.overview.workspaces.first() {
-            let path = ws.path.clone();
-            self.inspector.load_root(path);
+            if self.federation.remote_only_workspaces.contains_key(&ws.id) {
+                self.inspector.clear_remote_session();
+            } else {
+                let path = ws.path.clone();
+                self.inspector.load_root(path);
+            }
         }
     }
 

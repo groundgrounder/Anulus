@@ -223,8 +223,12 @@ fn render_header(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut HitM
 
     let meta_budget = max_x.saturating_sub(cx).saturating_sub(right_reserve) as usize;
     let model = session.model.as_deref().unwrap_or(&session.engine);
+    let peer_seg = state
+        .session_peer_id(&session.session_id)
+        .map(|peer| format!(" · @{peer}"))
+        .unwrap_or_default();
     let headline = format!(
-        "{title}  {} · {} · {model}",
+        "{title}  {}{peer_seg} · {} · {model}",
         role_badge(session.role),
         text(state.lang, session_state_key(session)),
     );

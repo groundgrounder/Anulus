@@ -163,9 +163,19 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
             return true;
         }
         KeyCode::Char('n') => {
-            actions::open_new_session_picker(sync, state);
-            state.focus = Focus::Composer;
-            state.compact_pane = CompactPane::Session;
+            if let Some((ws_id, peer_id)) =
+                super::federation_state::sidebar_remote_only_target(state)
+            {
+                actions::create_session_on_peer(sync, state, &peer_id, ws_id);
+            } else {
+                actions::open_new_session_picker(sync, state);
+                state.focus = Focus::Composer;
+                state.compact_pane = CompactPane::Session;
+            }
+            return true;
+        }
+        KeyCode::Char('N') => {
+            super::federation_state::open_remote_new_session(sync, state);
             return true;
         }
         _ => {}

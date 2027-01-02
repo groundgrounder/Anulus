@@ -99,6 +99,8 @@ fn handle_ctrl_c(sync: &mut HostSync, state: &mut AppState) -> bool {
         state.vim.search_input = None;
     } else if state.picker.is_some() {
         state.picker = None;
+    } else if state.remote_peer_picker.is_some() {
+        state.remote_peer_picker = None;
     } else if state.has_read_only_preview() {
         state.history_preview = None;
     } else if is_turn_running(state) {
@@ -240,18 +242,22 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
 
     // Global overlay shortcuts.
     if ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('P')) {
+        state.remote_peer_picker = None;
         settings_actions::open_quick_jump(sync, state);
         return true;
     }
     if (ctrl && key.code == KeyCode::Char(',')) || key.code == KeyCode::F(3) {
+        state.remote_peer_picker = None;
         settings_actions::open_settings(sync, state, SettingsTab::Appearance);
         return true;
     }
     if key.code == KeyCode::F(2) {
+        state.remote_peer_picker = None;
         settings_actions::open_stats(sync, state);
         return true;
     }
     if ctrl && matches!(key.code, KeyCode::Char('o' | 'O' | 'm' | 'M')) {
+        state.remote_peer_picker = None;
         actions::open_model_picker(state);
         return true;
     }
@@ -393,6 +399,9 @@ pub fn handle_key(sync: &mut HostSync, state: &mut AppState, key: KeyEvent) -> b
     // Layer 2b: active upward inline picker intercepts navigation keys.
     if state.picker.is_some() {
         return input_prompts::handle_picker_key(sync, state, key);
+    }
+    if state.remote_peer_picker.is_some() {
+        return super::federation_state::handle_remote_peer_picker_key(sync, state, key);
     }
 
     // Global F6 pane cycle when no overlay/picker/prompt is open.

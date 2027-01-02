@@ -5,7 +5,7 @@ use super::{
         Breakpoint, HitAction, HitMap, display_width, fill_rect, put_rule, put_text,
         slice_from_display_col, truncate_width,
     },
-    picker::{picker_item_count, render_picker},
+    picker::{picker_item_count, render_picker, render_remote_peer_picker},
     sidebar::{session_state_color, session_state_key},
 };
 use crate::{
@@ -40,6 +40,9 @@ pub fn composer_height(state: &AppState, max_height: u16) -> u16 {
     }
     if let Some(picker) = &state.picker {
         let count = picker_item_count(picker).clamp(1, 8);
+        rows = rows.saturating_add(1 + count as u16);
+    } else if let Some(peer_picker) = &state.remote_peer_picker {
+        let count = peer_picker.peers.len().clamp(1, 8);
         rows = rows.saturating_add(1 + count as u16);
     }
     let text_lines = state.composer.text.split('\n').count().clamp(1, 5) as u16;
@@ -178,6 +181,18 @@ pub fn render_composer(
         && y < bottom.saturating_sub(2)
     {
         y = render_picker(state, picker, area, y, bottom.saturating_sub(2), buf, hits);
+    } else if let Some(peer_picker) = &state.remote_peer_picker
+        && y < bottom.saturating_sub(2)
+    {
+        y = render_remote_peer_picker(
+            state,
+            peer_picker,
+            area,
+            y,
+            bottom.saturating_sub(2),
+            buf,
+            hits,
+        );
     }
 
     // Folded pasted chips row
@@ -272,6 +287,7 @@ pub fn render_composer(
                 );
                 if state.focus == Focus::Composer
                     && state.picker.is_none()
+                    && state.remote_peer_picker.is_none()
                     && state.overlay.is_none()
                     && state
                         .active_transcript()
@@ -317,6 +333,7 @@ pub fn render_composer(
                 }
                 if state.focus == Focus::Composer
                     && state.picker.is_none()
+                    && state.remote_peer_picker.is_none()
                     && state.overlay.is_none()
                     && state
                         .active_transcript()
@@ -559,13 +576,27 @@ pub fn render_statusline(
             " · ",
             Style::default().fg(theme.rule_strong).bg(theme.crust),
         );
-        let ws = format!("{} [{}]", session.workspace, role_badge(session.role));
+        let (ws, ws_budget) = if let Some(peer_id) = state.session_peer_id(&session.session_id) {
+            (
+                format!(
+                    "{} [{}] @{peer_id}",
+                    session.workspace,
+                    role_badge(session.role)
+                ),
+                36,
+            )
+        } else {
+            (
+                format!("{} [{}]", session.workspace, role_badge(session.role)),
+                24,
+            )
+        };
         cx = put_text(
             buf,
             cx,
             y,
             max_x,
-            &truncate_width(&ws, 24),
+            &truncate_width(&ws, ws_budget),
             Style::default().fg(theme.muted).bg(theme.crust),
         );
     } else if let Some(preview) = &state.history_preview {

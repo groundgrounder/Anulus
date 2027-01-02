@@ -10,6 +10,7 @@ pub mod prompts;
 pub mod settings;
 pub mod settings_editor;
 pub mod sidebar;
+pub mod sidebar_federation;
 pub mod stats;
 pub mod stream;
 
@@ -184,7 +185,49 @@ pub(super) fn render_host_sync_federation(
         );
         y += 1;
     }
-    if state.configured_peers.is_empty() && y < area.bottom() {
+    if !state.is_remote_peer && !state.federation.peers.is_empty() {
+        for peer in state.federation.peers.iter().take(4) {
+            if y >= area.bottom() {
+                break;
+            }
+            let transport = peer_transport_name(peer.transport);
+            let status_tag = text(
+                state.lang,
+                if peer.online {
+                    Key::SettingsPeerOnlineTag
+                } else {
+                    Key::SettingsPeerOfflineTag
+                },
+            );
+            let dot_color = if peer.online { theme.ok } else { theme.warn };
+            let cx = put_text(
+                buf,
+                area.left(),
+                y,
+                max_x,
+                "  ● ",
+                Style::default().fg(dot_color).bg(theme.mantle),
+            );
+            let row = format!(
+                "@{} · {transport} · {} · {status_tag}",
+                peer.peer_id, peer.target
+            );
+            let text_fg = if peer.online {
+                theme.fg_secondary
+            } else {
+                theme.muted
+            };
+            put_text(
+                buf,
+                cx,
+                y,
+                max_x,
+                &layout::truncate_width(&row, max_x.saturating_sub(cx) as usize),
+                Style::default().fg(text_fg).bg(theme.mantle),
+            );
+            y += 1;
+        }
+    } else if state.configured_peers.is_empty() && y < area.bottom() {
         put_text(
             buf,
             area.left(),
@@ -333,4 +376,11 @@ pub(super) fn render_host_sync_federation(
         }
     }
     y
+}
+
+const fn peer_transport_name(transport: anulus_core::PeerTransport) -> &'static str {
+    match transport {
+        anulus_core::PeerTransport::Ssh => "ssh",
+        anulus_core::PeerTransport::Tls => "tls",
+    }
 }

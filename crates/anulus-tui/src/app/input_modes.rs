@@ -348,6 +348,9 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
         HitAction::OpenThoughtPicker => actions::open_thought_picker(state),
         HitAction::OpenPermissionPicker => actions::open_permission_picker(state),
         HitAction::PickItem(index) => input_prompts::apply_picker_choice(sync, state, index),
+        HitAction::PickRemotePeer(index) => {
+            super::federation_state::apply_remote_peer_choice(sync, state, index);
+        }
         HitAction::SelectInspectorTab(tab) => {
             state.inspector.tab = tab;
             state.focus = Focus::Files;

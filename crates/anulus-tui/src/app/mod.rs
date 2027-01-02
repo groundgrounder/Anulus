@@ -5,6 +5,7 @@ mod actions_history;
 mod composer_state;
 pub mod editor_state;
 pub mod external_editor;
+pub mod federation_state;
 pub mod input;
 mod input_modes;
 pub mod input_prompts;
@@ -119,6 +120,9 @@ fn build_initial_state(
         .peer_id
         .clone()
         .or_else(|| host.remote_peer_id().map(str::to_owned));
+    if !app_state.is_remote_peer {
+        app_state.federation = host.federation_overview().unwrap_or_default();
+    }
     app_state.dump_frame_mode = dump_frame_mode;
     app_state.effective_protocol = resolve_protocol(options.proto, mode, dump_frame_mode);
     app_state.cell_px = if dump_frame_mode {
@@ -297,6 +301,8 @@ pub fn dump_frame(
     let mut app_state = build_initial_state(options, &host, mode, true);
     if host.is_remote_peer() {
         app_state.inspector.configure_remote_host(host.clone());
+    } else {
+        app_state.inspector.configure_federated_host(host.clone());
     }
     let mut host_sync = sync::HostSync::new(host, None);
     host_sync.bootstrap(&mut app_state);
@@ -359,6 +365,8 @@ pub fn run_interactive(host: Arc<AnulusHost>, options: &TuiLaunchOptions) -> io:
     let mut app_state = build_initial_state(options, &host, mode, false);
     if host.is_remote_peer() {
         app_state.inspector.configure_remote_host(host.clone());
+    } else {
+        app_state.inspector.configure_federated_host(host.clone());
     }
     app_state.probe_tx = Some(probe_tx);
     let mut host_sync = sync::HostSync::new(host, Some(wake));

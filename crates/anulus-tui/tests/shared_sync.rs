@@ -988,3 +988,496 @@ fn local_shared_daemon_host_sync_pairs_and_revokes_clients() {
         handle.join().unwrap();
     }
 }
+
+#[test]
+fn unified_tree_federation_loopback_tls_mixing_remote_new_dynamic_inspector_and_offline_notice() {
+    use anulus_core::daemon::pair_client;
+    use anulus_tui::app::{
+        input_rails::{SidebarItem, sidebar_items},
+        overlays::SettingsTab,
+        settings_actions,
+        state::{Focus, InspectorTab, PreviewMode},
+    };
+
+    // Host B: remote peer with TLS 1.3 enabled, shared `area`/`worker` workspaces, plus remote-only `remote_lab`.
+    let mut host_b = SharedFixture::new();
+    fs::create_dir_all(host_b.home_dir.join("remote_lab")).unwrap();
+    fs::create_dir_all(host_b.home_dir.join("worker/docs")).unwrap();
+    fs::write(
+        host_b.home_dir.join("worker/docs/remote_note.md"),
+        "# Remote Note\nfrom host b\n",
+    )
+    .unwrap();
+    let cfg_b_raw = fs::read_to_string(&host_b.config_path)
+        .unwrap()
+        .replace(
+            "[[level3]]",
+            "[[level2]]\nid = \"remote_lab\"\npath = \"remote_lab\"\n\n[[level3]]",
+        )
+        .replace("[host]\n", "[host]\nid = \"host_b\"\n")
+        + "\n[host.network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n";
+    fs::write(&host_b.config_path, cfg_b_raw).unwrap();
+    host_b.start_daemon();
+
+    let status_b = query_status(&host_b.config_path, &host_b.data_dir).unwrap();
+    let listen_b = status_b.tls_listen_addr.unwrap();
+    let cert_fp_b = status_b.tls_cert_sha256.unwrap();
+    let bundle_b = pair_client(
+        &host_b.config_path,
+        &Config::load(&host_b.config_path, &host_b.home_dir).unwrap(),
+        &host_b.data_dir,
+        "local",
+        "host-a-federation",
+    )
+    .unwrap();
+
+    // Open two native sessions on Host B (`area` and `worker`).
+    let client_b = host_b.attach();
+    let mut req_b_area = SessionRequest::new(Role::L2Interactive, "area", "general");
+    req_b_area.label = Some("Remote Area Work".into());
+    let raw_b_area_sid = client_b.open_session(req_b_area).unwrap();
+    let mut req_b_worker = SessionRequest::new(Role::L3, "worker", "general");
+    req_b_worker.label = Some("Remote Worker Job".into());
+    let raw_b_worker_sid = client_b.open_session(req_b_worker).unwrap();
+    wait_until("Host B sessions ready", || {
+        client_b
+            .session_protocol(&raw_b_area_sid)
+            .is_some_and(|p| p.state == SessionState::Ready)
+            && client_b
+                .session_protocol(&raw_b_worker_sid)
+                .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    // Host A: local host configuring `[peers.host_b]` (no `--peer` thin-client flag).
+    let host_a_env = SharedFixture::new();
+    let local_doc_path = host_a_env.home_dir.join("worker/local_doc.txt");
+    fs::write(&local_doc_path, "original local text\n").unwrap();
+    let token_dir = host_a_env.data_dir.join("daemon/peer-tokens");
+    fs::create_dir_all(&token_dir).unwrap();
+    let token_path = token_dir.join("host_b.token");
+    fs::write(&token_path, &bundle_b.token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let cfg_a_raw = fs::read_to_string(&host_a_env.config_path)
+        .unwrap()
+        .replace("[host]\n", "[host]\nid = \"host_a\"\n")
+        + &format!(
+            r#"
+[host.network]
+enabled = true
+listen = "127.0.0.1:0"
+
+[peers.host_b]
+transport = "tls"
+address = "{listen_b}"
+cert_sha256 = "{cert_fp_b}"
+token_file = "daemon/peer-tokens/host_b.token"
+"#
+        );
+    fs::write(&host_a_env.config_path, cfg_a_raw).unwrap();
+    let cfg_a = Config::load(&host_a_env.config_path, &host_a_env.home_dir).unwrap();
+    let host_a = Arc::new(
+        AnulusHost::new(
+            cfg_a,
+            HostOptions::new(
+                "host_a",
+                PathBuf::from("/usr/bin/true"),
+                host_a_env.skills_dir.clone(),
+            )
+            .with_data_dir(host_a_env.data_dir.clone()),
+        )
+        .unwrap(),
+    );
+    assert!(!host_a.is_remote_peer());
+
+    let mut req_a_area = SessionRequest::new(Role::L2Interactive, "area", "general");
+    req_a_area.label = Some("Local Area Work".into());
+    let local_area_sid = host_a.open_session(req_a_area).unwrap();
+    let mut req_a_worker = SessionRequest::new(Role::L3, "worker", "general");
+    req_a_worker.label = Some("Local Worker Job".into());
+    let local_worker_sid = host_a.open_session(req_a_worker).unwrap();
+    wait_until("Host A local sessions ready", || {
+        host_a
+            .session_protocol(&local_area_sid)
+            .is_some_and(|p| p.state == SessionState::Ready)
+            && host_a
+                .session_protocol(&local_worker_sid)
+                .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    let mut sync = HostSync::new(host_a.clone(), None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        Some("area".into()),
+        None,
+    );
+    state.config_path = Some(host_a_env.config_path.clone());
+    state.home_dir = Some(host_a_env.home_dir.clone());
+    state.data_dir = Some(host_a_env.data_dir.clone());
+    sync.bootstrap(&mut state);
+
+    let expected_b_area = format!("peer:host_b:{raw_b_area_sid}");
+    let expected_b_worker = format!("peer:host_b:{raw_b_worker_sid}");
+    wait_until("Host A federation converges with online Host B", || {
+        sync.poll(&mut state);
+        state
+            .federation
+            .peers
+            .iter()
+            .any(|p| p.peer_id == "host_b" && p.online)
+            && state
+                .overview
+                .sessions
+                .iter()
+                .any(|s| s.session_id == expected_b_area)
+            && state
+                .overview
+                .sessions
+                .iter()
+                .any(|s| s.session_id == expected_b_worker)
+            && state
+                .federation
+                .remote_only_workspaces
+                .get("remote_lab")
+                .map(String::as_str)
+                == Some("host_b")
+    });
+
+    // 1. Unified sidebar renders local session without `@host_b`, remote session with plain `@host_b`,
+    //    remote-only workspace `remote_lab` with `@host_b`, and zero offline footer when online.
+    let mut buf = Buffer::empty(Rect::new(0, 0, 150, 36));
+    ui::render(&state, &mut buf);
+    let plain = render_buffer_plain(&buf);
+    for ch in ['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼'] {
+        assert!(!plain.contains(ch), "unexpected box char {ch:?}:\n{plain}");
+    }
+    let sidebar_lines: Vec<String> = plain
+        .lines()
+        .map(|l| l.chars().take(30).collect())
+        .collect();
+    let local_line = sidebar_lines
+        .iter()
+        .find(|l| l.contains("Local Area"))
+        .expect("local session row missing from sidebar");
+    assert!(
+        !local_line.contains('@'),
+        "local session row must not render @peer tag: {local_line:?}"
+    );
+    let remote_line = sidebar_lines
+        .iter()
+        .find(|l| l.contains("Remote Area"))
+        .expect("remote session row missing from sidebar");
+    assert!(
+        remote_line.contains("@host_b"),
+        "remote session row must render plain-text @host_b: {remote_line:?}"
+    );
+    assert!(
+        !remote_line.contains("[@host_b]") && !remote_line.contains("(@host_b)"),
+        "remote tag must be plain text without brackets: {remote_line:?}"
+    );
+    let remote_ws_line = sidebar_lines
+        .iter()
+        .find(|l| l.contains("remote_lab"))
+        .expect("remote-only workspace missing from sidebar");
+    assert!(
+        remote_ws_line.contains("@host_b"),
+        "remote-only workspace must render @host_b: {remote_ws_line:?}"
+    );
+    assert!(
+        !plain.contains("offline · reconnecting"),
+        "online peers must not render offline footer:\n{plain}"
+    );
+
+    // 2. Pressing `N` (Shift+N) in sidebar on `area` creates a new `peer:host_b:<id>` session and selects it.
+    let items = sidebar_items(&state);
+    let area_ws_idx = items
+        .iter()
+        .position(|item| matches!(item, SidebarItem::Workspace { id } if id == "area"))
+        .expect("area workspace must exist in sidebar");
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = area_ws_idx;
+    let before_remote_count = state
+        .overview
+        .sessions
+        .iter()
+        .filter(|s| s.session_id.starts_with("peer:host_b:"))
+        .count();
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+    );
+    let created_sid = state
+        .active_session_id
+        .clone()
+        .expect("new remote session must be auto-selected");
+    assert!(
+        created_sid.starts_with("peer:host_b:"),
+        "expected peer:host_b:* session, got {created_sid}"
+    );
+    assert_ne!(created_sid, expected_b_area);
+    assert_ne!(created_sid, expected_b_worker);
+    let after_remote_count = state
+        .overview
+        .sessions
+        .iter()
+        .filter(|s| s.session_id.starts_with("peer:host_b:"))
+        .count();
+    assert_eq!(after_remote_count, before_remote_count + 1);
+
+    // Pressing `n` on remote-only workspace `remote_lab` creates directly on `host_b` with no picker popup.
+    let items_after = sidebar_items(&state);
+    let remote_lab_idx = items_after
+        .iter()
+        .position(|item| matches!(item, SidebarItem::Workspace { id } if id == "remote_lab"))
+        .expect("remote_lab must exist in sidebar");
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = remote_lab_idx;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    );
+    assert!(state.picker.is_none());
+    assert!(
+        state
+            .active_session_id
+            .as_deref()
+            .is_some_and(|sid| sid.starts_with("peer:host_b:")),
+        "remote-only workspace `n` must open on host_b"
+    );
+
+    // 3. Selecting Host B's worker session switches right pane into remote read-only mode;
+    //    switching back to Host A's local worker session restores local browsing + source edit + Ctrl+S save.
+    state.select_session(expected_b_worker.clone());
+    assert!(state.inspector.is_remote());
+    assert_eq!(state.session_peer_id(&expected_b_worker), Some("host_b"));
+    let docs_idx = state
+        .inspector
+        .tree_rows
+        .iter()
+        .position(|r| r.name == "docs" && r.is_dir)
+        .expect("remote worker docs dir must be listed via RPC");
+    state
+        .inspector
+        .toggle_dir(state.inspector.tree_rows[docs_idx].path.clone());
+    state
+        .inspector
+        .open_file_from_tree(PathBuf::from("docs/remote_note.md"));
+    assert_eq!(state.inspector.tab, InspectorTab::Preview);
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(!state.inspector.can_edit_source());
+    assert!(
+        state
+            .inspector
+            .preview_lines
+            .iter()
+            .any(|l| l.contains("from host b"))
+    );
+    let mut remote_buf = Buffer::empty(Rect::new(0, 0, 150, 36));
+    ui::render(&state, &mut remote_buf);
+    let remote_plain = render_buffer_plain(&remote_buf);
+    assert!(
+        remote_plain.contains("@host_b"),
+        "center/inspector must show @host_b:\n{remote_plain}"
+    );
+    assert!(
+        !remote_plain.contains("Open Externally"),
+        "remote session must hide Open Externally:\n{remote_plain}"
+    );
+    assert!(
+        !remote_plain.contains("Source"),
+        "remote session must hide Source button:\n{remote_plain}"
+    );
+    state.focus = Focus::Files;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Reading);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("read-only"))
+    );
+    state.toast = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("read-only"))
+    );
+    state.toast = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(state.pending_editor.is_none());
+
+    // Switch back to Host A's local worker session -> local FS browsing, `e` source edit, `Ctrl+S` save, `Ctrl+G`.
+    state.select_session(local_worker_sid.clone());
+    assert!(!state.inspector.is_remote());
+    assert_eq!(state.session_peer_id(&local_worker_sid), None);
+    assert!(
+        state
+            .inspector
+            .tree_rows
+            .iter()
+            .any(|r| r.name == "local_doc.txt"),
+        "local worker file must be listed after switching back from remote session"
+    );
+    state.inspector.open_file_from_tree(local_doc_path.clone());
+    assert!(state.inspector.can_edit_source());
+    let mut local_buf = Buffer::empty(Rect::new(0, 0, 150, 36));
+    ui::render(&state, &mut local_buf);
+    let local_plain = render_buffer_plain(&local_buf);
+    assert!(
+        local_plain.contains("Source"),
+        "local session preview must restore Source button:\n{local_plain}"
+    );
+    assert!(
+        local_plain.contains("Open Externally"),
+        "local session preview must restore Open Externally:\n{local_plain}"
+    );
+    state.focus = Focus::Files;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE),
+    );
+    assert_eq!(state.inspector.mode, PreviewMode::Source);
+    for ch in "EDITED ".chars() {
+        input::handle_key(
+            &mut sync,
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+    );
+    let saved = fs::read_to_string(&local_doc_path).unwrap();
+    assert!(
+        saved.starts_with("EDITED original local text"),
+        "Ctrl+S must save local file after switching back from remote: {saved:?}"
+    );
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+    );
+    assert!(
+        state.pending_editor.is_some(),
+        "Ctrl+G must restore external editor launch on local session"
+    );
+    state.pending_editor = None;
+
+    // 4a. Settings -> HostSync shows live Online status for host_b AND local Paired Clients controls.
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::HostSync);
+    let mut hs_online = Buffer::empty(Rect::new(0, 0, 120, 32));
+    ui::render(&state, &mut hs_online);
+    let hs_online_plain = render_buffer_plain(&hs_online);
+    assert!(hs_online_plain.contains("@host_b"), "{hs_online_plain}");
+    assert!(hs_online_plain.contains("Online"), "{hs_online_plain}");
+    assert!(
+        hs_online_plain.contains("Paired Clients"),
+        "{hs_online_plain}"
+    );
+    assert!(hs_online_plain.contains("Pair Client"), "{hs_online_plain}");
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+
+    // 4b. Stop Host B -> sidebar bottom row renders subtle offline notice (EN & ZH) and HostSync shows Offline.
+    drop(client_b);
+    stop_daemon(
+        &host_b.config_path,
+        &host_b.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    if let Some(handle) = host_b.daemon_thread.take() {
+        handle.join().unwrap();
+    }
+    wait_until("Host A federation observes Host B offline", || {
+        sync.poll(&mut state);
+        state
+            .federation
+            .peers
+            .iter()
+            .any(|p| p.peer_id == "host_b" && !p.online)
+    });
+
+    let mut off_en = Buffer::empty(Rect::new(0, 0, 150, 36));
+    ui::render(&state, &mut off_en);
+    let off_en_plain = render_buffer_plain(&off_en);
+    assert!(
+        off_en_plain.contains("host_b offline"),
+        "expected offline notice in EN sidebar footer:\n{off_en_plain}"
+    );
+
+    state.lang = TuiLanguage::Zh;
+    let mut off_zh = Buffer::empty(Rect::new(0, 0, 150, 36));
+    ui::render(&state, &mut off_zh);
+    let off_zh_plain = render_buffer_plain(&off_zh);
+    assert!(
+        off_zh_plain.contains("host_b 离线"),
+        "expected offline notice in ZH sidebar footer:\n{off_zh_plain}"
+    );
+    state.lang = TuiLanguage::En;
+
+    settings_actions::open_settings(&sync, &mut state, SettingsTab::HostSync);
+    let mut hs_off = Buffer::empty(Rect::new(0, 0, 120, 32));
+    ui::render(&state, &mut hs_off);
+    let hs_off_plain = render_buffer_plain(&hs_off);
+    assert!(hs_off_plain.contains("@host_b"), "{hs_off_plain}");
+    assert!(hs_off_plain.contains("Offline"), "{hs_off_plain}");
+    assert!(hs_off_plain.contains("Pair Client"), "{hs_off_plain}");
+
+    // Closing overlay and pressing `N` on `area` while `host_b` is offline gives a clear toast.
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+    );
+    let items_offline = sidebar_items(&state);
+    let area_idx_off = items_offline
+        .iter()
+        .position(|item| matches!(item, SidebarItem::Workspace { id } if id == "area"))
+        .unwrap();
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = area_idx_off;
+    state.toast = None;
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+    );
+    assert!(state.remote_peer_picker.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(m, _)| m.contains("No online remote host")),
+        "expected no-online-peer toast, got {:?}",
+        state.toast
+    );
+
+    drop(sync);
+    drop(host_a);
+}

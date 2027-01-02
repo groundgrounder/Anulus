@@ -223,6 +223,7 @@ pub enum HitAction {
     OpenThoughtPicker,
     OpenPermissionPicker,
     PickItem(usize),
+    PickRemotePeer(usize),
     SelectInspectorTab(InspectorTab),
     ToggleInspectorDir(PathBuf),
     OpenInspectorFile(PathBuf),

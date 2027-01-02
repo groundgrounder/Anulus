@@ -226,20 +226,24 @@ pub fn render_sidebar(state: &AppState, area: Rect, buf: &mut Buffer, hits: &mut
         );
     }
 
+    let footer_h = u16::from(super::sidebar_federation::should_show_offline_footer(
+        state, area,
+    ));
     let body = Rect::new(
         area.left(),
         area.top().saturating_add(2),
         area.width,
-        area.height.saturating_sub(2),
+        area.height.saturating_sub(2 + footer_h),
     );
-    if body.height == 0 {
-        return;
+    if body.height > 0 {
+        let items = sidebar_items(state);
+        match state.left_tab {
+            LeftTab::Workspaces => render_workspaces(state, &items, body, buf, hits),
+            LeftTab::History => render_history(state, &items, body, buf, hits),
+        }
     }
-
-    let items = sidebar_items(state);
-    match state.left_tab {
-        LeftTab::Workspaces => render_workspaces(state, &items, body, buf, hits),
-        LeftTab::History => render_history(state, &items, body, buf, hits),
+    if footer_h > 0 {
+        super::sidebar_federation::render_offline_footer(state, area, buf);
     }
 }
 
@@ -432,31 +436,8 @@ fn render_workspaces(
             }
             SidebarItem::Workspace { id } => {
                 if let Some(ws) = state.overview.workspaces.iter().find(|w| w.id == *id) {
-                    let is_active_ws = state.selected_workspace.as_deref() == Some(ws.id.as_str());
-                    let bg = if is_sel { theme.surface } else { theme.mantle };
-                    if is_sel {
-                        fill_rect(buf, Rect::new(area.left(), y, area.width, 1), bg, theme.fg);
-                    }
-                    let marker = if is_sel { "› " } else { "" };
-                    let ws_style = if is_active_ws || is_sel {
-                        Style::default()
-                            .fg(theme.fg)
-                            .bg(bg)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        Style::default().fg(theme.fg_secondary).bg(bg)
-                    };
-                    put_text(
-                        buf,
-                        area.left() + 1,
-                        y,
-                        max_x,
-                        &truncate_width(&format!("{marker}{}", ws.id), inner_w),
-                        ws_style,
-                    );
-                    hits.push(
-                        Rect::new(area.left(), y, area.width, 1),
-                        HitAction::SelectWorkspace(ws.id.clone()),
+                    super::sidebar_federation::render_workspace_row(
+                        state, &ws.id, is_sel, area, y, buf, hits,
                     );
                     y += 1;
                 }
@@ -517,8 +498,6 @@ fn render_session_row(
     };
     let dot_color = session_state_color(session, theme);
     let max_x = area.right().saturating_sub(1);
-    let badge = role_badge(session.role);
-    let badge_w = badge.len() as u16 + 1;
     if is_sel {
         put_text(
             buf,
@@ -542,40 +521,10 @@ fn render_session_row(
         Style::default().fg(dot_color).bg(bg),
     );
 
-    let title = session
-        .title
-        .as_deref()
-        .or(session.label.as_deref())
-        .or(session.task_id.as_deref())
-        .unwrap_or(&session.session_id);
     let name_x = dot_x.saturating_add(2);
-    let name_budget = max_x.saturating_sub(name_x).saturating_sub(badge_w) as usize;
-    let name_style = if is_active || is_sel {
-        Style::default()
-            .fg(theme.fg)
-            .bg(bg)
-            .add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(theme.fg_secondary).bg(bg)
-    };
-    put_text(
-        buf,
-        name_x,
-        y,
-        max_x,
-        &truncate_width(title, name_budget),
-        name_style,
+    super::sidebar_federation::render_session_title_and_tags(
+        state, session, is_active, is_sel, bg, name_x, y, max_x, buf,
     );
-    if max_x > badge_w + name_x {
-        put_text(
-            buf,
-            max_x.saturating_sub(badge.len() as u16),
-            y,
-            max_x,
-            badge,
-            Style::default().fg(theme.muted).bg(bg),
-        );
-    }
     hits.push(
         Rect::new(area.left(), y, area.width, 1),
         HitAction::SelectSession(session.session_id.clone()),

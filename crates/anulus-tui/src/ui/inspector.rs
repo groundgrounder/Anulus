@@ -96,12 +96,18 @@ pub fn render_inspector(
                 text(state.lang, Key::InspectorToolLabel),
                 session.engine
             );
-            if let Some(peer_id) = &state.remote_peer_id {
+            if let Some(peer_id) = state.session_peer_id(&session.session_id) {
                 format!("@{peer_id} · {base}")
             } else {
                 base
             }
         } else if let Some(peer_id) = &state.remote_peer_id {
+            format!("@{peer_id}")
+        } else if let Some(peer_id) = state
+            .selected_workspace
+            .as_deref()
+            .and_then(|ws| state.federation.remote_only_workspaces.get(ws))
+        {
             format!("@{peer_id}")
         } else if let Some(root) = &state.inspector.root {
             format!(

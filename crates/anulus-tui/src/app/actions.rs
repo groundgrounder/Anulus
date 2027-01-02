@@ -607,6 +607,7 @@ pub fn open_new_session_picker(sync: &HostSync, state: &mut AppState) {
         .collect();
     let engines: Vec<String> = sync.host().configured_engines().into_keys().collect();
     state.configured_engines = engines.clone();
+    state.remote_peer_picker = None;
     state.picker = Some(PickerState::NewSession {
         step: NewSessionStep::Workspace,
         selected: 0,
@@ -622,6 +623,16 @@ pub fn create_session(
     workspace_id: String,
     engine: String,
 ) {
+    if !state.is_remote_peer
+        && let Some(peer_id) = state
+            .federation
+            .remote_only_workspaces
+            .get(&workspace_id)
+            .cloned()
+    {
+        create_session_on_peer(sync, state, &peer_id, workspace_id);
+        return;
+    }
     let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
     let mut req = SessionRequest::new(role, workspace_id, "general");
     req.stack_override.push(StackCandidate {
@@ -635,6 +646,29 @@ pub fn create_session(
             state.set_toast(text(state.lang, Key::StatusSessionStarted), false);
             sync.poll(state);
             state.select_session(session_id);
+        }
+        Err(error) => state.set_toast(
+            fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
+            false,
+        ),
+    }
+}
+
+pub fn create_session_on_peer(
+    sync: &mut HostSync,
+    state: &mut AppState,
+    peer_id: &str,
+    workspace_id: String,
+) {
+    let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
+    let req = SessionRequest::new(role, workspace_id, "general");
+    match sync.host().open_session_on_peer(peer_id, req) {
+        Ok(session_id) => {
+            state.set_toast(text(state.lang, Key::StatusSessionStarted), false);
+            sync.poll(state);
+            state.select_session(session_id);
+            state.focus = Focus::Composer;
+            state.compact_pane = CompactPane::Session;
         }
         Err(error) => state.set_toast(
             fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),

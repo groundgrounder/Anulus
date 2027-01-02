@@ -2351,3 +2351,134 @@ fn vim_normal_closure_all_panes_source_scroll_compact_prompt_search_and_cursor()
     settings_actions::open_custom_theme_editor(&mut state);
     assert_eq!(state.effective_cursor_shape(), CursorShape::Bar);
 }
+
+#[test]
+fn federation_multi_peer_picker_cjk_truncation_and_offline_footer_rules() {
+    use anulus_core::{FederationOverview, PeerConnectionStatus, PeerTransport};
+
+    let env = TestHostEnv::new("");
+    let mut state = env.make_state();
+    let mut sync = HostSync::new(env.host.clone(), None);
+
+    // Add a CJK remote proxy session (no `peer:` prefix, resolved via `session_peers`)
+    // and a direct federated session (`peer:beta:raw_1`).
+    let mut proxy_sess = state.overview.sessions[0].clone();
+    proxy_sess.session_id = "proxy_l3_01".into();
+    proxy_sess.role = Role::L3;
+    proxy_sess.title = Some("联邦测试超长中文标题会话记录".into());
+    state.overview.sessions.push(proxy_sess);
+
+    state.federation = FederationOverview {
+        peers: vec![
+            PeerConnectionStatus {
+                peer_id: "alpha".into(),
+                transport: PeerTransport::Tls,
+                target: "100.64.0.1:7432".into(),
+                online: true,
+                active_sessions: 1,
+                last_error: None,
+            },
+            PeerConnectionStatus {
+                peer_id: "beta".into(),
+                transport: PeerTransport::Ssh,
+                target: "beta-ssh".into(),
+                online: true,
+                active_sessions: 0,
+                last_error: None,
+            },
+            PeerConnectionStatus {
+                peer_id: "gamma".into(),
+                transport: PeerTransport::Tls,
+                target: "100.64.0.3:7432".into(),
+                online: false,
+                active_sessions: 0,
+                last_error: Some("connection refused".into()),
+            },
+        ],
+        session_peers: BTreeMap::from([("proxy_l3_01".into(), "alpha".into())]),
+        remote_only_workspaces: BTreeMap::new(),
+        workspace_online_peers: BTreeMap::from([(
+            "ws".into(),
+            vec!["alpha".into(), "beta".into(), "gamma".into()],
+        )]),
+    };
+
+    // session_peer_id resolves both `session_peers` map and `peer:<peer>:<raw>` fallback.
+    assert_eq!(state.session_peer_id("s1"), None);
+    assert_eq!(state.session_peer_id("proxy_l3_01"), Some("alpha"));
+    assert_eq!(state.session_peer_id("peer:beta:raw_1"), Some("beta"));
+
+    // Narrow Dual layout renders CJK remote title with `@alpha` safely and shows offline footer.
+    let mut narrow_buf = Buffer::empty(Rect::new(0, 0, 96, 20));
+    ui::render(&state, &mut narrow_buf);
+    let narrow_plain = render_buffer_plain(&narrow_buf);
+    assert_no_box_chars(&narrow_plain, "narrow federation sidebar");
+    assert!(
+        narrow_plain.contains("@alpha"),
+        "expected @alpha tag on CJK remote session:\n{narrow_plain}"
+    );
+    assert!(
+        narrow_plain.contains("gamma offline"),
+        "expected offline notice for gamma:\n{narrow_plain}"
+    );
+
+    // Short height (< 8 rows for sidebar) suppresses offline footer cleanly.
+    let mut short_buf = Buffer::empty(Rect::new(0, 0, 140, 8));
+    ui::render(&state, &mut short_buf);
+    let short_plain = render_buffer_plain(&short_buf);
+    assert!(
+        !short_plain.contains("gamma offline"),
+        "short sidebar (< 8 rows) must not show offline footer:\n{short_plain}"
+    );
+
+    // `N` on `ws` opens multi-peer picker listing ONLY online peers (`@alpha`, `@beta`), hiding offline `gamma`.
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = 0;
+    assert!(press(
+        &mut sync,
+        &mut state,
+        KeyCode::Char('N'),
+        KeyModifiers::SHIFT,
+    ));
+    let picker = state
+        .remote_peer_picker
+        .as_ref()
+        .expect("multi-peer picker must open");
+    assert_eq!(picker.peers, vec!["alpha", "beta"]);
+    assert_eq!(picker.selected, 0);
+
+    let mut pick_buf = Buffer::empty(Rect::new(0, 0, 140, 32));
+    let (pick_hits, _) = ui::render(&state, &mut pick_buf);
+    let pick_plain = render_buffer_plain(&pick_buf);
+    assert_no_box_chars(&pick_plain, "remote peer picker");
+    assert!(pick_plain.contains("Select Remote Host"), "{pick_plain}");
+    assert!(pick_plain.contains("@alpha"), "{pick_plain}");
+    assert!(pick_plain.contains("@beta"), "{pick_plain}");
+    assert!(
+        !pick_plain.contains("@gamma"),
+        "offline peer gamma must be hidden from picker:\n{pick_plain}"
+    );
+    assert!(
+        (0..pick_buf.area.height).any(|y| (0..pick_buf.area.width)
+            .any(|x| matches!(pick_hits.hit_test(x, y), Some(HitAction::PickRemotePeer(1))))),
+        "expected PickRemotePeer(1) hit region"
+    );
+
+    // Arrow navigation and Esc dismissal.
+    press(&mut sync, &mut state, KeyCode::Down, KeyModifiers::NONE);
+    assert_eq!(state.remote_peer_picker.as_ref().unwrap().selected, 1);
+    press(&mut sync, &mut state, KeyCode::Up, KeyModifiers::NONE);
+    assert_eq!(state.remote_peer_picker.as_ref().unwrap().selected, 0);
+    press(&mut sync, &mut state, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(state.remote_peer_picker.is_none());
+
+    // When all peers become online, offline footer disappears completely.
+    state.federation.peers[2].online = true;
+    let mut online_buf = Buffer::empty(Rect::new(0, 0, 140, 24));
+    ui::render(&state, &mut online_buf);
+    let online_plain = render_buffer_plain(&online_buf);
+    assert!(
+        !online_plain.contains("offline · reconnecting"),
+        "offline footer must vanish when all peers are online:\n{online_plain}"
+    );
+}

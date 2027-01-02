@@ -88,20 +88,26 @@ pub struct InspectorState {
     pub file_index_truncated: bool,
     pub editor: Option<SourceEditorState>,
     pub search_match_line: Option<usize>,
-    remote_fs: Option<RemoteFsClient>,
+    host_fs: Option<RemoteFsClient>,
+    forced_remote: bool,
     pub remote_session_id: Option<String>,
 }
 
 impl InspectorState {
     pub fn configure_remote_host(&mut self, host: Arc<AnulusHost>) {
-        self.remote_fs = Some(RemoteFsClient(host));
+        self.host_fs = Some(RemoteFsClient(host));
+        self.forced_remote = true;
         self.editor = None;
         self.mode = PreviewMode::Reading;
         self.preview_read_only = true;
     }
 
+    pub fn configure_federated_host(&mut self, host: Arc<AnulusHost>) {
+        self.host_fs = Some(RemoteFsClient(host));
+    }
+
     pub fn is_remote(&self) -> bool {
-        self.remote_fs.is_some()
+        self.forced_remote || self.remote_session_id.is_some()
     }
 
     pub fn load_remote_session(&mut self, session_id: String, root_display: PathBuf) {
@@ -130,15 +136,19 @@ impl InspectorState {
         self.dir_error = false;
         self.tree_truncated = false;
         self.clear_preview();
-        self.preview_read_only = true;
+        self.preview_read_only = self.forced_remote;
     }
 
     pub fn load_root(&mut self, root: PathBuf) {
-        if self.is_remote() {
+        if self.forced_remote {
             self.root = Some(root);
             return;
         }
-        if self.root.as_ref() == Some(&root) && (!self.tree_rows.is_empty() || self.dir_error) {
+        let was_remote = self.remote_session_id.take().is_some();
+        if !was_remote
+            && self.root.as_ref() == Some(&root)
+            && (!self.tree_rows.is_empty() || self.dir_error)
+        {
             return;
         }
         self.root = Some(root);
@@ -153,14 +163,15 @@ impl InspectorState {
         self.tree_rows.clear();
         self.dir_error = false;
         self.tree_truncated = false;
-        if let Some(remote) = self.remote_fs.clone() {
-            let Some(session_id) = self.remote_session_id.clone() else {
-                return;
-            };
-            let mut count = 0usize;
-            self.collect_remote_dir_rows(&remote.0, &session_id, ".", 0, &mut count);
-            if self.tree_cursor >= self.tree_rows.len() {
-                self.tree_cursor = self.tree_rows.len().saturating_sub(1);
+        if self.is_remote() {
+            if let (Some(remote), Some(session_id)) =
+                (self.host_fs.clone(), self.remote_session_id.clone())
+            {
+                let mut count = 0usize;
+                self.collect_remote_dir_rows(&remote.0, &session_id, ".", 0, &mut count);
+                if self.tree_cursor >= self.tree_rows.len() {
+                    self.tree_cursor = self.tree_rows.len().saturating_sub(1);
+                }
             }
             return;
         }
@@ -354,8 +365,13 @@ impl InspectorState {
     }
 
     pub fn open_file_at(&mut self, path: PathBuf, target_line: Option<usize>) {
-        if let Some(remote) = self.remote_fs.clone() {
-            self.open_remote_file_at(&remote.0, path, target_line);
+        if self.is_remote() {
+            if let Some(remote) = self.host_fs.clone() {
+                self.open_remote_file_at(&remote.0, path, target_line);
+            } else {
+                self.preview_error = Some("Remote host unavailable".into());
+                self.tab = InspectorTab::Preview;
+            }
             return;
         }
         if path.as_os_str().to_string_lossy().contains('\0')

@@ -50,6 +50,11 @@ impl HostSync {
 
     /// Perform an initial sync of configured tools, overview, session streams, and history.
     pub fn bootstrap(&mut self, state: &mut AppState) -> bool {
+        if self.host.is_remote_peer() || state.is_remote_peer {
+            state.inspector.configure_remote_host(self.host.clone());
+        } else {
+            state.inspector.configure_federated_host(self.host.clone());
+        }
         state.configured_engines = self.host.configured_engines().into_keys().collect();
         let changed = self.poll(state);
         self.refresh_history(state);
@@ -80,6 +85,11 @@ impl HostSync {
                 }
                 state.overview_revision = Some(update.revision);
                 if let Some(overview) = update.overview {
+                    if !state.is_remote_peer
+                        && let Ok(federation) = self.host.federation_overview()
+                    {
+                        state.federation = federation;
+                    }
                     state.apply_overview(overview);
                     changed = true;
                 }
