@@ -19,6 +19,7 @@ use std::{
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -609,6 +610,46 @@ fn federation_loopback_tls_remote_browse_preview_and_settings_isolation() {
                 && !editor.test_is_remote_mode()
         });
         assert_eq!(window.test_host_switcher_label(), text(Key::HostLocalLabel));
+
+        // Local read/edit/save capability is fully restored after switching back from a remote peer.
+        let local_ws_tmp = tempfile::tempdir().unwrap();
+        let local_root = local_ws_tmp.path().canonicalize().unwrap();
+        let local_doc = local_root.join("local_after_switch.md");
+        fs::write(&local_doc, "# Local After Switch\n\ninitial body\n").unwrap();
+        editor.initialize_root(local_root.clone());
+        editor.open(Location {
+            path: local_doc.clone(),
+            line: None,
+            col: None,
+        });
+        pump_until("local file loaded", Duration::from_secs(5), || {
+            editor.test_document_path().as_deref() == Some(local_doc.as_path())
+                && editor.test_view_mode() == crate::editor::ViewMode::Preview
+        });
+        assert!(!editor.test_is_remote_mode());
+        assert!(!editor.test_is_read_only());
+        assert!(editor.test_mode_toggle_visible());
+        assert!(editor.test_reveal_visible());
+        if editor.test_view_mode() != crate::editor::ViewMode::Source {
+            editor.toggle_mode();
+        }
+        pump_until("local source mode", Duration::from_secs(5), || {
+            editor.test_view_mode() == crate::editor::ViewMode::Source
+        });
+        let edited_local = "# Local After Switch\n\nedited after switching back\n";
+        editor.test_set_buffer_text(edited_local);
+        let local_saved = Arc::new(AtomicBool::new(false));
+        let local_saved_cb = local_saved.clone();
+        editor.save_with_callback(move |ok| {
+            assert!(ok, "local save failed");
+            local_saved_cb.store(true, Ordering::Release);
+        });
+        pump_until("local file saved", Duration::from_secs(5), || {
+            local_saved.load(Ordering::Acquire)
+        });
+        assert_eq!(fs::read_to_string(&local_doc).unwrap(), edited_local);
+        assert!(!editor.is_dirty());
+
         let remote_ov = local_shared.overview_status().unwrap();
         assert!(
             remote_ov
@@ -625,6 +666,83 @@ fn federation_loopback_tls_remote_browse_preview_and_settings_isolation() {
     });
 }
 
+fn run_pairing_lifecycle(window: &Rc<crate::window::Window>, data_dir: &Path) {
+    // Open settings dialog and exercise pairing lifecycle.
+    crate::settings::open(window);
+    pump_until("settings opened", Duration::from_secs(5), || {
+        window.test_settings_controller().is_some()
+    });
+    let ctrl = window.test_settings_controller().unwrap();
+    assert!(ctrl.pairing_group_visible());
+
+    // 1. Empty name validation error.
+    ctrl.set_pairing_label("   ");
+    ctrl.click_pairing_create();
+    assert!(ctrl.pairing_error_visible());
+    assert_eq!(ctrl.pairing_error_text(), text(Key::PairingLabelRequired));
+    assert!(!ctrl.pairing_bundle_visible());
+
+    // 2. Generate pairing credentials.
+    ctrl.set_pairing_label("phone-one");
+    ctrl.click_pairing_create();
+    pump_until("pairing bundle generated", Duration::from_secs(5), || {
+        ctrl.pairing_bundle_visible() && ctrl.pairing_bundle_token().is_some()
+    });
+    let token = ctrl.pairing_bundle_token().unwrap();
+    let client_id = ctrl.pairing_bundle_client_id().unwrap();
+    assert!(!token.is_empty());
+
+    // Debug representation of PairingBundleView must redact plaintext token.
+    let bundle_view = worker::PairingBundleView {
+        host_id: "h".to_owned(),
+        listen: "127.0.0.1:7432".to_owned(),
+        cert_sha256: "abc".to_owned(),
+        client_id: client_id.clone(),
+        label: "phone-one".to_owned(),
+        token: token.clone(),
+    };
+    let debug_str = format!("{bundle_view:?}");
+    assert!(!debug_str.contains(&token));
+    assert!(debug_str.contains("[redacted]"));
+
+    // clients.json on disk must NOT contain the plaintext token.
+    let clients_json = fs::read_to_string(data_dir.join("daemon/clients.json")).unwrap();
+    assert!(!clients_json.contains(&token));
+    assert!(clients_json.contains(&client_id));
+
+    // 3. Revoke active client -> hides revoke button & clears one-time bundle.
+    ctrl.trigger_revoke_client(client_id.clone());
+    pump_until("client revoked", Duration::from_secs(5), || {
+        ctrl.pairing_clients_snapshot()
+            .iter()
+            .any(|c| c.client_id == client_id && c.revoked)
+    });
+    assert!(!ctrl.pairing_bundle_visible());
+    assert!(ctrl.pairing_bundle_token().is_none());
+    let mut buttons = Vec::new();
+    collect_buttons(ctrl.pairing_clients_list().upcast_ref(), &mut buttons);
+    assert!(
+        !buttons
+            .iter()
+            .any(|b| b.label().as_deref() == Some(text(Key::PairingRevokeBtn))),
+        "revoked client row must hide revoke button"
+    );
+
+    // 4. Generate another client and verify closing dialog clears in-memory token.
+    ctrl.set_pairing_label("tablet-two");
+    ctrl.click_pairing_create();
+    pump_until(
+        "second pairing bundle generated",
+        Duration::from_secs(5),
+        || ctrl.pairing_bundle_visible() && ctrl.pairing_bundle_token().is_some(),
+    );
+    window.close_settings_dialog();
+    pump_until("settings closed", Duration::from_secs(5), || {
+        window.test_settings_controller().is_none()
+    });
+    assert!(ctrl.pairing_bundle_token().is_none());
+}
+
 #[test]
 fn federation_pairing_lifecycle_local_and_shared_daemon() {
     run_on_test_gtk(|| {
@@ -634,12 +752,18 @@ fn federation_pairing_lifecycle_local_and_shared_daemon() {
         assert!(shared_host.is_remote());
         assert!(!shared_host.is_remote_peer());
 
+        // Phase A: standalone in-process local host (!is_remote() && !is_remote_peer()).
+        let standalone_tmp = tempfile::tempdir().unwrap();
+        let standalone_home = standalone_tmp.path().canonicalize().unwrap();
+        let standalone_data_dir = standalone_home.join("data");
+        let standalone_config =
+            write_local_config(&standalone_home, &standalone_data_dir, None, false);
         let app = new_test_app("Pairing");
         let window = crate::window::Window::new(
             &app,
             Options {
-                config: shared.config_path.clone(),
-                home: shared.root.clone(),
+                config: standalone_config,
+                home: standalone_home.clone(),
                 color: adw::ColorScheme::Default,
             },
         );
@@ -647,8 +771,40 @@ fn federation_pairing_lifecycle_local_and_shared_daemon() {
         pump_until("initial window started", Duration::from_secs(5), || {
             window.test_overview().is_some()
         });
+        let standalone_context = Arc::new(AtomicBool::new(false));
+        let standalone_context_cb = standalone_context.clone();
+        let standalone_home_ctx = standalone_home.clone();
+        let standalone_data_ctx = standalone_data_dir.clone();
+        let standalone_probe = Arc::new(AtomicBool::new(false));
+        let standalone_probe_cb = standalone_probe.clone();
+        window.worker.call(
+            move |state| {
+                let host = state
+                    .host
+                    .as_deref()
+                    .expect("initial window must have an in-process host");
+                assert!(!host.is_remote());
+                assert!(!host.is_remote_peer());
+                standalone_probe_cb.store(true, Ordering::Release);
+                state.set_test_federation_context(
+                    standalone_home_ctx,
+                    Some(standalone_data_ctx),
+                    "standalone-local".to_owned(),
+                    Vec::new(),
+                );
+            },
+            move |()| standalone_context_cb.store(true, Ordering::Release),
+        );
+        pump_until("standalone context bound", Duration::from_secs(5), || {
+            standalone_context.load(Ordering::Acquire)
+        });
+        assert!(
+            standalone_probe.load(Ordering::Acquire),
+            "standalone host flags were not verified"
+        );
+        run_pairing_lifecycle(&window, &standalone_data_dir);
 
-        // Swap worker backend host to the real local shared daemon (is_remote() && !is_remote_peer()).
+        // Phase B: local shared daemon host (is_remote() && !is_remote_peer()).
         let cfg_path = shared.config_path.clone();
         let home = shared.root.clone();
         let data_dir = shared.data_dir.clone();
@@ -671,81 +827,7 @@ fn federation_pairing_lifecycle_local_and_shared_daemon() {
         pump_until("shared host injected", Duration::from_secs(5), || {
             injected.load(Ordering::Acquire)
         });
-
-        // Open settings dialog and exercise pairing lifecycle.
-        crate::settings::open(&window);
-        pump_until("settings opened", Duration::from_secs(5), || {
-            window.test_settings_controller().is_some()
-        });
-        let ctrl = window.test_settings_controller().unwrap();
-        assert!(ctrl.pairing_group_visible());
-
-        // 1. Empty name validation error.
-        ctrl.set_pairing_label("   ");
-        ctrl.click_pairing_create();
-        assert!(ctrl.pairing_error_visible());
-        assert_eq!(ctrl.pairing_error_text(), text(Key::PairingLabelRequired));
-        assert!(!ctrl.pairing_bundle_visible());
-
-        // 2. Generate pairing credentials.
-        ctrl.set_pairing_label("phone-one");
-        ctrl.click_pairing_create();
-        pump_until("pairing bundle generated", Duration::from_secs(5), || {
-            ctrl.pairing_bundle_visible() && ctrl.pairing_bundle_token().is_some()
-        });
-        let token = ctrl.pairing_bundle_token().unwrap();
-        let client_id = ctrl.pairing_bundle_client_id().unwrap();
-        assert!(!token.is_empty());
-
-        // Debug representation of PairingBundleView must redact plaintext token.
-        let bundle_view = worker::PairingBundleView {
-            host_id: "h".to_owned(),
-            listen: "127.0.0.1:7432".to_owned(),
-            cert_sha256: "abc".to_owned(),
-            client_id: client_id.clone(),
-            label: "phone-one".to_owned(),
-            token: token.clone(),
-        };
-        let debug_str = format!("{bundle_view:?}");
-        assert!(!debug_str.contains(&token));
-        assert!(debug_str.contains("[redacted]"));
-
-        // clients.json on disk must NOT contain the plaintext token.
-        let clients_json = fs::read_to_string(shared.data_dir.join("daemon/clients.json")).unwrap();
-        assert!(!clients_json.contains(&token));
-        assert!(clients_json.contains(&client_id));
-
-        // 3. Revoke active client -> hides revoke button & clears one-time bundle.
-        ctrl.trigger_revoke_client(client_id.clone());
-        pump_until("client revoked", Duration::from_secs(5), || {
-            ctrl.pairing_clients_snapshot()
-                .iter()
-                .any(|c| c.client_id == client_id && c.revoked)
-        });
-        assert!(!ctrl.pairing_bundle_visible());
-        assert!(ctrl.pairing_bundle_token().is_none());
-        let mut buttons = Vec::new();
-        collect_buttons(ctrl.pairing_clients_list().upcast_ref(), &mut buttons);
-        assert!(
-            !buttons
-                .iter()
-                .any(|b| b.label().as_deref() == Some(text(Key::PairingRevokeBtn))),
-            "revoked client row must hide revoke button"
-        );
-
-        // 4. Generate another client and verify closing dialog clears in-memory token.
-        ctrl.set_pairing_label("tablet-two");
-        ctrl.click_pairing_create();
-        pump_until(
-            "second pairing bundle generated",
-            Duration::from_secs(5),
-            || ctrl.pairing_bundle_visible() && ctrl.pairing_bundle_token().is_some(),
-        );
-        window.close_settings_dialog();
-        pump_until("settings closed", Duration::from_secs(5), || {
-            window.test_settings_controller().is_none()
-        });
-        assert!(ctrl.pairing_bundle_token().is_none());
+        run_pairing_lifecycle(&window, &shared.data_dir);
 
         drop(shared_host);
         window.widget.close();
