@@ -1,9 +1,9 @@
 use crate::{PermissionModeInfo, ProtocolKindInfo, settings::mapped_enum};
 use anulus_core::{
-    AccessMode, BatchOverview, BriefVersion, EngineCatalogEntry, HistorySessionStatus,
-    HostOverview, PendingDispatch, ProtocolSessionOverview, QueuedUserTurn, Role, SessionExit,
-    SessionHistoryEntry, SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt,
-    WorkspaceOverview,
+    AccessMode, BatchOverview, BriefVersion, EngineCatalogEntry, FederationOverview,
+    HistorySessionStatus, HostOverview, PeerConnectionStatus, PeerTransport, PendingDispatch,
+    ProtocolSessionOverview, QueuedUserTurn, Role, SessionExit, SessionHistoryEntry,
+    SessionOverview, TaskOverview, TurnOrigin, UndeliveredReceipt, WorkspaceOverview,
     agent::{
         ApprovalDisposition, ApprovalOptionKind, Capabilities, ModelOption, PermissionMode,
         ReplayedEntry, ReplayedEntryKind, SessionControls, SessionState,
@@ -869,6 +869,62 @@ pub struct PeerEntryInfo {
     pub peer_id: String,
     pub transport: String,
     pub target: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PeerConnectionStatusInfo {
+    pub peer_id: String,
+    pub transport: String,
+    pub target: String,
+    pub online: bool,
+    pub active_sessions: u64,
+    pub last_error: Option<String>,
+}
+
+impl PeerConnectionStatusInfo {
+    pub(crate) fn from_core(value: PeerConnectionStatus, filter: &RuntimeOutputFilter) -> Self {
+        let transport = match value.transport {
+            PeerTransport::Ssh => "ssh",
+            PeerTransport::Tls => "tls",
+        };
+        Self {
+            peer_id: value.peer_id,
+            transport: transport.to_owned(),
+            target: value.target,
+            online: value.online,
+            active_sessions: value.active_sessions as u64,
+            last_error: value.last_error.map(|err| filter.text(err)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, uniffi::Record)]
+pub struct FederationOverviewInfo {
+    pub peers: Vec<PeerConnectionStatusInfo>,
+    pub session_peers: HashMap<String, String>,
+    pub remote_only_workspaces: HashMap<String, String>,
+    pub workspace_online_peers: HashMap<String, Vec<String>>,
+}
+
+impl FederationOverviewInfo {
+    pub(crate) fn from_core(value: FederationOverview, filter: &RuntimeOutputFilter) -> Self {
+        Self {
+            peers: value
+                .peers
+                .into_iter()
+                .map(|peer| PeerConnectionStatusInfo::from_core(peer, filter))
+                .collect(),
+            session_peers: value.session_peers.into_iter().collect(),
+            remote_only_workspaces: value.remote_only_workspaces.into_iter().collect(),
+            workspace_online_peers: value.workspace_online_peers.into_iter().collect(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct PeerSessionRefInfo {
+    pub peer_id: String,
+    pub raw_session_id: String,
 }
 
 mapped_enum!(

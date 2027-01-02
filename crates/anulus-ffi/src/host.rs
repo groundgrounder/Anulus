@@ -1,12 +1,12 @@
 use crate::{
     AnulusFfiError, CapabilitiesInfo, EngineCatalogEntryInfo, EngineConfigEntryInfo, EventKindInfo,
-    HostHelloInfo, HostOverviewInfo, HostOverviewUpdateInfo, ObservabilityInfo, PairedClientInfo,
-    PairingBundleInfo, PeerEntryInfo, PermissionModeInfo, ProfileConfigEntryInfo, ProtocolKindInfo,
-    ProtocolSessionOverviewInfo, RemoteDirListingInfo, RemoteFileContentInfo, ReplayedEntryInfo,
-    RoleInfo, RuntimeSettingsInfo, RuntimeSettingsUpdateInput, SessionControlsInfo,
-    SessionEventStream, SessionHistoryEntryInfo, StatsFilterInput, StatsFormat, StatsReportInfo,
-    UserInputAnswerInput, UserInputRequestInfo, WorkspacesConfigInfo, models::brief_version,
-    settings::load_config,
+    FederationOverviewInfo, HostHelloInfo, HostOverviewInfo, HostOverviewUpdateInfo,
+    ObservabilityInfo, PairedClientInfo, PairingBundleInfo, PeerEntryInfo, PeerSessionRefInfo,
+    PermissionModeInfo, ProfileConfigEntryInfo, ProtocolKindInfo, ProtocolSessionOverviewInfo,
+    RemoteDirListingInfo, RemoteFileContentInfo, ReplayedEntryInfo, RoleInfo, RuntimeSettingsInfo,
+    RuntimeSettingsUpdateInput, SessionControlsInfo, SessionEventStream, SessionHistoryEntryInfo,
+    StatsFilterInput, StatsFormat, StatsReportInfo, UserInputAnswerInput, UserInputRequestInfo,
+    WorkspacesConfigInfo, models::brief_version, settings::load_config,
 };
 use anulus_core::{
     AnulusHost, PeerTransport, StackCandidate, StatsReport,
@@ -513,6 +513,15 @@ impl AnulusHostHandle {
         })
     }
 
+    pub fn federation_overview(&self) -> Result<FederationOverviewInfo, AnulusFfiError> {
+        self.with_open(|open| {
+            open.host
+                .federation_overview()
+                .map(|overview| FederationOverviewInfo::from_core(overview, &open.filter))
+                .map_err(|error| open.error(error))
+        })
+    }
+
     pub fn dismiss_exited_session(&self, session_id: String) -> Result<(), AnulusFfiError> {
         self.with_host(|host| host.dismiss_exited_session(&session_id))
     }
@@ -566,6 +575,14 @@ impl AnulusHostHandle {
 
     pub fn open_session(&self, request: SessionRequestInput) -> Result<String, AnulusFfiError> {
         self.with_host(|host| host.open_session(request.into()))
+    }
+
+    pub fn open_session_on_peer(
+        &self,
+        peer_id: String,
+        request: SessionRequestInput,
+    ) -> Result<String, AnulusFfiError> {
+        self.with_host(|host| host.open_session_on_peer(&peer_id, request.into()))
     }
 
     pub fn resume_session(
@@ -1025,6 +1042,16 @@ impl AnulusHostHandle {
             }
         })
     }
+}
+
+#[uniffi::export]
+pub fn parse_peer_session_id(session_id: String) -> Option<PeerSessionRefInfo> {
+    anulus_core::parse_peer_session_id(&session_id).map(|(peer_id, raw_session_id)| {
+        PeerSessionRefInfo {
+            peer_id: peer_id.to_owned(),
+            raw_session_id: raw_session_id.to_owned(),
+        }
+    })
 }
 
 impl AnulusHostHandle {

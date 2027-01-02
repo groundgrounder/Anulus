@@ -2661,3 +2661,200 @@ token_file = "daemon/peer-tokens/loopback.token"
     local.close_host();
     server.join().unwrap();
 }
+
+#[test]
+fn ffi_shared_daemon_unified_federation_open_on_peer_and_remote_fs() {
+    use anulus_core::{
+        Config,
+        daemon::{DaemonServeOptions, query_status, serve_daemon},
+        orchestrator::HostOptions,
+    };
+    use anulus_ffi::{PeerSessionRefInfo, parse_peer_session_id};
+    use std::{os::unix::fs::PermissionsExt, sync::atomic::AtomicBool};
+
+    assert_eq!(
+        parse_peer_session_id("peer:peer_b:sess_123".into()),
+        Some(PeerSessionRefInfo {
+            peer_id: "peer_b".into(),
+            raw_session_id: "sess_123".into(),
+        })
+    );
+    assert_eq!(parse_peer_session_id("sess_local".into()), None);
+    assert_eq!(parse_peer_session_id("peer::sess_123".into()), None);
+
+    // Start remote TLS peer daemon (`peer_b`).
+    let remote_fixture = Fixture::new();
+    let remote_ws = remote_fixture.root.join(WORKSPACE);
+    fs::create_dir_all(remote_ws.join("docs")).unwrap();
+    fs::write(remote_ws.join("docs/unified.md"), "# Unified FFI Remote\n").unwrap();
+    let remote_cfg_path = remote_fixture.root.join("config.toml");
+    let remote_cfg_raw = format!(
+        "{}\n[host]\nid = \"peer-b-node\"\n\n[host.network]\nenabled = true\nlisten = \"127.0.0.1:0\"\n",
+        fs::read_to_string(&remote_cfg_path).unwrap()
+    );
+    fs::write(&remote_cfg_path, remote_cfg_raw).unwrap();
+    let remote_data = remote_fixture.root.join("data");
+    let remote_skills = remote_fixture.root.join("skills");
+    let remote_home = remote_fixture.root.clone();
+    let remote_cfg = Config::load(&remote_cfg_path, &remote_home).unwrap();
+    let remote_stop = Arc::new(AtomicBool::new(false));
+    let remote_stop_flag = remote_stop.clone();
+    let r_cfg_t = remote_cfg_path.clone();
+    let r_home_t = remote_home.clone();
+    let r_data_t = remote_data.clone();
+    let remote_server = thread::spawn(move || {
+        serve_daemon(
+            DaemonServeOptions {
+                config_path: r_cfg_t,
+                home_dir: r_home_t,
+                config: remote_cfg,
+                options: HostOptions::new(
+                    "peer-b-node",
+                    PathBuf::from("/usr/bin/false"),
+                    remote_skills,
+                )
+                .with_data_dir(r_data_t),
+                idle_timeout: Duration::from_secs(30),
+            },
+            || remote_stop_flag.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap();
+    });
+    eventually(|| {
+        query_status(&remote_cfg_path, &remote_data)
+            .is_ok_and(|status| status.running && status.tls_listen_addr.is_some())
+    });
+    let r_status = query_status(&remote_cfg_path, &remote_data).unwrap();
+    let r_listen = r_status.tls_listen_addr.unwrap();
+    let r_fp = r_status.tls_cert_sha256.unwrap();
+    let r_bundle = anulus_core::daemon::pair_client(
+        &remote_cfg_path,
+        &Config::load(&remote_cfg_path, &remote_home).unwrap(),
+        &remote_data,
+        "peer-b-node",
+        "local-host",
+    )
+    .unwrap();
+
+    // Start local shared daemon configured with `[peers.peer_b]`.
+    let local_fixture = Fixture::new();
+    let local_data = local_fixture.root.join("data");
+    let token_dir = local_data.join("daemon/peer-tokens");
+    fs::create_dir_all(&token_dir).unwrap();
+    let token_path = token_dir.join("peer_b.token");
+    fs::write(&token_path, &r_bundle.token).unwrap();
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let local_cfg_path = local_fixture.root.join("config.toml");
+    let local_cfg_raw = format!(
+        "{}\n[host]\nid = \"local-node\"\n\n[peers.peer_b]\ntransport = \"tls\"\naddress = \"{r_listen}\"\ncert_sha256 = \"{r_fp}\"\ntoken_file = \"daemon/peer-tokens/peer_b.token\"\n",
+        fs::read_to_string(&local_cfg_path).unwrap()
+    );
+    fs::write(&local_cfg_path, local_cfg_raw).unwrap();
+    let local_skills = local_fixture.root.join("skills");
+    let local_home = local_fixture.root.clone();
+    let local_cfg = Config::load(&local_cfg_path, &local_home).unwrap();
+    let local_stop = Arc::new(AtomicBool::new(false));
+    let local_stop_flag = local_stop.clone();
+    let l_cfg_t = local_cfg_path.clone();
+    let l_home_t = local_home.clone();
+    let l_data_t = local_data.clone();
+    let local_server = thread::spawn(move || {
+        serve_daemon(
+            DaemonServeOptions {
+                config_path: l_cfg_t,
+                home_dir: l_home_t,
+                config: local_cfg,
+                options: HostOptions::new(
+                    "local-node",
+                    PathBuf::from("/usr/bin/false"),
+                    local_skills,
+                )
+                .with_data_dir(l_data_t),
+                idle_timeout: Duration::from_secs(30),
+            },
+            || local_stop_flag.load(std::sync::atomic::Ordering::Acquire),
+        )
+        .unwrap();
+    });
+    eventually(|| query_status(&local_cfg_path, &local_data).is_ok_and(|status| status.running));
+
+    let lpath = |name: &str| {
+        local_fixture
+            .root
+            .join(name)
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    };
+    let handle = AnulusHostHandle::open_shared(
+        lpath("config.toml"),
+        lpath(""),
+        "local-node".into(),
+        "/usr/bin/false".into(),
+        lpath("skills"),
+        Some(lpath("data")),
+        None,
+    )
+    .unwrap();
+    assert!(handle.is_shared_daemon());
+
+    eventually(|| {
+        handle
+            .federation_overview()
+            .is_ok_and(|fed| fed.peers.iter().any(|p| p.peer_id == "peer_b" && p.online))
+    });
+
+    let fed = handle.federation_overview().unwrap();
+    assert_eq!(fed.peers.len(), 1);
+    assert_eq!(fed.peers[0].peer_id, "peer_b");
+    assert_eq!(fed.peers[0].transport, "tls");
+    assert!(fed.peers[0].online);
+    assert_eq!(
+        fed.workspace_online_peers.get(WORKSPACE),
+        Some(&vec!["peer_b".to_owned()])
+    );
+
+    let peer_sess = handle
+        .open_session_on_peer("peer_b".into(), Fixture::request())
+        .unwrap();
+    let parsed = parse_peer_session_id(peer_sess.clone()).unwrap();
+    assert_eq!(parsed.peer_id, "peer_b");
+    assert!(!parsed.raw_session_id.is_empty());
+
+    let ov = handle.overview().unwrap();
+    assert!(ov.sessions.iter().any(|s| s.session_id == peer_sess));
+    assert_eq!(
+        handle
+            .federation_overview()
+            .unwrap()
+            .session_peers
+            .get(&peer_sess)
+            .map(String::as_str),
+        Some("peer_b")
+    );
+
+    let dir = handle
+        .list_session_dir(peer_sess.clone(), "docs".into(), 100)
+        .unwrap();
+    assert_eq!(dir.session_id, peer_sess);
+    assert!(
+        dir.entries
+            .iter()
+            .any(|e| e.name == "unified.md" && e.kind == RemoteEntryKindInfo::File)
+    );
+    let file = handle
+        .read_session_file(peer_sess.clone(), "docs/unified.md".into(), 1024)
+        .unwrap();
+    assert_eq!(file.session_id, peer_sess);
+    assert_eq!(file.content.as_deref(), Some("# Unified FFI Remote\n"));
+
+    handle.kill_session(peer_sess).unwrap();
+    handle.shutdown_shared_daemon().unwrap();
+    handle.close_host();
+    local_server.join().unwrap();
+
+    anulus_core::daemon::stop_daemon(&remote_cfg_path, &remote_data, Duration::from_secs(5))
+        .unwrap();
+    remote_server.join().unwrap();
+}
