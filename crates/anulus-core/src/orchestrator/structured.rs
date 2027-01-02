@@ -605,9 +605,83 @@ impl Drop for SessionScratchGuard {
 
 type EventSubscription = (Vec<HostSessionEvent>, Receiver<HostSessionEvent>);
 
+pub(super) type SessionWake = Arc<dyn Fn() + Send + Sync>;
+
+#[must_use]
+#[derive(Default)]
+pub(super) struct WakeList(Vec<SessionWake>);
+
+impl WakeList {
+    pub(super) fn push(&mut self, wake: SessionWake) {
+        self.0.push(wake);
+    }
+
+    pub(super) fn extend(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    pub(super) fn fire(self) {
+        for wake in self.0 {
+            wake();
+        }
+    }
+}
+
+struct ViewLock(Mutex<SessionView>);
+
+struct ViewWakeGuard<'a> {
+    guard: Option<std::sync::MutexGuard<'a, SessionView>>,
+}
+
+impl ViewLock {
+    fn new(view: SessionView) -> Self {
+        Self(Mutex::new(view))
+    }
+
+    fn lock_and_wake(&self) -> ViewWakeGuard<'_> {
+        ViewWakeGuard {
+            guard: Some(self.0.lock().unwrap()),
+        }
+    }
+
+    fn lock_raw(&self) -> std::sync::MutexGuard<'_, SessionView> {
+        self.0.lock().unwrap()
+    }
+}
+
+impl std::ops::Deref for ViewWakeGuard<'_> {
+    type Target = SessionView;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("view guard alive")
+    }
+}
+
+impl std::ops::DerefMut for ViewWakeGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("view guard alive")
+    }
+}
+
+impl Drop for ViewWakeGuard<'_> {
+    fn drop(&mut self) {
+        let wakes = match self.guard.take() {
+            Some(mut guard) => {
+                let wakes = guard.take_wakes();
+                drop(guard);
+                wakes
+            }
+            None => WakeList::default(),
+        };
+        if !std::thread::panicking() {
+            wakes.fire();
+        }
+    }
+}
+
 pub(super) struct ProtocolSession {
     kind: ProtocolKind,
-    view: Arc<Mutex<SessionView>>,
+    view: Arc<ViewLock>,
     control: Sender<Control>,
     wake_pending: Arc<AtomicBool>,
     worker: JoinHandle<()>,
@@ -615,7 +689,7 @@ pub(super) struct ProtocolSession {
     started: bool,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct SessionFeedback {
     pub text: String,
     pub error: Option<String>,
@@ -634,8 +708,66 @@ struct PendingUserInput {
     option_values: BTreeMap<String, BTreeMap<String, String>>,
 }
 
+pub(super) struct HostedEventRing {
+    events: VecDeque<crate::daemon::RemoteJobEvent>,
+    next_seq: u64,
+    capacity: usize,
+}
+
+impl HostedEventRing {
+    pub(super) fn new(capacity: usize) -> Self {
+        Self {
+            events: VecDeque::new(),
+            next_seq: 1,
+            capacity: capacity.max(1),
+        }
+    }
+
+    pub(super) fn push(&mut self, event: HostSessionEvent) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.events
+            .push_back(crate::daemon::RemoteJobEvent { seq, event });
+        while self.events.len() > self.capacity {
+            self.events.pop_front();
+        }
+    }
+
+    pub(super) fn events_after(
+        &self,
+        after_seq: u64,
+        max_events: usize,
+    ) -> (Vec<crate::daemon::RemoteJobEvent>, u64, bool, u64, u64) {
+        let earliest_seq = self.events.front().map_or(0, |item| item.seq);
+        let latest_seq = self.next_seq.saturating_sub(1);
+        let mut out = Vec::new();
+        let mut last_seq = after_seq;
+        for item in &self.events {
+            if item.seq > after_seq {
+                last_seq = item.seq;
+                out.push(item.clone());
+                if out.len() >= max_events {
+                    break;
+                }
+            }
+        }
+        let next = if out.is_empty() {
+            latest_seq.max(after_seq)
+        } else {
+            last_seq
+        };
+        let has_more = self.events.back().is_some_and(|last| last.seq > next);
+        (out, next, has_more, earliest_seq, latest_seq)
+    }
+}
+
+enum SubscriberSink {
+    Channel(SyncSender<HostSessionEvent>),
+    Ring(std::sync::Weak<Mutex<HostedEventRing>>),
+}
+
 struct EventSubscriber {
-    sender: SyncSender<HostSessionEvent>,
+    sink: SubscriberSink,
     wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -675,8 +807,10 @@ struct SessionView {
     last_turn_text: String,
     last_turn_error: Option<String>,
     last_session_error: Option<String>,
+    last_idle_activity: Option<Instant>,
     history: VecDeque<HostSessionEvent>,
     subscribers: Vec<EventSubscriber>,
+    pending_wakes: Vec<SessionWake>,
     wake_supervisor: Option<Arc<Mutex<Option<thread::Thread>>>>,
 }
 
@@ -717,8 +851,10 @@ impl Default for SessionView {
             last_turn_text: String::new(),
             last_turn_error: None,
             last_session_error: None,
+            last_idle_activity: None,
             history: VecDeque::new(),
             subscribers: Vec::new(),
+            pending_wakes: Vec::new(),
             wake_supervisor: None,
         }
     }
@@ -960,6 +1096,10 @@ impl SessionView {
         self.publish_redacted(event);
     }
 
+    fn take_wakes(&mut self) -> WakeList {
+        WakeList(std::mem::take(&mut self.pending_wakes))
+    }
+
     fn publish_redacted(&mut self, event: HostSessionEvent) {
         if matches!(event, HostSessionEvent::QueueUpdated(_)) {
             self.history
@@ -972,24 +1112,25 @@ impl SessionView {
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
         }
-        let mut wakes = Vec::new();
+        let pending_wakes = &mut self.pending_wakes;
         self.subscribers.retain(|subscriber| {
-            if subscriber.sender.try_send(event.clone()).is_ok() {
-                if let Some(wake) = &subscriber.wake {
-                    wakes.push(wake.clone());
+            let keep = match &subscriber.sink {
+                SubscriberSink::Channel(sender) => sender.try_send(event.clone()).is_ok(),
+                SubscriberSink::Ring(weak) => {
+                    if let Some(ring) = weak.upgrade() {
+                        ring.lock().unwrap().push(event.clone());
+                        true
+                    } else {
+                        false
+                    }
                 }
-                true
-            } else {
-                if let Some(wake) = &subscriber.wake {
-                    wakes.push(wake.clone());
-                }
-                false
+            };
+            if let Some(wake) = &subscriber.wake {
+                pending_wakes.push(wake.clone());
             }
+            keep
         });
         self.history.push_back(event);
-        for wake in wakes {
-            wake();
-        }
     }
 
     fn has_ready_inbox(&self) -> bool {
@@ -1376,7 +1517,7 @@ impl ProtocolSession {
                 receipts: Vec::new(),
             })
             .collect();
-        let view = Arc::new(Mutex::new(SessionView {
+        let view = Arc::new(ViewLock::new(SessionView {
             secret_token: launch.secret_token.take(),
             error_filter: std::mem::take(&mut launch.error_filter),
             output_filter,
@@ -1467,10 +1608,15 @@ impl ProtocolSession {
 
     #[cfg(test)]
     pub fn enqueue(&self, text: String, origin: TurnOrigin) -> Result<()> {
-        self.enqueue_after(text, origin, None, || Ok(()))
+        self.enqueue_after(text, origin, None, || Ok(()))?.fire();
+        Ok(())
     }
 
-    pub fn enqueue_receipts(&self, text: String, receipts: Vec<UndeliveredReceipt>) -> Result<()> {
+    pub fn enqueue_receipts(
+        &self,
+        text: String,
+        receipts: Vec<UndeliveredReceipt>,
+    ) -> Result<WakeList> {
         self.enqueue_with_receipts(text, TurnOrigin::Receipt, None, receipts, || Ok(()))
     }
 
@@ -1480,7 +1626,7 @@ impl ProtocolSession {
         origin: TurnOrigin,
         extra_context: Option<String>,
         before_enqueue: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<WakeList> {
         self.enqueue_with_receipts(text, origin, extra_context, Vec::new(), before_enqueue)
     }
 
@@ -1491,9 +1637,9 @@ impl ProtocolSession {
         extra_context: Option<String>,
         receipts: Vec<UndeliveredReceipt>,
         before_enqueue: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        {
-            let mut view = self.view.lock().unwrap();
+    ) -> Result<WakeList> {
+        let wakes = {
+            let mut view = self.view.lock_raw();
             view.validate(&text)?;
             let id = view.next_queued_id;
             let next_id = id
@@ -1511,24 +1657,33 @@ impl ProtocolSession {
             if origin == TurnOrigin::User {
                 view.queue_updated();
             }
-        }
+            view.take_wakes()
+        };
         wake_session(&self.control, &self.wake_pending);
-        Ok(())
+        Ok(wakes)
     }
 
     pub fn take_orphaned_receipts(&self) -> Vec<UndeliveredReceipt> {
-        std::mem::take(&mut self.view.lock().unwrap().orphaned_receipts)
+        std::mem::take(&mut self.view.lock_raw().orphaned_receipts)
     }
 
+    #[cfg(test)]
     pub fn cancel_queued_turn(&self, id: u64) -> Option<String> {
-        let mut view = self.view.lock().unwrap();
+        let (text, wakes) = self.cancel_queued_turn_deferred(id)?;
+        wakes.fire();
+        Some(text)
+    }
+
+    pub fn cancel_queued_turn_deferred(&self, id: u64) -> Option<(String, WakeList)> {
+        let mut view = self.view.lock_raw();
         let index = view
             .inbox
             .iter()
             .position(|item| item.id == id && item.origin == TurnOrigin::User)?;
         let item = view.inbox.remove(index)?;
         view.queue_updated();
-        Some(item.text)
+        let wakes = view.take_wakes();
+        Some((item.text, wakes))
     }
 
     pub fn change_session(
@@ -1536,7 +1691,7 @@ impl ProtocolSession {
         change: SessionChange,
     ) -> Result<Receiver<anulus_agent::RuntimeResult<()>>> {
         {
-            let view = self.view.lock().unwrap();
+            let view = self.view.lock_raw();
             if matches!(
                 change,
                 SessionChange::PermissionMode(PermissionMode::Interactive)
@@ -1556,7 +1711,7 @@ impl ProtocolSession {
     }
 
     pub fn has_running_work(&self) -> bool {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         view.active
             || view.state == SessionState::Cancelling
             || !view.approvals.is_empty()
@@ -1565,18 +1720,18 @@ impl ProtocolSession {
     }
 
     pub fn replayed_entries(&self) -> Vec<ReplayedEntry> {
-        self.view.lock().unwrap().replay.clone()
+        self.view.lock_raw().replay.clone()
     }
 
     pub fn cancel(&self) -> Result<()> {
-        if !self.view.lock().unwrap().active {
+        if !self.view.lock_raw().active {
             return Err(HostError::invalid("protocol session has no active turn"));
         }
         self.send(Control::Cancel)
     }
 
     pub fn decide(&self, id: ApprovalId, decision: ApprovalDecision) -> Result<()> {
-        if !self.view.lock().unwrap().approvals.contains(&id) {
+        if !self.view.lock_raw().approvals.contains(&id) {
             return Err(HostError::invalid("protocol approval is no longer pending"));
         }
         self.send(Control::Decide(id, decision))
@@ -1593,7 +1748,7 @@ impl ProtocolSession {
     }
 
     pub fn pending_user_inputs(&self) -> Vec<UserInputRequest> {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         view.user_inputs
             .values()
             .map(|pending| {
@@ -1611,7 +1766,11 @@ impl ProtocolSession {
     }
 
     pub fn close(&self, cancel: bool) {
-        let mut view = self.view.lock().unwrap();
+        self.close_deferred(cancel).fire();
+    }
+
+    pub fn close_deferred(&self, cancel: bool) -> WakeList {
+        let mut view = self.view.lock_raw();
         if !view.closing && view.exit.is_none() {
             view.closing = true;
             view.state = SessionState::Closing;
@@ -1621,40 +1780,49 @@ impl ProtocolSession {
             view.clear_inbox();
             let _ = self.control.send(Control::Close { cancel });
         }
+        view.take_wakes()
+    }
+
+    pub fn kind(&self) -> ProtocolKind {
+        self.kind
+    }
+
+    pub fn last_idle_activity(&self) -> Option<Instant> {
+        self.view.lock_raw().last_idle_activity
     }
 
     pub fn defer_outcome(&self) -> bool {
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.view.lock_raw();
         view.outcome_pending = view.active;
         view.outcome_pending
     }
 
     pub fn is_busy(&self) -> bool {
-        self.view.lock().unwrap().active
+        self.view.lock_raw().active
     }
 
     pub fn is_idle(&self) -> bool {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         view.state == SessionState::Ready && !view.active && view.inbox.is_empty() && !view.closing
     }
 
     pub fn has_pending_inbox(&self) -> bool {
-        !self.view.lock().unwrap().inbox.is_empty()
+        !self.view.lock_raw().inbox.is_empty()
     }
 
     pub fn completed_turns(&self) -> u64 {
-        self.view.lock().unwrap().completed_turns
+        self.view.lock_raw().completed_turns
     }
 
     pub fn next_queued_turn_floor(&self) -> u64 {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         view.completed_turns
             .saturating_add(u64::from(view.active))
             .saturating_add(view.inbox.len() as u64)
     }
 
     pub fn unreported_turn(&self) -> Option<(TurnStatus, SessionFeedback)> {
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.view.lock_raw();
         if view.completed_turns <= view.last_handled_turn
             || view.state != SessionState::Ready
             || view.active
@@ -1677,7 +1845,7 @@ impl ProtocolSession {
     }
 
     pub fn exit_feedback(&self) -> SessionFeedback {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         SessionFeedback {
             text: view.last_turn_text.clone(),
             error: view
@@ -1688,25 +1856,25 @@ impl ProtocolSession {
     }
 
     pub fn awaiting_approval(&self) -> bool {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         !view.approvals.is_empty() || !view.user_inputs.is_empty()
     }
 
     pub fn was_ready(&self) -> bool {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         view.ever_ready || view.capabilities.is_some()
     }
 
     pub fn was_exit_requested(&self) -> bool {
-        self.view.lock().unwrap().exit_requested
+        self.view.lock_raw().exit_requested
     }
 
     pub fn had_abnormal_error(&self) -> bool {
-        self.view.lock().unwrap().had_abnormal_error
+        self.view.lock_raw().had_abnormal_error
     }
 
     pub fn can_retry_startup(&self) -> bool {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         !view.exit_requested
             && !view.closing
             && !view.ever_ready
@@ -1716,11 +1884,11 @@ impl ProtocolSession {
     }
 
     pub fn exit(&self) -> Option<SessionExit> {
-        self.view.lock().unwrap().exit.clone()
+        self.view.lock_raw().exit.clone()
     }
 
     pub fn overview(&self) -> ProtocolSessionOverview {
-        let view = self.view.lock().unwrap();
+        let view = self.view.lock_raw();
         let mut controls = view.controls.clone();
         view.output_filter.scrub_controls(&mut controls);
         let engine_session_id = view
@@ -1747,7 +1915,7 @@ impl ProtocolSession {
     }
 
     pub fn observed(&self) -> Observability {
-        self.view.lock().unwrap().observed.clone()
+        self.view.lock_raw().observed.clone()
     }
 
     #[cfg(test)]
@@ -1760,11 +1928,30 @@ impl ProtocolSession {
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> EventSubscription {
         let (sender, receiver) = mpsc::sync_channel(SUBSCRIBER_CHANNEL_LIMIT);
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.view.lock_raw();
         if view.exit.is_none() {
-            view.subscribers.push(EventSubscriber { sender, wake });
+            view.subscribers.push(EventSubscriber {
+                sink: SubscriberSink::Channel(sender),
+                wake,
+            });
         }
         (view.history.iter().cloned().collect(), receiver)
+    }
+
+    pub fn subscribe_ring(&self, ring: Arc<Mutex<HostedEventRing>>, wake: Option<SessionWake>) {
+        let mut view = self.view.lock_raw();
+        {
+            let mut target = ring.lock().unwrap();
+            for event in &view.history {
+                target.push(event.clone());
+            }
+        }
+        if view.exit.is_none() {
+            view.subscribers.push(EventSubscriber {
+                sink: SubscriberSink::Ring(Arc::downgrade(&ring)),
+                wake,
+            });
+        }
     }
 
     pub fn is_finished(&self) -> bool {
@@ -1779,7 +1966,7 @@ impl ProtocolSession {
         Vec<UndeliveredReceipt>,
     ) {
         let _ = self.worker.join();
-        let mut view = self.view.lock().unwrap();
+        let mut view = self.view.lock_raw();
         let history = view.history.iter().cloned().collect();
         let observed = view.observed.clone();
         let orphaned = std::mem::take(&mut view.orphaned_receipts);
@@ -1792,9 +1979,8 @@ impl ProtocolSession {
     }
 }
 
-fn fail_start(view: &Mutex<SessionView>, history: Option<&HistorySession>, error: RuntimeError) {
-    view.lock()
-        .unwrap()
+fn fail_start(view: &ViewLock, history: Option<&HistorySession>, error: RuntimeError) {
+    view.lock_and_wake()
         .publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
     session_exit(
         view,
@@ -1806,11 +1992,7 @@ fn fail_start(view: &Mutex<SessionView>, history: Option<&HistorySession>, error
     );
 }
 
-fn record_history(
-    view: &Mutex<SessionView>,
-    history: Option<&HistorySession>,
-    event: &HostSessionEvent,
-) {
+fn record_history(view: &ViewLock, history: Option<&HistorySession>, event: &HostSessionEvent) {
     let Some(history) = history else {
         return;
     };
@@ -1821,7 +2003,7 @@ fn record_history(
             ..
         })
     ) {
-        let view = view.lock().unwrap();
+        let view = view.lock_raw();
         view.observed
             .model
             .clone()
@@ -1830,19 +2012,18 @@ fn record_history(
         None
     };
     if history.record(event, observed_model).is_err() {
-        view.lock()
-            .unwrap()
+        view.lock_and_wake()
             .publish(HostSessionEvent::Agent(AgentEvent::Error(
                 RuntimeError::new(ErrorCode::InvalidConfig, "session_history"),
             )));
     }
 }
 
-fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exit: ExitOutcome) {
+fn session_exit(view: &ViewLock, history: Option<&HistorySession>, exit: ExitOutcome) {
     let event = HostSessionEvent::Agent(AgentEvent::Exited(exit));
     record_history(view, history, &event);
-    let (dropped_wakes, supervisor) = {
-        let mut view = view.lock().unwrap();
+    let supervisor = {
+        let mut view = view.lock_and_wake();
         let requested = exit.requested || view.closing;
         if !requested && (view.active || view.active_turn.is_some()) {
             view.had_abnormal_error = true;
@@ -1860,16 +2041,14 @@ fn session_exit(view: &Mutex<SessionView>, history: Option<&HistorySession>, exi
             signal: exit.signal,
         });
         view.publish(event);
-        let wakes: Vec<_> = view
+        let dropped: Vec<_> = view
             .subscribers
             .drain(..)
             .filter_map(|subscriber| subscriber.wake)
             .collect();
-        (wakes, view.supervisor_thread())
+        view.pending_wakes.extend(dropped);
+        view.supervisor_thread()
     };
-    for wake in dropped_wakes {
-        wake();
-    }
     if let Some(thread) = supervisor {
         thread.unpark();
     }
@@ -1925,7 +2104,7 @@ impl TurnAccounting {
 
 fn drain_handle_events(
     handle: &SessionHandle,
-    view: &Mutex<SessionView>,
+    view: &ViewLock,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
     interactive: Option<&InteractiveTurnRecorder>,
@@ -1961,7 +2140,7 @@ fn drain_handle_events(
 fn handle_agent_event(
     event: AgentEvent,
     handle: &SessionHandle,
-    view: &Mutex<SessionView>,
+    view: &ViewLock,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
     interactive: Option<&InteractiveTurnRecorder>,
@@ -1974,20 +2153,44 @@ fn handle_agent_event(
     }
     let event = match event {
         AgentEvent::TextDelta { turn, item, text } => {
-            view.lock().unwrap().delta(false, turn, item, text);
+            let supervisor = {
+                let mut guard = view.lock_and_wake();
+                guard.delta(false, turn, item, text);
+                if !guard.active {
+                    guard.last_idle_activity = Some(Instant::now());
+                    guard.supervisor_thread()
+                } else {
+                    None
+                }
+            };
+            if let Some(thread) = supervisor {
+                thread.unpark();
+            }
             return false;
         }
         AgentEvent::ThoughtDelta { turn, item, text } => {
-            view.lock().unwrap().delta(true, turn, item, text);
+            let supervisor = {
+                let mut guard = view.lock_and_wake();
+                guard.delta(true, turn, item, text);
+                if !guard.active {
+                    guard.last_idle_activity = Some(Instant::now());
+                    guard.supervisor_thread()
+                } else {
+                    None
+                }
+            };
+            if let Some(thread) = supervisor {
+                thread.unpark();
+            }
             return false;
         }
         event => event,
     };
     let mut event = HostSessionEvent::Agent(event);
-    let history_event = view.lock().unwrap().redact(event.clone());
+    let history_event = view.lock_raw().redact(event.clone());
     record_history(view, history, &history_event);
     let view_mutex = view;
-    let mut view = view_mutex.lock().unwrap();
+    let mut view = view_mutex.lock_and_wake();
     let mut catalog_update: Option<(SessionControls, Arc<RuntimeOutputFilter>)> = None;
     let mut interactive_event = None;
     let mut finished_turn: Option<TurnStatus> = None;
@@ -2133,9 +2336,25 @@ fn handle_agent_event(
                 }
                 finished_turn = Some(*status);
             }
+            AgentEvent::ToolUpdated(_) | AgentEvent::PlanUpdated { .. } if !view.active => {
+                view.last_idle_activity = Some(Instant::now());
+            }
             _ => {}
         }
     }
+    let mut wake_supervisor_thread = if !view.active
+        && matches!(
+            &event,
+            HostSessionEvent::Agent(
+                AgentEvent::ToolUpdated(_)
+                    | AgentEvent::PlanUpdated { .. }
+                    | AgentEvent::UsageUpdated { .. }
+            )
+        ) {
+        view.supervisor_thread()
+    } else {
+        None
+    };
     let finished_event = match finished_turn {
         Some(status) => Some((status, event)),
         None => {
@@ -2148,14 +2367,13 @@ fn handle_agent_event(
         let _ = recorder
             .store
             .record_if_changed(&recorder.engine, &controls, &filter);
-        view = view_mutex.lock().unwrap();
+        view = view_mutex.lock_and_wake();
     }
     if let (Some(recorder), Some(event)) = (interactive, interactive_event) {
         drop(view);
         recorder.append(&event);
-        view = view_mutex.lock().unwrap();
+        view = view_mutex.lock_and_wake();
     }
-    let mut wake_supervisor_thread = None;
     if let Some((status, event)) = finished_event {
         let redacted_event = view.redact(event);
         if let Some(history) = history {
@@ -2169,7 +2387,7 @@ fn handle_agent_event(
             let filter = view.output_filter.clone();
             drop(view);
             history.flush_turn_transcript(&events, &replay, &filter);
-            view = view_mutex.lock().unwrap();
+            view = view_mutex.lock_and_wake();
         }
         // Publish Ready only after the interactive turn is durably appended,
         // its transcript is flushed, and its ledger cache entry is invalidated.
@@ -2194,7 +2412,7 @@ fn handle_agent_event(
 /// `Disconnected` so the worker thread cannot stall emitting terminal events, then join it.
 fn close_and_drain(
     handle: &SessionHandle,
-    view: &Mutex<SessionView>,
+    view: &ViewLock,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
     interactive: Option<&InteractiveTurnRecorder>,
@@ -2243,7 +2461,7 @@ fn run_session(
     commands: &Receiver<Control>,
     wake_tx: &Sender<Control>,
     wake_pending: Arc<AtomicBool>,
-    view: &Mutex<SessionView>,
+    view: &ViewLock,
     history: Option<&HistorySession>,
     catalog: Option<&CatalogRecorder>,
     interactive: Option<&InteractiveTurnRecorder>,
@@ -2269,7 +2487,7 @@ fn run_session(
             return;
         }
         {
-            let mut view = view.lock().unwrap();
+            let mut view = view.lock_raw();
             if !view.closing {
                 let state = handle.state();
                 // The runtime flips to Ready before emitting Ready/TurnFinished.
@@ -2288,7 +2506,7 @@ fn run_session(
                 Control::Start | Control::Wake => continue,
                 Control::Change(change, reply) => {
                     {
-                        let mut view = view.lock().unwrap();
+                        let mut view = view.lock_raw();
                         if view.closing {
                             let _ = reply.send(Err(RuntimeError::new(
                                 ErrorCode::TransportClosed,
@@ -2313,7 +2531,7 @@ fn run_session(
                         &mut usage,
                     );
                     {
-                        let mut view = view.lock().unwrap();
+                        let mut view = view.lock_raw();
                         view.interrupt_control = None;
                         view.permission_mode = handle.permission_mode();
                         view.controls = handle.controls();
@@ -2329,7 +2547,7 @@ fn run_session(
                     .map_or(Ok(()), |turn| handle.cancel(turn.id)),
                 Control::Decide(id, decision) => handle.decide(id, decision),
                 Control::RespondUserInput(id, mut response, reply) => {
-                    let prepared = view.lock().unwrap().prepare_user_input(id, &mut response);
+                    let prepared = view.lock_raw().prepare_user_input(id, &mut response);
                     let result = prepared.and_then(|()| handle.respond_user_input(id, response));
                     let exited = drain_handle_events(
                         &handle,
@@ -2363,13 +2581,12 @@ fn run_session(
                 }
             };
             if let Err(error) = result {
-                view.lock()
-                    .unwrap()
+                view.lock_and_wake()
                     .publish(HostSessionEvent::Agent(AgentEvent::Error(error)));
             }
         }
         let claimed = if active.is_none() && handle.state() == SessionState::Ready {
-            view.lock().unwrap().claim_submission()
+            view.lock_and_wake().claim_submission()
         } else {
             None
         };
@@ -2388,9 +2605,9 @@ fn run_session(
                         text: item.text,
                         origin: item.origin,
                     };
-                    let event = view.lock().unwrap().redact(event);
+                    let event = view.lock_raw().redact(event);
                     record_history(view, history, &event);
-                    let mut view = view.lock().unwrap();
+                    let mut view = view.lock_and_wake();
                     let target = view.controls.current_model_id.as_deref();
                     if handle
                         .confirmed_identity()
@@ -2404,13 +2621,14 @@ fn run_session(
                     }
                     view.submitted_turns = view.submitted_turns.saturating_add(1);
                     view.active_turn = Some(turn);
+                    view.last_idle_activity = None;
                     if !view.closing {
                         view.state = SessionState::Running;
                     }
                     view.publish(event);
                 }
                 Err(error) => {
-                    let mut view = view.lock().unwrap();
+                    let mut view = view.lock_and_wake();
                     view.active = false;
                     view.active_turn = None;
                     if error.code == ErrorCode::TurnBusy && !view.closing {
@@ -2434,7 +2652,7 @@ fn run_session(
         }
         if active.is_none()
             && handle.state() == SessionState::Ready
-            && view.lock().unwrap().has_ready_inbox()
+            && view.lock_raw().has_ready_inbox()
         {
             continue;
         }
@@ -3457,6 +3675,169 @@ mod tests {
         );
         session.close(true);
         assert!(session.overview().queued_user_turns.is_empty());
+        session.join();
+    }
+
+    #[test]
+    fn hosted_event_ring_survives_burst_beyond_channel_limit() {
+        use anulus_agent::{Timeouts, Transport, TransportEvent};
+
+        struct BurstTransport {
+            pending: VecDeque<Vec<u8>>,
+        }
+
+        impl Transport for BurstTransport {
+            fn send(&mut self, frame: Vec<u8>) -> anulus_agent::RuntimeResult<()> {
+                let request: Value = serde_json::from_slice(&frame).unwrap();
+                match request["method"].as_str() {
+                    Some("initialize") => {
+                        self.pending.push_back(
+                            format!(
+                                "{}\n",
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"protocolVersion":1}})
+                            )
+                            .into_bytes(),
+                        );
+                    }
+                    Some("session/new") => {
+                        self.pending.push_back(
+                            format!(
+                                "{}\n",
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessionId":"burst-sess"}})
+                            )
+                            .into_bytes(),
+                        );
+                    }
+                    Some("session/prompt") => {
+                        // Emit > SUBSCRIBER_CHANNEL_LIMIT (1024) distinct non-delta tool updates
+                        // so a fixed 1024-slot sync_channel would overflow and evict a subscriber.
+                        for idx in 0..1_400usize {
+                            self.pending.push_back(
+                                format!(
+                                    "{}\n",
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "method": "session/update",
+                                        "params": {
+                                            "sessionId": "burst-sess",
+                                            "update": {
+                                                "sessionUpdate": "tool_call_update",
+                                                "toolCallId": format!("t-{}", idx % 32),
+                                                "title": format!("step-{idx}"),
+                                                "status": "in_progress"
+                                            }
+                                        }
+                                    })
+                                )
+                                .into_bytes(),
+                            );
+                        }
+                        self.pending.push_back(
+                            format!(
+                                "{}\n",
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "method": "session/update",
+                                    "params": {
+                                        "sessionId": "burst-sess",
+                                        "update": {
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": {"type":"text","text":"BURST-TAIL-MARKER"}
+                                        }
+                                    }
+                                })
+                            )
+                            .into_bytes(),
+                        );
+                        self.pending.push_back(
+                            format!(
+                                "{}\n",
+                                json!({"jsonrpc":"2.0","id":request["id"],"result":{"stopReason":"end_turn"}})
+                            )
+                            .into_bytes(),
+                        );
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+
+            fn receive(
+                &mut self,
+                wait: Duration,
+            ) -> anulus_agent::RuntimeResult<Option<TransportEvent>> {
+                if let Some(bytes) = self.pending.pop_front() {
+                    return Ok(Some(TransportEvent::Bytes(bytes)));
+                }
+                thread::sleep(wait.min(Duration::from_millis(5)));
+                Ok(None)
+            }
+
+            fn shutdown(&mut self, _: &Timeouts) -> anulus_agent::RuntimeResult<ExitOutcome> {
+                Ok(ExitOutcome {
+                    group_reaped: true,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let mut session = dormant_session_with_runtime(Arc::new(
+            AgentRuntime::with_transport_factory(|_: &SessionConfig| {
+                Ok(Box::new(BurstTransport {
+                    pending: VecDeque::new(),
+                }) as Box<dyn Transport>)
+            }),
+        ));
+        let ring = Arc::new(Mutex::new(HostedEventRing::new(4096)));
+        let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wake_counter = wake_hits.clone();
+        session.subscribe_ring(
+            ring.clone(),
+            Some(Arc::new(move || {
+                wake_counter.fetch_add(1, Ordering::Relaxed);
+            })),
+        );
+        session.enqueue("go".into(), TurnOrigin::Dispatch).unwrap();
+        session.activate();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let has_finished = {
+                let guard = ring.lock().unwrap();
+                let (events, _, _, _, latest) = guard.events_after(0, 4096);
+                latest > 1_400
+                    && events.iter().any(|ev| {
+                        matches!(
+                            ev.event,
+                            HostSessionEvent::Agent(AgentEvent::TurnFinished { .. })
+                        )
+                    })
+            };
+            if has_finished {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "hosted event ring did not receive post-burst TurnFinished"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let (events, _, _, _, latest) = ring.lock().unwrap().events_after(0, 4096);
+        assert!(
+            latest > 1_400,
+            "expected >1400 sequenced events, got {latest}"
+        );
+        assert!(
+            events.iter().any(|ev| matches!(
+                &ev.event,
+                HostSessionEvent::Agent(AgentEvent::TextDelta { text, .. })
+                    if text.contains("BURST-TAIL-MARKER")
+            )),
+            "ring must retain tail events after >1024 burst"
+        );
+        assert!(wake_hits.load(Ordering::Relaxed) > 1_400);
+        session.close(true);
         session.join();
     }
 }

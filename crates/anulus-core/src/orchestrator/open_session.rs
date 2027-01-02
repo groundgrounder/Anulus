@@ -209,7 +209,7 @@ fn execute_remote_open(
 }
 
 pub(super) fn open_session(
-    state: &Mutex<State>,
+    state: &StateLock,
     identity: &Identity,
     request: protocol::OpenSession,
 ) -> Result<Value> {
@@ -239,11 +239,7 @@ pub(super) fn open_session(
     execute_remote_open(&pending, federation.as_ref())
 }
 
-pub(super) fn confirm_open_session(
-    state: &Mutex<State>,
-    job_id: &str,
-    allow: bool,
-) -> Result<Value> {
+pub(super) fn confirm_open_session(state: &StateLock, job_id: &str, allow: bool) -> Result<Value> {
     let (pending, federation) = {
         let mut guard = state.lock().unwrap();
         let pending = guard

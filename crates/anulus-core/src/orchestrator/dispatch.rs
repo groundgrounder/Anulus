@@ -854,7 +854,7 @@ fn apply_subproject(root: &Path, subproject: &Path, default_path: &Path) -> Resu
 }
 
 pub(super) fn dispatch(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     identity: &Identity,
     request: Dispatch,
 ) -> Result<Value> {
@@ -941,11 +941,7 @@ pub(super) fn dispatch(
     result
 }
 
-pub(super) fn confirm_dispatch(
-    state: &Arc<Mutex<State>>,
-    job_id: &str,
-    allow: bool,
-) -> Result<Value> {
+pub(super) fn confirm_dispatch(state: &Arc<StateLock>, job_id: &str, allow: bool) -> Result<Value> {
     {
         let guard = state.lock().unwrap();
         if guard.pending_open_sessions.contains_key(job_id) {

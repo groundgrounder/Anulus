@@ -10,6 +10,38 @@ use crate::{
 use anulus_agent::{SessionState, TurnStatus};
 
 const MAX_STARTUP_RETRIES: u8 = 1;
+const MAX_ACP_CONTINUATION_PROMPTS: u8 = 3;
+const ACP_CONTINUATION_SILENCE_GRACE: Duration = Duration::from_millis(300);
+const ACP_MAX_SPONTANEOUS_WAIT: Duration = Duration::from_secs(120);
+
+pub(super) struct AcpContinuation {
+    prompts_sent: u8,
+    awaiting_turn: bool,
+    started: Instant,
+    idle_since: Instant,
+    last_activity_seen: Option<Instant>,
+    initial_feedback: SessionFeedback,
+    latest_feedback: SessionFeedback,
+}
+
+impl AcpContinuation {
+    fn into_feedback(self) -> SessionFeedback {
+        let initial = self.initial_feedback.text.trim();
+        let latest = self.latest_feedback.text.trim();
+        let text = if initial.is_empty() {
+            self.latest_feedback.text
+        } else if latest.is_empty() || latest == initial || latest.starts_with("[ANULUS CONTINUE]")
+        {
+            self.initial_feedback.text
+        } else {
+            format!("{initial} | {latest}")
+        };
+        SessionFeedback {
+            text,
+            error: self.latest_feedback.error.or(self.initial_feedback.error),
+        }
+    }
+}
 const MAX_OUTCOME_SUMMARY_BYTES: usize = 16 * 1024;
 const MAX_OUTCOME_DETAILS_BYTES: usize = 16 * 1024;
 const MAX_ARTIFACT_VERSION_BYTES: usize = 256;
@@ -148,6 +180,7 @@ impl State {
                 add_report_header(report, &job, artifact, status)?;
             }
         }
+        self.pending_acp_continuations.remove(&job.id);
         // A protocol tool call can arrive before the engine reports the calling turn's final usage.
         // Acknowledge it so the turn can end, then commit its final observation on the supervisor.
         if status != OutcomeStatus::GapBlocked
@@ -223,6 +256,7 @@ impl State {
             }
         }
         result.observed = self.observed(job);
+        self.pending_acp_continuations.remove(&job.id);
         let hosted_remote = self.is_hosted_remote_job(&job.id);
         let local_host_id = self.config.effective_host_id(&self.options.host).to_owned();
         let cross_host_verify = !hosted_remote
@@ -358,17 +392,20 @@ impl State {
         if let Some(job) = blocked {
             let mut event = self.job_event(job, EventKind::Replied, None)?;
             event.summary = Some("Resumed from the session by the user".into());
-            protocol.enqueue_after(text, TurnOrigin::User, None, || {
+            let wakes = protocol.enqueue_after(text, TurnOrigin::User, None, || {
                 self.append(&job.workspace, &event)
             })?;
             let id = job.id.clone();
+            self.defer_wakes(wakes);
+            self.pending_acp_continuations.remove(&id);
             let job = self.jobs.get_mut(&id).expect("job exists");
             job.phase = Phase::Running;
             job.result = None;
             job.gap_notified_turn = None;
         } else {
             let extra_context = self.opening_context(session_id)?;
-            protocol.enqueue_after(text, TurnOrigin::User, extra_context, || Ok(()))?;
+            let wakes = protocol.enqueue_after(text, TurnOrigin::User, extra_context, || Ok(()))?;
+            self.defer_wakes(wakes);
             if let Some(caller) = self.receipt_callers.get_mut(session_id) {
                 caller.introduced = true;
             }
@@ -412,15 +449,154 @@ impl State {
         status: TurnStatus,
         feedback: SessionFeedback,
     ) {
-        let job = &self.jobs[id];
+        let job = self.jobs[id].clone();
         self.waiting_handoff_turns.remove(id);
         if job.role == Role::L2Handoff
             && status == TurnStatus::Completed
-            && self.handoff_has_waiting_child(job)
+            && self.handoff_has_waiting_child(&job)
         {
             self.waiting_handoff_turns.insert(id.into(), feedback);
             return;
         }
+        let acp_continuable = matches!(job.role, Role::L3 | Role::Verify)
+            && status == TurnStatus::Completed
+            && feedback.error.is_none()
+            && !self.is_shutting_down()
+            && self.protocols.get(&job.session_id).is_some_and(|protocol| {
+                protocol.kind() == crate::ProtocolKind::Acp
+                    && !protocol.had_abnormal_error()
+                    && protocol.exit().is_none()
+            });
+        if acp_continuable {
+            let now = Instant::now();
+            let last_activity = self
+                .protocols
+                .get(&job.session_id)
+                .and_then(ProtocolSession::last_idle_activity);
+            if let Some(cont) = self.pending_acp_continuations.get_mut(id) {
+                cont.awaiting_turn = false;
+                cont.idle_since = now;
+                cont.last_activity_seen = last_activity;
+                cont.latest_feedback = feedback;
+            } else {
+                self.pending_acp_continuations.insert(
+                    id.to_owned(),
+                    AcpContinuation {
+                        prompts_sent: 0,
+                        awaiting_turn: false,
+                        started: now,
+                        idle_since: now,
+                        last_activity_seen: last_activity,
+                        initial_feedback: feedback.clone(),
+                        latest_feedback: feedback,
+                    },
+                );
+            }
+            return;
+        }
+        let prior_attempts = self
+            .pending_acp_continuations
+            .remove(id)
+            .map_or(0, |cont| cont.prompts_sent);
+        self.finalize_unreported_turn(id, status, feedback, prior_attempts);
+    }
+
+    pub(super) fn advance_acp_continuations(&mut self) {
+        if self.pending_acp_continuations.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let ids: Vec<String> = self.pending_acp_continuations.keys().cloned().collect();
+        for id in ids {
+            let Some(job) = self.jobs.get(&id).cloned() else {
+                self.pending_acp_continuations.remove(&id);
+                continue;
+            };
+            if job.phase != Phase::Running || self.pending_outcomes.contains_key(&id) {
+                self.pending_acp_continuations.remove(&id);
+                continue;
+            }
+            let Some(protocol) = self.protocols.get(&job.session_id) else {
+                self.pending_acp_continuations.remove(&id);
+                continue;
+            };
+            if protocol.exit().is_some() || protocol.had_abnormal_error() {
+                self.pending_acp_continuations.remove(&id);
+                continue;
+            }
+            let (awaiting_turn, idle_activity, is_idle) = (
+                self.pending_acp_continuations[&id].awaiting_turn,
+                protocol.last_idle_activity(),
+                protocol.is_idle() && !protocol.awaiting_approval(),
+            );
+            if awaiting_turn || !is_idle {
+                continue;
+            }
+            let shutting_down = self.is_shutting_down();
+            let cont = self.pending_acp_continuations.get_mut(&id).unwrap();
+            if let Some(activity) = idle_activity
+                && cont.last_activity_seen.is_none_or(|prev| activity > prev)
+                && now.duration_since(cont.started) < ACP_MAX_SPONTANEOUS_WAIT
+            {
+                cont.last_activity_seen = Some(activity);
+                cont.idle_since = now;
+                continue;
+            }
+            if now.duration_since(cont.idle_since) < ACP_CONTINUATION_SILENCE_GRACE {
+                continue;
+            }
+            let prompts_sent = cont.prompts_sent;
+            if !shutting_down && prompts_sent < MAX_ACP_CONTINUATION_PROMPTS {
+                let attempt = prompts_sent + 1;
+                let prompt = format!(
+                    "[ANULUS CONTINUE] job={} role={} attempt={}/{} | The previous turn ended without calling anulus_report_outcome. Wait for any running background tasks to finish, collect their output, finish any remaining report steps, and call anulus_report_outcome in this session.",
+                    job.id, job.role, attempt, MAX_ACP_CONTINUATION_PROMPTS
+                );
+                match self
+                    .protocols
+                    .get(&job.session_id)
+                    .expect("protocol exists")
+                    .enqueue_after(prompt, TurnOrigin::Reply, None, || Ok(()))
+                {
+                    Ok(wakes) => {
+                        let cont = self.pending_acp_continuations.get_mut(&id).unwrap();
+                        cont.prompts_sent = attempt;
+                        cont.awaiting_turn = true;
+                        cont.idle_since = now;
+                        self.defer_wakes(wakes);
+                    }
+                    Err(_) => {
+                        let cont = self.pending_acp_continuations.remove(&id).unwrap();
+                        let attempts = cont.prompts_sent;
+                        self.finalize_unreported_turn(
+                            &id,
+                            TurnStatus::Completed,
+                            cont.into_feedback(),
+                            attempts,
+                        );
+                    }
+                }
+            } else {
+                let cont = self.pending_acp_continuations.remove(&id).unwrap();
+                let attempts = cont.prompts_sent;
+                self.finalize_unreported_turn(
+                    &id,
+                    TurnStatus::Completed,
+                    cont.into_feedback(),
+                    attempts,
+                );
+            }
+        }
+    }
+
+    fn finalize_unreported_turn(
+        &mut self,
+        id: &str,
+        status: TurnStatus,
+        feedback: SessionFeedback,
+        continuation_attempts: u8,
+    ) {
+        let job = &self.jobs[id];
         let (state, reason) = match status {
             TurnStatus::Completed if job.role == Role::L3 => ("completed", ReasonCode::SpecGap),
             TurnStatus::Completed => ("completed", ReasonCode::EnvIssue),
@@ -435,7 +611,11 @@ impl State {
             result.status = OutcomeStatus::GapBlocked;
         }
         result.missing_outcome = true;
-        result.details = json!({"turn_status":state});
+        result.details = if continuation_attempts > 0 {
+            json!({"turn_status": state, "continuation_attempts": continuation_attempts})
+        } else {
+            json!({"turn_status": state})
+        };
         self.add_feedback(&mut result, feedback);
         self.commit_pending_outcome(id, result);
     }
@@ -493,12 +673,14 @@ impl State {
                 );
                 let mut event = self.job_event(&job, EventKind::Replied, None)?;
                 event.summary = Some(request.message);
-                self.protocol_session(&job.session_id)?.enqueue_after(
+                let wakes = self.protocol_session(&job.session_id)?.enqueue_after(
                     envelope,
                     TurnOrigin::Reply,
                     None,
                     || self.append(&job.workspace, &event),
                 )?;
+                self.defer_wakes(wakes);
+                self.pending_acp_continuations.remove(&job.id);
                 let live = self.jobs.get_mut(&job.id).expect("job exists");
                 live.caller_session = identity.session_id.clone();
                 live.phase = Phase::Running;
@@ -575,6 +757,7 @@ impl State {
                 }
             }
         }
+        self.pending_acp_continuations.remove(&job.id);
         let observed = self.observed(&job);
         let reason = if snapshot_violation.is_some() {
             ReasonCode::ScopeConflict
@@ -692,7 +875,8 @@ impl State {
     fn retire(&mut self, job: &Job) {
         self.registry.revoke(&job.session_id);
         if let Some(protocol) = self.protocols.get(&job.session_id) {
-            protocol.close(false);
+            let wakes = protocol.close_deferred(false);
+            self.defer_wakes(wakes);
         } else {
             self.locks.release(&job.id);
         }
@@ -705,6 +889,7 @@ impl State {
     fn finish_job(&mut self, id: &str, result: JobResult, notify_caller: bool) {
         let job = self.jobs[id].clone();
         self.waiting_handoff_turns.remove(id);
+        self.pending_acp_continuations.remove(id);
         self.pending_auto_verify.remove(id);
         self.retire(&job);
         if job.role == Role::L2Handoff {
@@ -1096,10 +1281,13 @@ impl State {
         envelope: String,
         receipts: Vec<UndeliveredReceipt>,
     ) -> Result<()> {
-        self.protocols
+        let wakes = self
+            .protocols
             .get(session_id)
             .ok_or_else(|| HostError::invalid("session is no longer active"))?
-            .enqueue_receipts(envelope, receipts)
+            .enqueue_receipts(envelope, receipts)?;
+        self.defer_wakes(wakes);
+        Ok(())
     }
 
     pub(super) fn record(&mut self, identity: &Identity, request: Record) -> Result<Value> {

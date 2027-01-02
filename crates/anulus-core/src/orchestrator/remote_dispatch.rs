@@ -67,9 +67,7 @@ pub(super) struct HostedRemoteJob {
     pub block_epoch: u64,
     pub applied_reply_ids: BTreeSet<String>,
     pub change_signal: Arc<(Mutex<u64>, Condvar)>,
-    pub event_rx: Option<mpsc::Receiver<HostSessionEvent>>,
-    pub events: VecDeque<RemoteJobEvent>,
-    pub next_seq: u64,
+    pub event_ring: Arc<Mutex<structured::HostedEventRing>>,
     pub result: Option<RemoteJobResult>,
     pub result_bundle_path: Option<PathBuf>,
     pub aborted_explicitly: bool,
@@ -83,60 +81,11 @@ impl HostedRemoteJob {
         cv.notify_all();
     }
 
-    pub(super) fn drain_events(&mut self) -> bool {
-        let Some(rx) = self.event_rx.as_ref() else {
-            return false;
-        };
-        let mut disconnected = false;
-        let mut drained = false;
-        loop {
-            match rx.try_recv() {
-                Ok(event) => {
-                    let seq = self.next_seq;
-                    self.next_seq = self.next_seq.saturating_add(1);
-                    self.events.push_back(RemoteJobEvent { seq, event });
-                    while self.events.len() > MAX_RETAINED_EVENTS {
-                        self.events.pop_front();
-                    }
-                    drained = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if disconnected {
-            self.event_rx = None;
-        }
-        if drained || disconnected {
-            self.notify_change();
-        }
-        drained
-    }
-
     fn events_after(&self, after_seq: u64) -> (Vec<RemoteJobEvent>, u64, bool, u64, u64) {
-        let earliest_seq = self.events.front().map_or(0, |item| item.seq);
-        let latest_seq = self.next_seq.saturating_sub(1);
-        let mut out = Vec::new();
-        let mut last_seq = after_seq;
-        for item in &self.events {
-            if item.seq > after_seq {
-                last_seq = item.seq;
-                out.push(item.clone());
-                if out.len() >= MAX_POLL_EVENTS {
-                    break;
-                }
-            }
-        }
-        let next = if out.is_empty() {
-            latest_seq.max(after_seq)
-        } else {
-            last_seq
-        };
-        let has_more = self.events.back().is_some_and(|last| last.seq > next);
-        (out, next, has_more, earliest_seq, latest_seq)
+        self.event_ring
+            .lock()
+            .unwrap()
+            .events_after(after_seq, MAX_POLL_EVENTS)
     }
 
     fn persisted_snapshot(&self) -> PersistedRemoteJob {
@@ -348,18 +297,20 @@ impl RemoteProxySession {
         }
     }
 
-    pub(super) fn push_event(&mut self, event: HostSessionEvent) {
+    pub(super) fn push_event(&mut self, event: HostSessionEvent) -> WakeList {
         self.events.push_back(event.clone());
         while self.events.len() > MAX_RETAINED_EVENTS {
             self.events.pop_front();
         }
+        let mut wakes = WakeList::default();
         self.subscribers.retain(|(tx, wake)| {
             let ok = tx.send(event.clone()).is_ok();
             if let Some(wake) = wake {
-                wake();
+                wakes.push(wake.clone());
             }
             ok
         });
+        wakes
     }
 
     pub(super) fn subscribe(
@@ -374,15 +325,17 @@ impl RemoteProxySession {
         (initial, rx)
     }
 
-    pub(super) fn close_subscribers(&mut self) {
+    pub(super) fn close_subscribers(&mut self) -> WakeList {
         self.finished = true;
         let subs = std::mem::take(&mut self.subscribers);
+        let mut wakes = WakeList::default();
         for (tx, wake) in subs {
             drop(tx);
             if let Some(wake) = wake {
-                wake();
+                wakes.push(wake);
             }
         }
+        wakes
     }
 }
 
@@ -518,7 +471,7 @@ fn wait_relay_or_wake(wake: &(Mutex<bool>, Condvar), duration: Duration) {
 /// Garbage-collect expired completed/unacked remote jobs, expired staging uploads,
 /// orphan job directories, and orphan `refs/anulus/incoming/*` Git refs outside the `State` lock.
 pub(super) fn gc_remote_jobs_for_state(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     store: &Arc<RemoteJobStore>,
 ) -> usize {
     let (active_ids, repo_roots, path_env) = {
@@ -963,7 +916,10 @@ impl AnulusHost {
             }
         });
 
-        let start_res = (|| -> Result<mpsc::Receiver<HostSessionEvent>> {
+        let event_ring = Arc::new(Mutex::new(structured::HostedEventRing::new(
+            MAX_RETAINED_EVENTS,
+        )));
+        let start_res = (|| -> Result<()> {
             job.access = state
                 .locks
                 .acquire(&job.lock_path, &job.id, job.role, job.access)?;
@@ -998,9 +954,7 @@ impl AnulusHost {
                 block_epoch: 0,
                 applied_reply_ids: BTreeSet::new(),
                 change_signal,
-                event_rx: None,
-                events: VecDeque::new(),
-                next_seq: 1,
+                event_ring: event_ring.clone(),
                 result: None,
                 result_bundle_path: None,
                 aborted_explicitly: false,
@@ -1020,41 +974,35 @@ impl AnulusHost {
                 permission_mode: spec.permission_mode,
                 reuse_history: false,
             })?;
-            let (_, rx) = state
+            state
                 .protocols
                 .get(&job.session_id)
                 .expect("spawned protocol session")
-                .subscribe_with_wake(Some(event_wake));
-            Ok(rx)
+                .subscribe_ring(event_ring, Some(event_wake));
+            Ok(())
         })();
 
-        let rx = match start_res {
-            Ok(rx) => rx,
-            Err(error) => {
-                state.hosted_remote_jobs.remove(&spec.job_id);
-                state.discard_launch(&remote_session_id);
-                state.locks.release(&spec.job_id);
-                drop(state);
-                git::cleanup_remote_worktree(
-                    path_env.as_deref(),
-                    &repo_root,
-                    &worktree.worktree_dir,
-                    worktree.branch.as_deref(),
-                    worktree.incoming_ref.as_deref(),
-                );
-                let _ = fs::remove_dir_all(&job_dir);
-                return Err(error);
-            }
-        };
+        if let Err(error) = start_res {
+            state.hosted_remote_jobs.remove(&spec.job_id);
+            state.discard_launch(&remote_session_id);
+            state.locks.release(&spec.job_id);
+            drop(state);
+            git::cleanup_remote_worktree(
+                path_env.as_deref(),
+                &repo_root,
+                &worktree.worktree_dir,
+                worktree.branch.as_deref(),
+                worktree.incoming_ref.as_deref(),
+            );
+            let _ = fs::remove_dir_all(&job_dir);
+            return Err(error);
+        }
 
-        let persisted = {
-            let hosted = state
-                .hosted_remote_jobs
-                .get_mut(&spec.job_id)
-                .expect("hosted job inserted");
-            hosted.event_rx = Some(rx);
-            hosted.persisted_snapshot()
-        };
+        let persisted = state
+            .hosted_remote_jobs
+            .get(&spec.job_id)
+            .expect("hosted job inserted")
+            .persisted_snapshot();
         let execution_cwd = persisted.execution_cwd.clone().unwrap_or_default();
         if let Err(error) = self.remote_job_store.put_persisted(persisted) {
             state.hosted_remote_jobs.remove(&spec.job_id);
@@ -1095,9 +1043,8 @@ impl AnulusHost {
         let deadline = Instant::now() + clamped_wait;
         loop {
             let wait_target = {
-                let mut state = self.state.lock().unwrap();
-                if let Some(hosted) = state.hosted_remote_jobs.get_mut(job_id) {
-                    hosted.drain_events();
+                let state = self.state.lock().unwrap();
+                if let Some(hosted) = state.hosted_remote_jobs.get(job_id) {
                     let (events, next_seq, has_more_events, earliest_seq, latest_seq) =
                         hosted.events_after(after_seq);
                     let remote_session_id = hosted.remote_session_id.clone();
@@ -1307,12 +1254,13 @@ impl AnulusHost {
                     json!(whitelist_additions),
                     line_text(message)
                 );
-                state.protocol_session(&job.session_id)?.enqueue_after(
+                let wakes = state.protocol_session(&job.session_id)?.enqueue_after(
                     envelope,
                     TurnOrigin::Reply,
                     None,
                     || Ok(()),
                 )?;
+                state.defer_wakes(wakes);
                 let live = state.jobs.get_mut(&job.id).expect("job exists");
                 live.phase = Phase::Running;
                 live.result = None;
@@ -1567,7 +1515,6 @@ impl State {
         };
         let store = self.remote_job_store.clone();
         if let Some(hosted) = self.hosted_remote_jobs.get_mut(job_id) {
-            hosted.drain_events();
             hosted.phase = RemoteJobPhase::GapBlocked;
             hosted.block_epoch = hosted.block_epoch.saturating_add(1).max(job.block_epoch);
             hosted.result = Some(wire_result);
@@ -1597,7 +1544,6 @@ impl State {
         let Some(hosted) = self.hosted_remote_jobs.get_mut(job_id) else {
             return;
         };
-        hosted.drain_events();
         hosted.sealing = true;
         hosted.seal_epoch = hosted.seal_epoch.saturating_add(1);
         let aborted = result.aborted || hosted.aborted_explicitly;
@@ -1722,7 +1668,7 @@ impl State {
 
 /// Perform target-side sealing off the `State` mutex and commit the finalized `RemoteJobResult`
 /// back into `State` under generation guard `seal_epoch`.
-pub(super) fn run_hosted_seal(state: Arc<Mutex<State>>, task: HostedSealTask) {
+pub(super) fn run_hosted_seal(state: Arc<StateLock>, task: HostedSealTask) {
     let path_env = task.path_env.as_deref();
     let mut seal_errors: Vec<String> = Vec::new();
     let mut preserve_target_artifacts = false;
@@ -2031,7 +1977,7 @@ fn read_bounded_utf8_report(path: &Path) -> std::result::Result<String, String> 
 }
 
 pub(super) fn dispatch_remote(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     identity: &Identity,
     request: protocol::Dispatch,
     peer_id: String,
@@ -2139,7 +2085,7 @@ fn invalidate_drifted_remote_confirmation(state: &mut State, job_id: &str, reaso
 }
 
 pub(super) fn confirm_remote_dispatch(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     job_id: &str,
     allow: bool,
 ) -> Result<Value> {
@@ -2398,7 +2344,8 @@ fn retire_remote_proxy_to_exited(
     let Some(mut proxy) = state.remote_sessions.remove(session_id) else {
         return;
     };
-    proxy.close_subscribers();
+    let wakes = proxy.close_subscribers();
+    state.defer_wakes(wakes);
     let mut events: Vec<HostSessionEvent> = proxy.events.into_iter().collect();
     let mut protocol = proxy.protocol;
     protocol.state = SessionState::Exited;
@@ -2491,7 +2438,7 @@ fn persisted_origin_record(
 }
 
 fn start_prepared_remote_job(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     job: &mut Job,
     mut meta: RemoteOriginJob,
     mode: protocol::NotifyMode,
@@ -2894,7 +2841,7 @@ fn ack_remote_best_effort(
 }
 
 fn run_origin_relay(
-    state: Arc<Mutex<State>>,
+    state: Arc<StateLock>,
     job_id: String,
     session_id: String,
     meta: RemoteOriginJob,
@@ -3049,7 +2996,7 @@ fn run_origin_relay(
 }
 
 fn run_poll_and_finalize_loop(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     job_id: &str,
     session_id: &str,
     meta: &RemoteOriginJob,
@@ -3139,10 +3086,11 @@ fn run_poll_and_finalize_loop(
         {
             let mut guard = state.lock().unwrap();
             let prev_after_seq = after_seq;
+            let mut proxy_wakes = WakeList::default();
             if let Some(proxy) = guard.remote_sessions.get_mut(session_id) {
                 for ev in poll.events {
                     after_seq = after_seq.max(ev.seq);
-                    proxy.push_event(ev.event);
+                    proxy_wakes.extend(proxy.push_event(ev.event));
                 }
                 after_seq = after_seq.max(poll.next_seq);
                 if let Some(proto) = poll.protocol {
@@ -3155,6 +3103,7 @@ fn run_poll_and_finalize_loop(
             } else {
                 after_seq = after_seq.max(poll.next_seq);
             }
+            guard.defer_wakes(proxy_wakes);
             if after_seq != prev_after_seq {
                 let _ = guard.origin_remote_store.update(job_id, |rec| {
                     rec.after_seq = after_seq;
@@ -3261,7 +3210,7 @@ fn apply_origin_gap_blocked(
 }
 
 fn fail_origin_remote_job(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     job_id: &str,
     session_id: &str,
     reason: ReasonCode,
@@ -3297,7 +3246,7 @@ fn fail_origin_remote_job(
 }
 
 fn finalize_origin_remote_job(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     job_id: &str,
     session_id: &str,
     meta: &RemoteOriginJob,
@@ -3732,7 +3681,7 @@ fn finalize_origin_remote_job(
 
 #[allow(clippy::too_many_arguments)]
 fn launch_remote_auto_verify(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     parent: &Job,
     parent_meta: &RemoteOriginJob,
     verify_target: &str,
@@ -3968,7 +3917,7 @@ fn launch_remote_auto_verify(
 
 /// Off-lock launcher for Local L3 -> Remote `verify_host` auto-verification.
 pub(super) fn run_local_to_remote_auto_verify(
-    state: Arc<Mutex<State>>,
+    state: Arc<StateLock>,
     pending: PendingRemoteAutoVerify,
 ) {
     let PendingRemoteAutoVerify {
@@ -4181,7 +4130,7 @@ pub(super) fn run_local_to_remote_auto_verify(
 
 /// Immediately clean up an origin-side remote proxy session (even when the target peer is offline)
 /// and queue a background remote cancel + ACK so the target cleans up once reachable again.
-pub(super) fn kill_remote_proxy_session(state: &Arc<Mutex<State>>, session_id: &str) -> Result<()> {
+pub(super) fn kill_remote_proxy_session(state: &Arc<StateLock>, session_id: &str) -> Result<()> {
     let cancel_task = {
         let mut guard = state.lock().unwrap();
         let Some(proxy) = guard.remote_sessions.get(session_id) else {
@@ -4232,7 +4181,7 @@ pub(super) fn kill_remote_proxy_session(state: &Arc<Mutex<State>>, session_id: &
 
 /// Best-effort off-lock remote cancel + ACK reconciler that retries across transient disconnects
 /// until the target confirms cancellation and cleans up (or the host stops).
-pub(super) fn run_remote_cancel_and_ack(state: Arc<Mutex<State>>, task: PendingRemoteCancel) {
+pub(super) fn run_remote_cancel_and_ack(state: Arc<StateLock>, task: PendingRemoteCancel) {
     let mut backoff = RELAY_BACKOFF_INITIAL;
     let started = Instant::now();
     loop {
@@ -4281,7 +4230,7 @@ pub(super) fn run_remote_cancel_and_ack(state: Arc<Mutex<State>>, task: PendingR
 }
 
 /// Reconcile any persisted outbound cross-host jobs left from before an origin restart.
-pub(super) fn recover_origin_remote_jobs(state: &Arc<Mutex<State>>) {
+pub(super) fn recover_origin_remote_jobs(state: &Arc<StateLock>) {
     let records = state.lock().unwrap().origin_remote_store.list();
     for rec in records {
         match rec.stage {
@@ -4375,7 +4324,7 @@ pub(super) fn recover_origin_remote_jobs(state: &Arc<Mutex<State>>) {
     }
 }
 
-fn recover_in_flight_origin_job(state: &Arc<Mutex<State>>, rec: PersistedOriginRemoteJob) {
+fn recover_in_flight_origin_job(state: &Arc<StateLock>, rec: PersistedOriginRemoteJob) {
     let Ok(version) = rec.brief_version.parse::<BriefVersion>() else {
         return;
     };
@@ -4552,7 +4501,7 @@ fn outcome_event_for_remote(role: Role, status: OutcomeStatus, aborted: bool) ->
 }
 
 pub(super) fn reply_remote(
-    state: &Arc<Mutex<State>>,
+    state: &Arc<StateLock>,
     identity: &Identity,
     request: protocol::Reply,
 ) -> Result<Value> {

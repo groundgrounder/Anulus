@@ -26,7 +26,7 @@ use receipts::{AckReceipt, ReceiptCaller, ReceiptStore};
 pub use status::read_configured_ledgers;
 use structured::{
     CatalogRecorder, HistorySession, InteractiveTurnRecorder, ProtocolLaunch, ProtocolSession,
-    SessionChange,
+    SessionChange, WakeList,
 };
 pub use structured::{
     HostSessionEvent, ProtocolSessionOverview, QueuedUserTurn, SessionExit, TurnOrigin,
@@ -889,9 +889,73 @@ pub(super) fn validate_data_dir_isolation(
     Ok(())
 }
 
+struct StateLock(Mutex<State>);
+
+struct StateGuard<'a> {
+    guard: Option<std::sync::MutexGuard<'a, State>>,
+}
+
+impl StateLock {
+    fn new(state: State) -> Self {
+        Self(Mutex::new(state))
+    }
+
+    fn lock(&self) -> std::sync::LockResult<StateGuard<'_>> {
+        match self.0.lock() {
+            Ok(guard) => Ok(StateGuard { guard: Some(guard) }),
+            Err(poisoned) => Err(std::sync::PoisonError::new(StateGuard {
+                guard: Some(poisoned.into_inner()),
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    fn try_lock(&self) -> std::sync::TryLockResult<StateGuard<'_>> {
+        match self.0.try_lock() {
+            Ok(guard) => Ok(StateGuard { guard: Some(guard) }),
+            Err(std::sync::TryLockError::WouldBlock) => Err(std::sync::TryLockError::WouldBlock),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Err(
+                std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(StateGuard {
+                    guard: Some(poisoned.into_inner()),
+                })),
+            ),
+        }
+    }
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_ref().expect("state guard alive")
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_mut().expect("state guard alive")
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    fn drop(&mut self) {
+        let wakes = match self.guard.take() {
+            Some(mut guard) => {
+                let wakes = guard.take_wakes();
+                drop(guard);
+                wakes
+            }
+            None => WakeList::default(),
+        };
+        if !std::thread::panicking() {
+            wakes.fire();
+        }
+    }
+}
+
 pub struct AnulusHost {
     bus: Option<Bus>,
-    state: Arc<Mutex<State>>,
+    state: Arc<StateLock>,
     stopping: Arc<AtomicBool>,
     shutdown_requested: Arc<AtomicBool>,
     supervisor: Option<JoinHandle<()>>,
@@ -1030,7 +1094,7 @@ impl AnulusHost {
         let origin_remote_store = Arc::new(crate::daemon::remote_jobs::OriginRemoteJobStore::open(
             None,
         )?);
-        let state = Arc::new(Mutex::new(State {
+        let state = Arc::new(StateLock::new(State {
             config,
             data_dir,
             output_filter,
@@ -1050,6 +1114,7 @@ impl AnulusHost {
             pending_auto_verify: BTreeMap::new(),
             pending_completions: BTreeMap::new(),
             waiting_handoff_turns: BTreeMap::new(),
+            pending_acp_continuations: BTreeMap::new(),
             sessions: BTreeMap::new(),
             closing_rollbacks: BTreeMap::new(),
             exited: BTreeMap::new(),
@@ -1081,6 +1146,7 @@ impl AnulusHost {
             overview_snapshot: None,
             local_overview_snapshot: None,
             peer_federation: None,
+            pending_wakes: WakeList::default(),
         }));
         Ok(Self {
             bus: None,
@@ -1130,7 +1196,7 @@ impl AnulusHost {
         let origin_remote_store = Arc::new(crate::daemon::remote_jobs::OriginRemoteJobStore::open(
             None,
         )?);
-        let state = Arc::new(Mutex::new(State {
+        let state = Arc::new(StateLock::new(State {
             config: cloned,
             data_dir: data_dir.map(Path::to_path_buf),
             output_filter,
@@ -1150,6 +1216,7 @@ impl AnulusHost {
             pending_auto_verify: BTreeMap::new(),
             pending_completions: BTreeMap::new(),
             waiting_handoff_turns: BTreeMap::new(),
+            pending_acp_continuations: BTreeMap::new(),
             sessions: BTreeMap::new(),
             closing_rollbacks: BTreeMap::new(),
             exited: BTreeMap::new(),
@@ -1181,6 +1248,7 @@ impl AnulusHost {
             overview_snapshot: None,
             local_overview_snapshot: None,
             peer_federation: None,
+            pending_wakes: WakeList::default(),
         }));
         Ok(Self {
             bus: None,
@@ -1554,7 +1622,7 @@ impl AnulusHost {
             data_dir.as_deref(),
             output_filter.clone(),
         ));
-        let state = Arc::new(Mutex::new(State {
+        let state = Arc::new(StateLock::new(State {
             config,
             data_dir,
             output_filter,
@@ -1574,6 +1642,7 @@ impl AnulusHost {
             pending_auto_verify: BTreeMap::new(),
             pending_completions: BTreeMap::new(),
             waiting_handoff_turns: BTreeMap::new(),
+            pending_acp_continuations: BTreeMap::new(),
             sessions: BTreeMap::new(),
             closing_rollbacks: BTreeMap::new(),
             exited: BTreeMap::new(),
@@ -1605,6 +1674,7 @@ impl AnulusHost {
             overview_snapshot: None,
             local_overview_snapshot: None,
             peer_federation: peer_federation.clone(),
+            pending_wakes: WakeList::default(),
         }));
         let weak = Arc::downgrade(&state);
         let bus = Bus::start(registry, move |identity, tool, args| {
@@ -2027,9 +2097,13 @@ impl AnulusHost {
                 .peer_client(peer_id)?
                 .cancel_queued_turn(raw_id, queued_id);
         }
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         if let Some(session) = state.protocols.get(session_id) {
-            return Ok(session.cancel_queued_turn(queued_id));
+            let Some((text, wakes)) = session.cancel_queued_turn_deferred(queued_id) else {
+                return Ok(None);
+            };
+            state.defer_wakes(wakes);
+            return Ok(Some(text));
         }
         if state.exited.contains_key(session_id) {
             return Ok(None);
@@ -2240,27 +2314,46 @@ impl AnulusHost {
         Vec<HostSessionEvent>,
         std::sync::mpsc::Receiver<HostSessionEvent>,
     )> {
+        let sub = self.subscribe_session_events_handle(session_id, wake)?;
+        Some((sub.initial, sub.receiver))
+    }
+
+    pub fn subscribe_session_events_handle(
+        &self,
+        session_id: &str,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<crate::daemon::SessionEventSubscription> {
         if let Some(remote) = &self.remote {
-            return remote.subscribe_session_events_with_wake(session_id, wake);
+            return remote.subscribe_session_events_handle(session_id, wake);
         }
         if let Some((peer_id, raw_id)) = parse_peer_session_id(session_id) {
             return self
                 .peer_client(peer_id)
                 .ok()?
-                .subscribe_session_events_with_wake(raw_id, wake);
+                .subscribe_session_events_handle(raw_id, wake);
         }
         let fallback_exit = {
             let mut state = self.state.lock().unwrap();
             if let Some(session) = state.protocols.get(session_id) {
-                return Some(session.subscribe_with_wake(wake));
+                let (initial, receiver) = session.subscribe_with_wake(wake);
+                return Some(crate::daemon::SessionEventSubscription::new(
+                    initial, receiver, None,
+                ));
             }
             if let Some(proxy) = state.remote_sessions.get_mut(session_id) {
-                return Some(proxy.subscribe(wake));
+                let (initial, receiver) = proxy.subscribe(wake);
+                return Some(crate::daemon::SessionEventSubscription::new(
+                    initial, receiver, None,
+                ));
             }
             let entry = state.exited.get(session_id)?;
             if !entry.events.is_empty() || !entry.clean_exit {
                 let (_, receiver) = std::sync::mpsc::channel();
-                return Some((entry.events.clone(), receiver));
+                return Some(crate::daemon::SessionEventSubscription::new(
+                    entry.events.clone(),
+                    receiver,
+                    None,
+                ));
             }
             entry.overview.protocol.exit.clone()
         };
@@ -2274,7 +2367,9 @@ impl AnulusHost {
             })
             .unwrap_or_default();
         let (_, receiver) = std::sync::mpsc::channel();
-        Some((events, receiver))
+        Some(crate::daemon::SessionEventSubscription::new(
+            events, receiver, None,
+        ))
     }
 
     /// Dismiss a retained exited session (and any associated session diagnostic) from host overview memory.
@@ -2351,10 +2446,12 @@ impl AnulusHost {
         self.shutdown_requested.store(true, Ordering::Release);
         let mut state = self.state.lock().unwrap();
         let mut orphaned = Vec::new();
+        let mut wakes = WakeList::default();
         for session in state.protocols.values() {
-            session.close(true);
+            wakes.extend(session.close_deferred(true));
             orphaned.extend(session.take_orphaned_receipts());
         }
+        state.defer_wakes(wakes);
         for hosted in state.hosted_remote_jobs.values() {
             hosted.notify_change();
         }
@@ -2684,6 +2781,7 @@ struct State {
     pending_auto_verify: BTreeMap<String, JobResult>,
     pending_completions: BTreeMap<String, PendingCompletion>,
     waiting_handoff_turns: BTreeMap<String, structured::SessionFeedback>,
+    pending_acp_continuations: BTreeMap<String, outcome::AcpContinuation>,
     sessions: BTreeMap<String, Session>,
     closing_rollbacks: BTreeMap<String, SessionOverview>,
     exited: BTreeMap<String, ExitedSessionEntry>,
@@ -2715,10 +2813,19 @@ struct State {
     overview_snapshot: Option<OverviewSnapshot>,
     local_overview_snapshot: Option<OverviewSnapshot>,
     peer_federation: Option<Arc<peer_federation::PeerFederation>>,
+    pending_wakes: WakeList,
 }
 
 impl State {
-    fn call(state: &Arc<Mutex<Self>>, identity: &Identity, tool: Tool, mut args: Value) -> Value {
+    pub(super) fn defer_wakes(&mut self, wakes: WakeList) {
+        self.pending_wakes.extend(wakes);
+    }
+
+    fn take_wakes(&mut self) -> WakeList {
+        std::mem::take(&mut self.pending_wakes)
+    }
+
+    fn call(state: &Arc<StateLock>, identity: &Identity, tool: Tool, mut args: Value) -> Value {
         let mut guard = state.lock().unwrap();
         if !guard.registry.contains(&identity.session_id) {
             return unauthorized();
@@ -2980,7 +3087,8 @@ impl State {
                 },
                 launch.reuse_history,
             ) {
-                protocol.close(true);
+                let wakes = protocol.close_deferred(true);
+                self.defer_wakes(wakes);
                 self.discarded_protocols.push(protocol);
                 return Err(error);
             }
@@ -3031,9 +3139,6 @@ impl State {
         {
             let _ = handle.join();
         }
-        for hosted in self.hosted_remote_jobs.values_mut() {
-            hosted.drain_events();
-        }
         if let Err(error) = self.receipts.retry() {
             self.diagnostics
                 .insert("undelivered_receipts".into(), error.to_string());
@@ -3062,7 +3167,8 @@ impl State {
         for (job_id, session_id) in retiring_pending {
             self.registry.revoke(&session_id);
             if let Some(session) = self.protocols.get(&session_id) {
-                session.close(false);
+                let wakes = session.close_deferred(false);
+                self.defer_wakes(wakes);
             } else if let Some(result) = self.pending_outcomes.remove(&job_id) {
                 self.commit_pending_outcome(&job_id, result);
             }
@@ -3101,6 +3207,7 @@ impl State {
                 self.handle_unreported_turn(&id, status, feedback);
             }
         }
+        self.advance_acp_continuations();
         let exited: Vec<_> = self
             .protocols
             .iter()
@@ -3406,6 +3513,7 @@ impl State {
             || !self.pending_outcomes.is_empty()
             || !self.pending_auto_verify.is_empty()
             || !self.pending_completions.is_empty()
+            || !self.pending_acp_continuations.is_empty()
             || !self.waiting_handoff_turns.is_empty()
             || self.protocols.values().any(ProtocolSession::is_finished)
     }
@@ -3539,7 +3647,8 @@ impl State {
     fn discard_launch(&mut self, id: &str) {
         self.registry.revoke(id);
         if let Some(protocol) = self.protocols.remove(id) {
-            protocol.close(true);
+            let wakes = protocol.close_deferred(true);
+            self.defer_wakes(wakes);
             self.discarded_protocols.push(protocol);
             if let Some(history) = &self.history
                 && let Err(error) = history.discard_start(id)
@@ -3551,15 +3660,16 @@ impl State {
     }
 
     fn kill_live_session(&mut self, id: &str) -> Result<()> {
-        let orphaned = {
+        let (wakes, orphaned) = {
             let session = self
                 .protocols
                 .get(id)
                 .ok_or_else(|| HostError::invalid("unknown live session"))?;
             self.killed_sessions.insert(id.to_owned());
-            session.close(true);
-            session.take_orphaned_receipts()
+            let wakes = session.close_deferred(true);
+            (wakes, session.take_orphaned_receipts())
         };
+        self.defer_wakes(wakes);
         if !orphaned.is_empty() {
             self.retain_receipts(Ok(orphaned));
         }

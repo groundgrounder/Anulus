@@ -4595,3 +4595,454 @@ fn ledger_cache_overview_if_changed_and_bounded_memory_work() {
     let ov = host.overview_status().unwrap();
     assert!(ov.batches.is_empty());
 }
+
+#[test]
+fn reentrant_wake_callback_queries_session_protocol_and_overview_without_deadlock() {
+    let fixture = Fixture::new();
+    let host = Arc::new(fixture.host);
+    let session = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| {
+        host.session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    let wake_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_host = host.clone();
+    let wake_session = session.clone();
+    let wake_counter = wake_count.clone();
+    let (_, rx) = host
+        .subscribe_session_events_with_wake(
+            &session,
+            Some(Arc::new(move || {
+                // Synchronously re-enter read-only host APIs from inside wake!
+                // Both State lock and SessionView lock MUST already be released.
+                let proto = wake_host.session_protocol(&wake_session);
+                assert!(proto.is_some());
+                let overview = wake_host.overview_status().unwrap();
+                assert!(!overview.workspaces.is_empty());
+                wake_counter.fetch_add(1, Ordering::AcqRel);
+            })),
+        )
+        .unwrap();
+
+    // 1. Trigger QueueUpdated (under State lock) + TurnSubmitted/TextDelta/TurnFinished (under view lock).
+    host.submit_turn(&session, "hold".into()).unwrap();
+    wait(|| {
+        host.session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Running)
+    });
+    host.submit_turn(&session, "queued-to-cancel".into())
+        .unwrap();
+    let queued_id = host
+        .session_protocol(&session)
+        .unwrap()
+        .queued_user_turns
+        .first()
+        .expect("queued turn present")
+        .id;
+    // 2. Trigger cancel_queued_turn QueueUpdated under State lock.
+    assert_eq!(
+        host.cancel_queued_turn(&session, queued_id)
+            .unwrap()
+            .as_deref(),
+        Some("queued-to-cancel")
+    );
+    // 3. Trigger cancel + TurnFinished + kill_session (close under State lock + Exited under view lock).
+    host.cancel_turn(&session).unwrap();
+    wait(|| {
+        host.session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    host.kill_session(&session).unwrap();
+    wait(|| {
+        host.session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Exited)
+    });
+    let _ = rx.try_iter().count();
+    assert!(
+        wake_count.load(Ordering::Acquire) >= 3,
+        "expected multiple re-entrant wake callbacks, got {}",
+        wake_count.load(Ordering::Acquire)
+    );
+}
+
+#[test]
+fn acp_multiturn_continuation_smoothly_finishes_l3_and_verify_and_bounds_empty_turns() {
+    let root = tempfile::tempdir().unwrap();
+    let base = root.path();
+    for dir in [
+        "root",
+        "area/prompts",
+        "area/reports",
+        "area/evidence",
+        "skills",
+        "repo",
+    ] {
+        fs::create_dir_all(base.join(dir)).unwrap();
+    }
+    fs::write(base.join("skills/level2-core.md"), "# L2\n").unwrap();
+    fs::create_dir_all(base.join("skills/level2-core")).unwrap();
+    fs::create_dir_all(base.join("skills/level3-core")).unwrap();
+    fs::create_dir_all(base.join("skills/verify-core")).unwrap();
+    fs::write(base.join("skills/level2-core/SKILL.md"), "# L2\n").unwrap();
+    fs::write(base.join("skills/level3-core/SKILL.md"), "# L3\n").unwrap();
+    fs::write(base.join("skills/verify-core/SKILL.md"), "# VERIFY\n").unwrap();
+
+    // Initialize a clean git repository for write/read-only dispatch.
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(base.join("repo"))
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    fs::write(base.join("repo/README.md"), "base\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "commit",
+        "-qm",
+        "init",
+    ]);
+
+    // Mock ACP engine that directly speaks to the Anulus Unix bus to simulate:
+    // - CONT-L3: Turn 1 ends cleanly without outcome -> Turn 2 ([ANULUS CONTINUE]) calls anulus_report_outcome(delivered)
+    // - SPONT-L3: Turn 1 ends cleanly without outcome -> background thread spontaneously streams session/update and calls anulus_report_outcome(delivered)
+    // - CONT-VER: VERIFY Turn 1 ends cleanly without outcome -> Turn 2 ([ANULUS CONTINUE]) calls anulus_report_outcome(passed)
+    // - SPIN-L3: Every turn ends cleanly without outcome -> bounded cap converges to gap_blocked
+    // - SPIN-VER: Every VERIFY turn ends cleanly without outcome -> bounded cap converges to failed
+    let mock_script = base.join("mock_acp_bg.py");
+    fs::write(
+        &mock_script,
+        r##"import json, os, socket, sys, threading, time
+from pathlib import Path
+
+session = "engine-bg-mock"
+env = {}
+
+def send_bus(tool, arguments):
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    addr = env["ANULUS_BUS_ADDR"]
+    if addr.startswith("unix://"):
+        addr = addr[len("unix://"):]
+    sock.connect(addr)
+    req = {
+        "session_id": env["ANULUS_SESSION_ID"],
+        "role": env["ANULUS_ROLE"],
+        "workspace": env["ANULUS_WORKSPACE"],
+        "token": env["ANULUS_SESSION_TOKEN"],
+        "tool": tool,
+        "arguments": arguments,
+    }
+    sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+    data = b""
+    while not data.endswith(b"\n"):
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        data += chunk
+    sock.close()
+    return json.loads(data.decode("utf-8"))
+
+def emit(obj):
+    obj["jsonrpc"] = "2.0"
+    print(json.dumps(obj), flush=True)
+
+def say(text):
+    emit({
+        "method": "session/update",
+        "params": {
+            "sessionId": session,
+            "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}},
+        },
+    })
+
+def finish(frame):
+    emit({
+        "id": frame["id"],
+        "result": {
+            "stopReason": "end_turn",
+            "modelId": "mock-acp-bg",
+            "usage": {"inputTokens": 4, "outputTokens": 2},
+        },
+    })
+
+def report_now(status, path_key):
+    report_path = Path(env[path_key])
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_path.write_text("# Report\nAll checks passed.\n", encoding="utf-8")
+    res = send_bus("anulus_report_outcome", {
+        "job_id": env["ANULUS_JOB_ID"],
+        "status": status,
+        "reason_code": "ok",
+        "report_path": str(report_path),
+        "artifact_version": "bg-v1",
+        "summary": "background task collected",
+    })
+    assert res.get("ok"), res
+
+def spontaneous_wakeup():
+    time.sleep(0.12)
+    emit({
+        "method": "session/update",
+        "params": {
+            "sessionId": session,
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "bg-build-1",
+                "title": "cargo test",
+                "status": "completed",
+                "content": [{"type": "content", "content": {"type": "text", "text": "ok"}}],
+            },
+        },
+    })
+    time.sleep(0.08)
+    say("spontaneous wakeup complete")
+    report_now("delivered", "ANULUS_REPORT_PATH")
+
+for raw in sys.stdin:
+    frame = json.loads(raw)
+    method = frame.get("method")
+    params = frame.get("params", {})
+    if method == "initialize":
+        emit({
+            "id": frame["id"],
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {"loadSession": True, "sessionCapabilities": {"close": {}}},
+            },
+        })
+    elif method in ("session/new", "session/load"):
+        env = {item["name"]: item["value"] for item in params["mcpServers"][0]["env"]}
+        emit({
+            "id": frame["id"],
+            "result": {"sessionId": session, "models": {"currentModelId": "mock-acp-bg"}},
+        })
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        brief = Path(env.get("ANULUS_BRIEF_PATH", "")).name
+        role = env.get("ANULUS_ROLE", "")
+        if text.startswith("[ANULUS START]"):
+            if role == "VERIFY" and brief.startswith("CONT-L3"):
+                say("background verification running")
+                finish(frame)
+            elif role == "VERIFY" and brief.startswith("SPONT-L3"):
+                say("still stuck on VERIFY")
+                finish(frame)
+            elif brief.startswith("CONT-L3"):
+                say("background cargo test running")
+                finish(frame)
+            elif brief.startswith("SPONT-L3"):
+                say("background cargo test started")
+                finish(frame)
+                threading.Thread(target=spontaneous_wakeup, daemon=True).start()
+            elif brief.startswith("SPIN-L3"):
+                say("still stuck on L3")
+                finish(frame)
+            else:
+                say("L2 ready")
+                finish(frame)
+        elif text.startswith("[ANULUS CONTINUE]"):
+            if role == "VERIFY" and brief.startswith("CONT-L3"):
+                say("collected background VERIFY task")
+                report_now("passed", "ANULUS_VERIFY_REPORT_PATH")
+                finish(frame)
+            elif role == "L3" and brief.startswith("CONT-L3"):
+                say("collected background L3 task")
+                report_now("delivered", "ANULUS_REPORT_PATH")
+                finish(frame)
+            else:
+                say("still no outcome")
+                finish(frame)
+        else:
+            say("ok")
+            finish(frame)
+    elif method == "session/close":
+        emit({"id": frame["id"], "result": {}})
+        break
+"##,
+    )
+    .unwrap();
+
+    for task in ["CONT-L3", "SPONT-L3", "SPIN-L3"] {
+        fs::write(
+            base.join(format!("area/prompts/{task}-v1.md")),
+            format!("# {task}\nTest ACP multi-turn background continuation.\n"),
+        )
+        .unwrap();
+    }
+
+    let cfg_source = format!(
+        r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[[level3]]
+id = "repo"
+path = "repo"
+level2 = "area"
+
+[engines.acp_bg]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {0:?}]
+enforce_landlock = false
+default_family = "mock"
+
+[engines.acp_bg_verify]
+program = "python3"
+protocol = "acp"
+protocol_args = ["-u", {0:?}]
+enforce_landlock = false
+default_family = "mock_verify"
+
+[profiles]
+general = [{{ engine = "acp_bg" }}]
+verify_standard = [{{ engine = "acp_bg_verify" }}]
+"#,
+        mock_script
+    );
+    let config = Config::parse(&cfg_source, base, base).unwrap();
+    let options = HostOptions::new(
+        "host-bg",
+        PathBuf::from("/usr/bin/false"),
+        base.join("skills"),
+    );
+    let host = AnulusHost::new(config, options).unwrap();
+    let l2 = host
+        .open_session(SessionRequest::new(Role::L2Interactive, "area", "general"))
+        .unwrap();
+    wait(|| {
+        host.session_protocol(&l2)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let l2_id = Identity {
+        session_id: l2.clone(),
+        role: Role::L2Interactive,
+        workspace: "area".into(),
+    };
+
+    let dispatch_one = |role: &str, task: &str, access: &str| -> String {
+        let mut args = json!({
+            "role": role,
+            "task_id": task,
+            "brief_version": "v1",
+            "tier": "standard",
+            "execution_cwd": base.join("repo"),
+            "access_mode": access,
+            "profile": if role == "VERIFY" { "verify_standard" } else { "general" },
+            "auto_verify": false,
+        });
+        if role == "VERIFY" {
+            args["kind"] = json!("verify");
+        }
+        let res = State::call(&host.state, &l2_id, Tool::AnulusDispatch, args);
+        assert_eq!(res["ok"], true, "{task}: {res}");
+        res["job_id"].as_str().unwrap().to_owned()
+    };
+
+    // 1. L3 continuation: Turn 1 TurnFinished -> continuation prompt -> Delivered (never GapBlocked!).
+    let cont_l3 = dispatch_one("L3", "CONT-L3", "read_only");
+    wait(|| host.state.lock().unwrap().jobs[&cont_l3].phase == Phase::Complete);
+    let res = host.state.lock().unwrap().jobs[&cont_l3]
+        .result
+        .clone()
+        .unwrap();
+    assert_eq!(
+        res.status,
+        OutcomeStatus::Delivered,
+        "CONT-L3: {}",
+        res.summary
+    );
+    assert_eq!(res.reason, ReasonCode::Ok, "CONT-L3: {}", res.summary);
+    assert!(!res.missing_outcome);
+
+    // 2. L3 spontaneous background wakeup: Turn 1 TurnFinished -> spontaneous updates -> Delivered!
+    let spont_l3 = dispatch_one("L3", "SPONT-L3", "read_only");
+    wait(|| host.state.lock().unwrap().jobs[&spont_l3].phase == Phase::Complete);
+    let res = host.state.lock().unwrap().jobs[&spont_l3]
+        .result
+        .clone()
+        .unwrap();
+    assert_eq!(
+        res.status,
+        OutcomeStatus::Delivered,
+        "SPONT-L3: {}",
+        res.summary
+    );
+    assert_eq!(res.reason, ReasonCode::Ok, "SPONT-L3: {}", res.summary);
+
+    // 3. VERIFY continuation on CONT-L3: Turn 1 TurnFinished -> continuation prompt -> Passed!
+    let cont_ver = dispatch_one("VERIFY", "CONT-L3", "read_only");
+    wait(|| host.state.lock().unwrap().jobs[&cont_ver].phase == Phase::Complete);
+    let res = host.state.lock().unwrap().jobs[&cont_ver]
+        .result
+        .clone()
+        .unwrap();
+    assert_eq!(
+        res.status,
+        OutcomeStatus::Passed,
+        "CONT-VER: {}",
+        res.summary
+    );
+    assert_eq!(res.reason, ReasonCode::Ok, "CONT-VER: {}", res.summary);
+
+    // 4. L3 continuous empty turns without outcome: deterministically converges to GapBlocked at finite cap!
+    let spin_l3 = dispatch_one("L3", "SPIN-L3", "read_only");
+    wait(|| host.state.lock().unwrap().jobs[&spin_l3].phase == Phase::GapBlocked);
+    let res = host.state.lock().unwrap().jobs[&spin_l3]
+        .result
+        .clone()
+        .unwrap();
+    assert_eq!(
+        res.status,
+        OutcomeStatus::GapBlocked,
+        "SPIN-L3: {}",
+        res.summary
+    );
+    assert_eq!(res.reason, ReasonCode::SpecGap, "SPIN-L3: {}", res.summary);
+    assert!(res.missing_outcome);
+    assert!(res.summary.contains("still stuck on L3"), "{}", res.summary);
+    assert_eq!(res.details["continuation_attempts"], json!(3));
+
+    // 5. VERIFY continuous empty turns without outcome on SPONT-L3: deterministically converges to Failed at finite cap!
+    let spin_ver = dispatch_one("VERIFY", "SPONT-L3", "read_only");
+    wait(|| host.state.lock().unwrap().jobs[&spin_ver].phase == Phase::Complete);
+    let res = host.state.lock().unwrap().jobs[&spin_ver]
+        .result
+        .clone()
+        .unwrap();
+    assert_eq!(
+        res.status,
+        OutcomeStatus::Failed,
+        "SPIN-VER: {}",
+        res.summary
+    );
+    assert_eq!(
+        res.reason,
+        ReasonCode::EnvIssue,
+        "SPIN-VER: {}",
+        res.summary
+    );
+    assert!(res.missing_outcome);
+    assert!(
+        res.summary.contains("still stuck on VERIFY"),
+        "{}",
+        res.summary
+    );
+    assert_eq!(res.details["continuation_attempts"], json!(3));
+}

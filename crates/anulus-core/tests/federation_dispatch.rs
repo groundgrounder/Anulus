@@ -2783,3 +2783,90 @@ fn stale_gap_epoch_reply_and_repo_subdir_local_verify_and_brief_drift() {
     .unwrap();
     target_handle.join().unwrap();
 }
+
+#[test]
+fn remote_proxy_reentrant_wake_callback_queries_protocol_and_overview_without_deadlock() {
+    let target = NodeFixture::new("peer-nixos", "repo", "target-checkout", true);
+    let origin = NodeFixture::new("origin-mac", "repo", "origin-checkout", false);
+    let _base = init_repo(&target.repo_dir);
+    clone_repo(&target.repo_dir, &origin.repo_dir);
+
+    let (_stop, target_handle) = target.start_daemon();
+    pair_origin_to_target(&origin, &target, "peer-nixos");
+
+    let origin_host = Arc::new(AnulusHost::new(origin.load_config(), origin.options()).unwrap());
+    let bus_addr = origin_host.bus_address();
+    let l2 = origin_host
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "domain",
+            "general",
+        ))
+        .unwrap();
+    let l2_creds = origin.wait_creds(&l2);
+
+    let gate = target.root.join("release-wake-test");
+    let brief_path = origin.domain_dir.join("prompts/WAKE-01-v1.md");
+    write_brief(
+        &brief_path,
+        "WAKE-01",
+        &format!("WAIT_FILE:{}", gate.display()),
+    );
+    let disp = invoke(
+        &bus_addr,
+        l2_creds,
+        Tool::AnulusDispatch,
+        json!({
+            "role": "L3",
+            "task_id": "WAKE-01",
+            "brief_version": "v1",
+            "brief_path": "prompts/WAKE-01-v1.md",
+            "execution_cwd": origin.repo_dir,
+            "target_host": "peer-nixos",
+            "access_mode": "write",
+            "auto_verify": false,
+        }),
+    )
+    .unwrap();
+    assert_eq!(disp["ok"], true, "{disp}");
+    let proxy_sid = disp["session_id"].as_str().unwrap().to_owned();
+
+    let wake_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wake_host = origin_host.clone();
+    let wake_sid = proxy_sid.clone();
+    let wake_counter = wake_hits.clone();
+    let (_initial, rx) = origin_host
+        .subscribe_session_events_with_wake(
+            &proxy_sid,
+            Some(Arc::new(move || {
+                // Synchronously re-enter read-only host APIs from cross-host proxy wake!
+                let _ = wake_host.session_protocol(&wake_sid);
+                let overview = wake_host.overview_status().unwrap();
+                assert!(!overview.workspaces.is_empty());
+                wake_counter.fetch_add(1, Ordering::AcqRel);
+            })),
+        )
+        .expect("subscribe to cross-host remote proxy session");
+
+    fs::write(&gate, "go\n").unwrap();
+    wait_until("WAKE-01 delivered", Duration::from_secs(20), || {
+        origin
+            .read_outcomes()
+            .iter()
+            .any(|msg| msg.contains("WAKE-01") && msg.contains("status=delivered"))
+    });
+    let _ = rx.try_iter().count();
+    assert!(
+        wake_hits.load(Ordering::Acquire) >= 1,
+        "expected cross-host proxy wake callback to fire without deadlocking"
+    );
+
+    drop(origin_host);
+    stop_daemon(
+        &target.config_path,
+        &target.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    target_handle.join().unwrap();
+}
