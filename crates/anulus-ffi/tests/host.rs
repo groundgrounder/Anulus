@@ -2635,6 +2635,70 @@ token_file = "daemon/peer-tokens/loopback.token"
         Err(AnulusFfiError::Invalid { .. })
     ));
 
+    // Thin-client isolation: all local config mutations, proxy injection, engine probing,
+    // and daemon shutdown calls MUST be rejected with Invalid before touching the remote host.
+    let remote_cfg_before = fs::read_to_string(&server_config_path).unwrap();
+    assert!(matches!(
+        peer.reload_config(),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    let rt_settings = RuntimeSettingsUpdateInput {
+        confirm_before_dispatch: false,
+        skip_auto_verify: false,
+        external_editor: None,
+        strict_direct: false,
+        proxy_toml: String::new(),
+    };
+    let current_engines = peer.configured_engines().unwrap();
+    let current_workspaces = peer.configured_workspaces().unwrap();
+    let current_profiles = peer.configured_profiles().unwrap();
+    assert!(matches!(
+        peer.save_settings_and_engines(rt_settings.clone(), current_engines.clone()),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.save_all_settings(
+            rt_settings.clone(),
+            current_workspaces.clone(),
+            current_engines.clone()
+        ),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.save_full_settings(
+            rt_settings,
+            current_workspaces,
+            current_engines.clone(),
+            current_profiles
+        ),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.set_inherited_proxy_env(HashMap::from([(
+            "HTTP_PROXY".into(),
+            "http://127.0.0.1:7890".into()
+        )])),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.probe_protocol_engine(current_engines[0].clone(), None, None, Some(1000), None),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert!(matches!(
+        peer.shutdown_shared_daemon(),
+        Err(AnulusFfiError::Invalid { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(&server_config_path).unwrap(),
+        remote_cfg_before
+    );
+    assert!(
+        query_status(&server_config_path, &data_dir)
+            .unwrap()
+            .running,
+        "remote daemon must still be running after rejected thin-client calls"
+    );
+
     peer.close_host();
 
     assert!(
@@ -2660,6 +2724,24 @@ token_file = "daemon/peer-tokens/loopback.token"
     local.shutdown_shared_daemon().unwrap();
     local.close_host();
     server.join().unwrap();
+
+    // Offline local handle (AnulusHostHandle::open, no running daemon) must still honor
+    // `[host].id` from config.toml instead of the caller-passed fallback host_id.
+    let offline_local = AnulusHostHandle::open(
+        path("config.toml"),
+        path(""),
+        "ignored-fallback-host".into(),
+        "/usr/bin/false".into(),
+        path("skills"),
+        Some(path("data")),
+        None,
+    )
+    .unwrap();
+    let offline_bundle = offline_local
+        .pair_remote_client("offline-host-id-test".into())
+        .unwrap();
+    assert_eq!(offline_bundle.host_id, "ffi-tls-node");
+    offline_local.close_host();
 }
 
 #[test]

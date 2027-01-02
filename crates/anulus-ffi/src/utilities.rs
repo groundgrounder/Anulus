@@ -8,16 +8,67 @@ use std::{
     process::Command,
 };
 
-#[uniffi::export]
-pub fn default_host_id() -> String {
-    let hostname = Command::new("/bin/hostname")
+fn find_executable_in_path(program: &OsStr, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let program_path = Path::new(program);
+    if program_path.is_absolute() {
+        let meta = fs::metadata(program_path).ok()?;
+        return (meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .then(|| program_path.to_path_buf());
+    }
+    let path = path_env?;
+    std::env::split_paths(path).find_map(|dir| {
+        let candidate = dir.join(program_path);
+        let meta = fs::metadata(&candidate).ok()?;
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(candidate)
+    })
+}
+
+fn run_hostname_command(program: &OsStr, path_env: Option<&OsStr>) -> Option<String> {
+    let resolved = find_executable_in_path(program, path_env)?;
+    Command::new(resolved)
         .output()
         .ok()
         .filter(|output| output.status.success())
         .and_then(|output| String::from_utf8(output.stdout).ok())
-        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|raw| raw.trim().to_owned())
+        .filter(|trimmed| !trimmed.is_empty())
+}
+
+fn resolve_default_host_id(
+    path_env: Option<&OsStr>,
+    fallback_bin: &Path,
+    env_hostname: Option<&str>,
+    proc_hostname: Option<&str>,
+) -> String {
+    let hostname = run_hostname_command(OsStr::new("hostname"), path_env)
+        .or_else(|| run_hostname_command(fallback_bin.as_os_str(), path_env))
+        .or_else(|| {
+            env_hostname
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| {
+            proc_hostname
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
         .unwrap_or_default();
     anulus_core::ledger::sanitize_host(&hostname)
+}
+
+#[uniffi::export]
+pub fn default_host_id() -> String {
+    let path_env = std::env::var_os("PATH");
+    let env_hostname = std::env::var("HOSTNAME").ok();
+    let proc_hostname = fs::read_to_string("/proc/sys/kernel/hostname").ok();
+    resolve_default_host_id(
+        path_env.as_deref(),
+        Path::new("/bin/hostname"),
+        env_hostname.as_deref(),
+        proc_hostname.as_deref(),
+    )
 }
 
 #[uniffi::export]
@@ -165,4 +216,55 @@ pub fn validate_config_file(
         engine_count: config.engines.len() as u64,
         profile_count: config.profiles.len() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_host_id_resolves_hostname_via_path_without_bin_hostname() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("bin");
+        fs::create_dir_all(&fake_bin).unwrap();
+        let fake_hostname = fake_bin.join("hostname");
+        fs::write(&fake_hostname, "#!/bin/sh\necho nixos-workstation\n").unwrap();
+        fs::set_permissions(&fake_hostname, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing_bin_hostname = tmp.path().join("nonexistent-bin-hostname");
+        let resolved = resolve_default_host_id(
+            Some(fake_bin.as_os_str()),
+            &missing_bin_hostname,
+            Some("env-fallback"),
+            Some("proc-fallback"),
+        );
+        assert_eq!(resolved, "nixos-workstation");
+
+        // When neither PATH hostname nor /bin/hostname exists, falls back to HOSTNAME then proc.
+        let empty_dir = tmp.path().join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let env_resolved = resolve_default_host_id(
+            Some(empty_dir.as_os_str()),
+            &missing_bin_hostname,
+            Some("env-host.local"),
+            Some("proc-host"),
+        );
+        assert_eq!(env_resolved, "env-host.local");
+
+        let proc_resolved = resolve_default_host_id(
+            Some(empty_dir.as_os_str()),
+            &missing_bin_hostname,
+            None,
+            Some("kernel-host"),
+        );
+        assert_eq!(proc_resolved, "kernel-host");
+
+        let default_fallback = resolve_default_host_id(
+            Some(empty_dir.as_os_str()),
+            &missing_bin_hostname,
+            None,
+            None,
+        );
+        assert_eq!(default_fallback, "localhost");
+    }
 }

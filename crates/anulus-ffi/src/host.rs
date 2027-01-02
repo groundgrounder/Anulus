@@ -140,6 +140,15 @@ impl OpenHost {
         convert_error(error, &self.filter)
     }
 
+    fn reject_remote_peer(&self, operation: &str) -> Result<(), AnulusFfiError> {
+        if self.host.is_remote_peer() {
+            return Err(AnulusFfiError::invalid(format!(
+                "{operation} is not available in remote peer thin-client mode"
+            )));
+        }
+        Ok(())
+    }
+
     fn stats(&self, filter: &StatsFilterInput) -> Result<StatsReport, AnulusFfiError> {
         let mut report = self
             .host
@@ -388,8 +397,15 @@ impl AnulusHostHandle {
                 AnulusFfiError::invalid("data_dir is required for client pairing")
             })?;
             let config = load_config(&open.config_path, &open.home_dir)?;
-            let bundle = pair_client(&open.config_path, &config, data_dir, &open.host_id, &label)
-                .map_err(|error| match error.kind() {
+            let effective_host_id = config.effective_host_id(&open.host_id);
+            let bundle = pair_client(
+                &open.config_path,
+                &config,
+                data_dir,
+                effective_host_id,
+                &label,
+            )
+            .map_err(|error| match error.kind() {
                 std::io::ErrorKind::InvalidInput => AnulusFfiError::invalid(error.to_string()),
                 _ => AnulusFfiError::operation(error.to_string()),
             })?;
@@ -433,7 +449,12 @@ impl AnulusHostHandle {
     }
 
     pub fn shutdown_shared_daemon(&self) -> Result<(), AnulusFfiError> {
-        self.with_host(|host| host.shutdown_shared_daemon())
+        self.with_open(|open| {
+            open.reject_remote_peer("shutdown_shared_daemon")?;
+            open.host
+                .shutdown_shared_daemon()
+                .map_err(|error| open.error(error))
+        })
     }
 
     pub fn close_host(&self) {
@@ -458,6 +479,7 @@ impl AnulusHostHandle {
         env: HashMap<String, String>,
     ) -> Result<(), AnulusFfiError> {
         self.with_open(|open| {
+            open.reject_remote_peer("set_inherited_proxy_env")?;
             open.host
                 .set_inherited_proxy_env(env.into_iter().collect())
                 .map_err(|error| match error {
@@ -479,6 +501,7 @@ impl AnulusHostHandle {
 
     pub fn reload_config(&self) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| {
+            open.reject_remote_peer("reload_config")?;
             let config = load_config(&open.config_path, &open.home_dir)?;
             open.host
                 .apply_config(config)
@@ -877,6 +900,7 @@ impl AnulusHostHandle {
         let timeout =
             Duration::from_millis(u64::from(timeout_ms.unwrap_or(8_000).clamp(500, 30_000)));
         self.with_open(|open| {
+            open.reject_remote_peer("probe_protocol_engine")?;
             let outcome = open
                 .host
                 .probe_protocol_engine(
@@ -939,6 +963,7 @@ impl AnulusHostHandle {
         engines: Vec<EngineConfigEntryInfo>,
     ) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| {
+            open.reject_remote_peer("save_settings_and_engines")?;
             let settings = settings.try_into()?;
             let entries = engine_entries(engines)?;
             open.host
@@ -959,6 +984,7 @@ impl AnulusHostHandle {
         engines: Vec<EngineConfigEntryInfo>,
     ) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| {
+            open.reject_remote_peer("save_all_settings")?;
             open.host
                 .update_all_settings(
                     settings.try_into()?,
@@ -979,6 +1005,7 @@ impl AnulusHostHandle {
         profiles: Vec<ProfileConfigEntryInfo>,
     ) -> Result<HostChoicesInfo, AnulusFfiError> {
         self.with_open(|open| {
+            open.reject_remote_peer("save_full_settings")?;
             let (profiles, descriptions) = profile_entries(profiles)?;
             open.host
                 .update_full_settings_with_descriptions(
