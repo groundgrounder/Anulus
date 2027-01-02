@@ -24,6 +24,8 @@ mod worker;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_federation;
 
 use gtk4::{gio, prelude::*};
 use i18n::{Key, Locale, text};

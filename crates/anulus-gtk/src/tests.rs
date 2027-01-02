@@ -156,7 +156,7 @@ fn lock_default_main_context() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
+pub(crate) fn run_on_test_gtk(test_fn: impl FnOnce() + Send + 'static) {
     assert_isolated_xvfb_env();
 
     type GtkJob = Box<dyn FnOnce() + Send>;
@@ -7800,8 +7800,7 @@ protocol = "acp"
         let mut backend = worker::Backend::empty();
         let err_double = backend
             .start(bad_double, &home)
-            .err()
-            .expect("broken TOML must fail Backend::start");
+            .expect_err("broken TOML must fail Backend::start");
         assert!(
             !err_double.contains(double_secret),
             "Backend::start error leaked double-quoted secret: {err_double}"
@@ -7837,8 +7836,7 @@ protocol = "acp"
         .unwrap();
         let err_single = backend
             .start(bad_single.clone(), &home)
-            .err()
-            .expect("broken single-quoted TOML must fail Backend::start");
+            .expect_err("broken single-quoted TOML must fail Backend::start");
         assert!(
             !err_single.contains(single_secret),
             "Backend::start error leaked single-quoted secret: {err_single}"

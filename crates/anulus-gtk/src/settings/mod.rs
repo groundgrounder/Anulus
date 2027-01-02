@@ -6,8 +6,8 @@ use crate::{
     sidebar, ui,
     window::{Window, alert, scroll},
     worker::{
-        Backend, Choices, Outcome, Worker, redact_literal_secrets, sanitize_credentials_in_error,
-        scrub_engine_catalog_entry,
+        Backend, Choices, Outcome, PairingBundleView, Worker, redact_literal_secrets,
+        sanitize_credentials_in_error, scrub_engine_catalog_entry,
     },
 };
 use anulus_core::{
@@ -15,6 +15,7 @@ use anulus_core::{
     RuntimeSettings, WorkspacesConfig,
     agent::{ModelOption, ThoughtLevelOption},
     config::EngineConfig,
+    daemon::PairedClientInfo,
     routing::{ProfileDescriptions, Profiles},
 };
 use gtk4::{gdk, gio, glib, pango, prelude::*};
@@ -56,6 +57,8 @@ struct SettingsSnapshot {
     fingerprint: Option<ConfigFingerprint>,
     reloaded_choices: Option<Choices>,
     reload_error: Option<String>,
+    is_remote_peer: bool,
+    paired_clients: Vec<PairedClientInfo>,
 }
 
 type SaveCallback = Box<
@@ -82,13 +85,18 @@ pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
     let home = window.home_dir().to_path_buf();
     window.worker.call::<Outcome<SettingsSnapshot>>(
         |state| {
+            let is_remote_peer = state.is_remote_peer();
             let config_path = state.config_path.clone();
-            let current_fp = (!config_path.as_os_str().is_empty())
-                .then(|| read_config_fingerprint(&config_path));
             let mut reloaded_choices = None;
             let mut reload_error = None;
-            if let (Some(prev), Some(curr)) =
-                (state.config_fingerprint.as_ref(), current_fp.as_ref())
+            let current_fp = if is_remote_peer || config_path.as_os_str().is_empty() {
+                None
+            } else {
+                Some(read_config_fingerprint(&config_path))
+            };
+            if !is_remote_peer
+                && let (Some(prev), Some(curr)) =
+                    (state.config_fingerprint.as_ref(), current_fp.as_ref())
                 && prev != curr
             {
                 match state.reload_config() {
@@ -101,10 +109,19 @@ pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
                 }
             }
             let host = state.host()?;
-            let fingerprint = state
-                .config_fingerprint
-                .clone()
-                .or_else(|| current_fp.filter(|_| reload_error.is_none()));
+            let fingerprint = if is_remote_peer {
+                None
+            } else {
+                state
+                    .config_fingerprint
+                    .clone()
+                    .or_else(|| current_fp.filter(|_| reload_error.is_none()))
+            };
+            let paired_clients = if is_remote_peer {
+                Vec::new()
+            } else {
+                state.list_paired_clients().unwrap_or_default()
+            };
             Ok(SettingsSnapshot {
                 runtime: host.runtime_settings(),
                 workspaces: host.configured_workspaces(),
@@ -116,6 +133,8 @@ pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
                 fingerprint,
                 reloaded_choices,
                 reload_error,
+                is_remote_peer,
+                paired_clients,
             })
         },
         glib::clone!(
@@ -212,6 +231,18 @@ pub(crate) struct SettingsController {
     direct: adw::SwitchRow,
     proxy: gtk4::TextBuffer,
     external: adw::EntryRow,
+    is_remote_peer: bool,
+    #[cfg(test)]
+    pairing_group: adw::PreferencesGroup,
+    pairing_label_entry: adw::EntryRow,
+    pairing_create_btn: gtk4::Button,
+    pairing_error_label: gtk4::Label,
+    pairing_bundle_box: gtk4::Box,
+    pairing_clients_list: gtk4::ListBox,
+    pairing_bundle: RefCell<Option<PairingBundleView>>,
+    pairing_clients: RefCell<Vec<PairedClientInfo>>,
+    pairing_req_gen: Cell<u64>,
+    pairing_busy: Cell<bool>,
     // Tab 2: Workspaces controls
     ws_l1_id: gtk4::Entry,
     ws_l1_path: gtk4::Entry,
@@ -439,6 +470,37 @@ fn present_dialog(
     }
     files_group.add(&external);
     general_page.add(&files_group);
+
+    let pairing_group = adw::PreferencesGroup::builder()
+        .title(text(Key::PairingGroupTitle))
+        .visible(!snapshot.is_remote_peer)
+        .build();
+    let pairing_label_entry = adw::EntryRow::builder()
+        .title(text(Key::PairingLabelPlaceholder))
+        .build();
+    let pairing_create_btn = gtk4::Button::with_label(text(Key::PairingCreateBtn));
+    pairing_create_btn.add_css_class("suggested-action");
+    pairing_create_btn.set_valign(gtk4::Align::Center);
+    pairing_label_entry.add_suffix(&pairing_create_btn);
+    pairing_group.add(&pairing_label_entry);
+
+    let pairing_error_label = ui::wrapping_label_styled(None, &["pairing-error-label"]);
+    pairing_error_label.set_visible(false);
+    pairing_error_label.set_margin_top(6);
+    pairing_group.add(&pairing_error_label);
+
+    let pairing_bundle_box = ui::vbox(0, &["pairing-bundle-wrap"]);
+    pairing_bundle_box.set_visible(false);
+    pairing_bundle_box.set_margin_top(8);
+    pairing_group.add(&pairing_bundle_box);
+
+    let pairing_clients_list = gtk4::ListBox::new();
+    pairing_clients_list.set_selection_mode(gtk4::SelectionMode::None);
+    pairing_clients_list.add_css_class("boxed-list");
+    pairing_clients_list.set_margin_top(8);
+    pairing_group.add(&pairing_clients_list);
+
+    general_page.add(&pairing_group);
     dialog.add(&general_page);
 
     // ===== Tab 2: Workspaces =====
@@ -828,8 +890,10 @@ fn present_dialog(
     );
     let initial_selected_profile = initial_profiles.first().map(|p| p.key);
 
-    let initial_stamp = (!snapshot.config_path.as_os_str().is_empty())
+    let initial_stamp = (!snapshot.is_remote_peer && !snapshot.config_path.as_os_str().is_empty())
         .then(|| crate::settings::model::read_file_meta_stamp(&snapshot.config_path));
+    let initial_is_remote_peer = snapshot.is_remote_peer;
+    let initial_paired_clients = snapshot.paired_clients;
     let controller = Rc::new(SettingsController {
         dialog: dialog.downgrade(),
         worker,
@@ -844,6 +908,18 @@ fn present_dialog(
         direct,
         proxy,
         external,
+        is_remote_peer: initial_is_remote_peer,
+        #[cfg(test)]
+        pairing_group,
+        pairing_label_entry,
+        pairing_create_btn,
+        pairing_error_label,
+        pairing_bundle_box,
+        pairing_clients_list,
+        pairing_bundle: RefCell::new(None),
+        pairing_clients: RefCell::new(initial_paired_clients),
+        pairing_req_gen: Cell::new(0),
+        pairing_busy: Cell::new(false),
         ws_l1_id,
         ws_l1_path,
         ws_l2_list,
@@ -959,6 +1035,7 @@ fn present_dialog(
         &add_verify_btn,
     );
     controller.switch_to_tab(initial_tab);
+    controller.rebuild_pairing_clients_list();
     controller.populate_workspaces_ui();
     controller.rebuild_configured_list();
     controller.populate_detail_form();
@@ -1004,7 +1081,7 @@ fn present_dialog(
     let mut poll_source = None;
     let mut config_monitor: Option<(gio::FileMonitor, glib::SignalHandlerId)> = None;
     let mut parent_active_sig: Option<(glib::WeakRef<gtk4::Window>, glib::SignalHandlerId)> = None;
-    if !controller.config_path.as_os_str().is_empty() {
+    if !controller.is_remote_peer && !controller.config_path.as_os_str().is_empty() {
         let gfile = gio::File::for_path(&controller.config_path);
         if let Ok(monitor) = gfile.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
         {
@@ -1200,6 +1277,9 @@ fn append_env_editor(
 impl SettingsController {
     fn mark_closed(&self) {
         self.closed.set(true);
+        self.clear_pairing_bundle();
+        self.pairing_req_gen
+            .set(self.pairing_req_gen.get().wrapping_add(1));
         self.probe_generation
             .set(self.probe_generation.get().wrapping_add(1));
         self.reload_generation
@@ -1303,6 +1383,22 @@ impl SettingsController {
             #[weak(rename_to = this)]
             self,
             move |_| invalidate_proxy(&this)
+        ));
+
+        // Pairing signals
+        on_click!(self.pairing_create_btn, |this| this.create_paired_client());
+        self.pairing_label_entry
+            .connect_entry_activated(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.create_paired_client()
+            ));
+        self.pairing_label_entry.connect_changed(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |_| {
+                this.pairing_error_label.set_visible(false);
+            }
         ));
 
         // Workspaces L1 signals
@@ -1496,10 +1592,225 @@ impl SettingsController {
             .and_then(|root| root.downcast::<gtk4::Window>().ok())
     }
 
+    // ===== Client pairing (local host only) =====
+
+    fn clear_pairing_bundle(&self) {
+        if let Some(mut bundle) = self.pairing_bundle.borrow_mut().take() {
+            bundle.token.clear();
+        }
+        crate::window::clear(&self.pairing_bundle_box);
+        self.pairing_bundle_box.set_visible(false);
+    }
+
+    fn show_pairing_error(&self, message: &str, detail: Option<&str>) {
+        self.pairing_error_label.set_text(message);
+        self.pairing_error_label.set_tooltip_text(detail);
+        self.pairing_error_label.set_visible(true);
+    }
+
+    fn create_paired_client(self: &Rc<Self>) {
+        if self.is_remote_peer || self.closed.get() || self.pairing_busy.get() {
+            return;
+        }
+        let label = self.pairing_label_entry.text().trim().to_owned();
+        if label.is_empty() {
+            self.show_pairing_error(text(Key::PairingLabelRequired), None);
+            return;
+        }
+        self.pairing_error_label.set_visible(false);
+        self.pairing_busy.set(true);
+        self.pairing_create_btn.set_sensitive(false);
+        let req_gen = self.pairing_req_gen.get().wrapping_add(1);
+        self.pairing_req_gen.set(req_gen);
+        self.worker
+            .call::<Outcome<(PairingBundleView, Vec<PairedClientInfo>)>>(
+                move |state| {
+                    let bundle = state.pair_remote_client(&label)?;
+                    let clients = state.list_paired_clients()?;
+                    Ok((bundle, clients))
+                },
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |result| {
+                        if this.closed.get() || this.pairing_req_gen.get() != req_gen {
+                            return;
+                        }
+                        this.pairing_busy.set(false);
+                        this.pairing_create_btn.set_sensitive(true);
+                        match result {
+                            Ok((bundle, clients)) => {
+                                this.pairing_label_entry.set_text("");
+                                this.pairing_error_label.set_visible(false);
+                                *this.pairing_clients.borrow_mut() = clients;
+                                this.rebuild_pairing_clients_list();
+                                this.render_pairing_bundle(bundle);
+                            }
+                            Err(detail) => {
+                                this.show_pairing_error(text(Key::PairingError), Some(&detail));
+                            }
+                        }
+                    }
+                ),
+            );
+    }
+
+    fn revoke_paired_client(self: &Rc<Self>, client_id: String) {
+        if self.is_remote_peer || self.closed.get() || self.pairing_busy.get() {
+            return;
+        }
+        self.pairing_error_label.set_visible(false);
+        self.pairing_busy.set(true);
+        let req_gen = self.pairing_req_gen.get().wrapping_add(1);
+        self.pairing_req_gen.set(req_gen);
+        let revoked_id = client_id.clone();
+        self.worker.call::<Outcome<(bool, Vec<PairedClientInfo>)>>(
+            move |state| {
+                let ok = state.revoke_paired_client(&client_id)?;
+                let clients = state.list_paired_clients()?;
+                Ok((ok, clients))
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if this.closed.get() || this.pairing_req_gen.get() != req_gen {
+                        return;
+                    }
+                    this.pairing_busy.set(false);
+                    match result {
+                        Ok((_, clients)) => {
+                            let clear_bundle = this
+                                .pairing_bundle
+                                .borrow()
+                                .as_ref()
+                                .is_some_and(|b| b.client_id == revoked_id);
+                            if clear_bundle {
+                                this.clear_pairing_bundle();
+                            }
+                            *this.pairing_clients.borrow_mut() = clients;
+                            this.rebuild_pairing_clients_list();
+                        }
+                        Err(detail) => {
+                            this.show_pairing_error(text(Key::PairingError), Some(&detail));
+                        }
+                    }
+                }
+            ),
+        );
+    }
+
+    fn copy_pairing_value(&self, value: &str) {
+        if value.is_empty() {
+            return;
+        }
+        if let Some(display) = gdk::Display::default() {
+            display.clipboard().set_text(value);
+        }
+        if let Some(dialog) = self.dialog.upgrade() {
+            dialog.add_toast(adw::Toast::new(text(Key::CopiedMessage)));
+        }
+    }
+
+    fn render_pairing_bundle(self: &Rc<Self>, bundle: PairingBundleView) {
+        crate::window::clear(&self.pairing_bundle_box);
+        let card = ui::vbox(0, &["card", "pairing-bundle-card"]);
+        let header = ui::hbox(8, &["pairing-bundle-header"]);
+        let title = ui::label(Some(text(Key::PairingBundleTitle)), &["heading"], 0.0);
+        title.set_hexpand(true);
+        header.append(&title);
+        card.append(&header);
+        card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+
+        let rows = [
+            (Key::PairingAddressLabel, bundle.listen.clone()),
+            (Key::PairingFingerprintLabel, bundle.cert_sha256.clone()),
+            (Key::PairingClientIdLabel, bundle.client_id.clone()),
+            (Key::PairingTokenLabel, bundle.token.clone()),
+        ];
+        for (idx, (key, value)) in rows.into_iter().enumerate() {
+            if idx > 0 {
+                card.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
+            }
+            let row = ui::hbox(8, &["pairing-bundle-row"]);
+            let label = ui::label(Some(text(key)), &["dim-label", "pairing-field-label"], 0.0);
+            label.set_width_request(92);
+            let value_lbl = ui::ellipsized_label(
+                Some(&value),
+                &["pairing-mono-value"],
+                0.0,
+                true,
+                pango::EllipsizeMode::Middle,
+            );
+            value_lbl.set_selectable(true);
+            let copy_btn = gtk4::Button::with_label(text(Key::PairingCopyBtn));
+            copy_btn.add_css_class("flat");
+            copy_btn.add_css_class("compact-btn");
+            copy_btn.set_valign(gtk4::Align::Center);
+            let copy_val = value.clone();
+            copy_btn.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.copy_pairing_value(&copy_val)
+            ));
+            row.append(&label);
+            row.append(&value_lbl);
+            row.append(&copy_btn);
+            card.append(&row);
+        }
+        *self.pairing_bundle.borrow_mut() = Some(bundle);
+        self.pairing_bundle_box.append(&card);
+        self.pairing_bundle_box.set_visible(true);
+    }
+
+    fn rebuild_pairing_clients_list(self: &Rc<Self>) {
+        ui::clear_list_box(&self.pairing_clients_list);
+        let clients = self.pairing_clients.borrow().clone();
+        if clients.is_empty() {
+            let empty = adw::ActionRow::builder()
+                .title(text(Key::PairingEmptyLabel))
+                .build();
+            empty.add_css_class("dim-label");
+            self.pairing_clients_list.append(&empty);
+            return;
+        }
+        for client in clients {
+            let status_text = if client.revoked {
+                text(Key::PairingStatusRevoked)
+            } else {
+                text(Key::PairingStatusActive)
+            };
+            let timestamp = client
+                .created_at
+                .split('T')
+                .next()
+                .unwrap_or(&client.created_at);
+            let subtitle = format!("{status_text} · {timestamp}");
+            let row = adw::ActionRow::builder()
+                .title(&client.label)
+                .subtitle(&subtitle)
+                .build();
+            if !client.revoked {
+                let revoke_btn = gtk4::Button::with_label(text(Key::PairingRevokeBtn));
+                revoke_btn.add_css_class("destructive-action");
+                revoke_btn.add_css_class("compact-btn");
+                revoke_btn.set_valign(gtk4::Align::Center);
+                let client_id = client.client_id.clone();
+                revoke_btn.connect_clicked(glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move |_| this.revoke_paired_client(client_id.clone())
+                ));
+                row.add_suffix(&revoke_btn);
+            }
+            self.pairing_clients_list.append(&row);
+        }
+    }
+
     // ===== External config.toml change detection & reload =====
 
     pub(crate) fn check_external_change(self: &Rc<Self>) {
-        if self.config_path.as_os_str().is_empty() || self.saving.get() {
+        if self.is_remote_peer || self.config_path.as_os_str().is_empty() || self.saving.get() {
             return;
         }
         let expected = self.loaded_fingerprint.borrow().clone();
@@ -1544,7 +1855,11 @@ impl SettingsController {
     }
 
     pub(crate) fn reload_from_disk(self: &Rc<Self>) {
-        if self.closed.get() || self.config_path.as_os_str().is_empty() || self.saving.get() {
+        if self.is_remote_peer
+            || self.closed.get()
+            || self.config_path.as_os_str().is_empty()
+            || self.saving.get()
+        {
             return;
         }
         let generation = self.reload_generation.get().wrapping_add(1);
@@ -1572,6 +1887,8 @@ impl SettingsController {
                         fingerprint,
                         reloaded_choices: None,
                         reload_error: None,
+                        is_remote_peer: false,
+                        paired_clients: state.list_paired_clients().unwrap_or_default(),
                     },
                     choices,
                 ))
@@ -4269,6 +4586,9 @@ pub(crate) fn save_settings_submission(
     let choices = Choices {
         profiles: validated.profiles.keys().cloned().collect(),
         engines: validated.engines.keys().cloned().collect(),
+        configured_peers: state.configured_peers(),
+        is_remote_peer: state.is_remote_peer(),
+        remote_peer_id: state.remote_peer_id(),
     };
     state
         .host()
@@ -4363,6 +4683,8 @@ impl SettingsTestHandle {
             fingerprint,
             reloaded_choices: None,
             reload_error: None,
+            is_remote_peer: false,
+            paired_clients: Vec::new(),
         };
         let (controller, dialog) = present_dialog(
             parent,
@@ -4411,6 +4733,56 @@ impl SettingsController {
 
     pub(crate) fn skip_auto_verify_active(&self) -> bool {
         self.skip_auto_verify.is_active()
+    }
+
+    pub(crate) fn pairing_group_visible(&self) -> bool {
+        self.pairing_group.is_visible()
+    }
+
+    pub(crate) fn pairing_error_visible(&self) -> bool {
+        self.pairing_error_label.is_visible()
+    }
+
+    pub(crate) fn pairing_error_text(&self) -> String {
+        self.pairing_error_label.text().into()
+    }
+
+    pub(crate) fn pairing_bundle_visible(&self) -> bool {
+        self.pairing_bundle_box.is_visible()
+    }
+
+    pub(crate) fn pairing_bundle_token(&self) -> Option<String> {
+        self.pairing_bundle
+            .borrow()
+            .as_ref()
+            .map(|b| b.token.clone())
+    }
+
+    pub(crate) fn pairing_bundle_client_id(&self) -> Option<String> {
+        self.pairing_bundle
+            .borrow()
+            .as_ref()
+            .map(|b| b.client_id.clone())
+    }
+
+    pub(crate) fn set_pairing_label(&self, value: &str) {
+        self.pairing_label_entry.set_text(value);
+    }
+
+    pub(crate) fn click_pairing_create(&self) {
+        self.pairing_create_btn.emit_clicked();
+    }
+
+    pub(crate) fn pairing_clients_snapshot(&self) -> Vec<PairedClientInfo> {
+        self.pairing_clients.borrow().clone()
+    }
+
+    pub(crate) fn pairing_clients_list(&self) -> &gtk4::ListBox {
+        &self.pairing_clients_list
+    }
+
+    pub(crate) fn trigger_revoke_client(self: &Rc<Self>, client_id: String) {
+        self.revoke_paired_client(client_id);
     }
 
     pub(crate) fn set_skip_auto_verify_active(&self, active: bool) {

@@ -10,7 +10,8 @@ use crate::{
     tray::{GtkSleepInhibitor, SleepInhibitor, TrayCallbacks, TrayController},
     ui, views,
     worker::{
-        Choices, InitConfigError, Outcome, StartupOutcome, Worker, sanitize_credentials_in_error,
+        Choices, InitConfigError, Outcome, PeerEntry, StartupOutcome, Worker,
+        sanitize_credentials_in_error,
     },
 };
 use anulus_core::{
@@ -503,6 +504,14 @@ pub struct Window {
     pub expanded: RefCell<BTreeSet<(String, String)>>,
     pub collapsed_workspaces: RefCell<BTreeSet<String>>,
     pub ui_prefs: Rc<UiPrefsStore>,
+    host_switcher_bar: gtk4::Box,
+    host_switcher: gtk4::MenuButton,
+    host_switcher_label: gtk4::Label,
+    host_switcher_menu_labels: RefCell<Vec<String>>,
+    configured_peers: RefCell<Vec<PeerEntry>>,
+    is_remote_peer: Cell<bool>,
+    remote_peer_id: RefCell<Option<String>>,
+    host_switch_gen: Cell<u64>,
     left: adw::OverlaySplitView,
     right: adw::OverlaySplitView,
     start_controls: gtk4::WindowControls,
@@ -631,8 +640,39 @@ impl Window {
         let left_start_controls_slot = left_header.start_controls_slot.clone();
         left_pane.add_top_bar(&left_header.widget);
 
+        let host_switcher_bar = ui::vbox(0, &["host-switcher-bar"]);
+        host_switcher_bar.set_visible(false);
+        let host_switcher = gtk4::MenuButton::new();
+        host_switcher.add_css_class("flat");
+        host_switcher.add_css_class("host-switcher-btn");
+        host_switcher.set_hexpand(true);
+        host_switcher.set_tooltip_text(Some(text(Key::HostSwitcherTooltip)));
+        host_switcher.update_property(&[gtk4::accessible::Property::Label(text(
+            Key::HostSwitcherTooltip,
+        ))]);
+        let hs_content = ui::hbox(6, &["host-switcher-content"]);
+        let hs_icon = gtk4::Image::from_icon_name("computer-symbolic");
+        hs_icon.set_pixel_size(14);
+        let host_switcher_label = ui::ellipsized_label(
+            Some(text(Key::HostLocalLabel)),
+            &["host-switcher-label"],
+            0.0,
+            true,
+            pango::EllipsizeMode::End,
+        );
+        let hs_chevron = gtk4::Image::from_icon_name("pan-down-symbolic");
+        hs_chevron.set_pixel_size(12);
+        hs_content.append(&hs_icon);
+        hs_content.append(&host_switcher_label);
+        hs_content.append(&hs_chevron);
+        host_switcher.set_child(Some(&hs_content));
+        host_switcher_bar.append(&host_switcher);
+
         let tree = ui::vbox(6, &["workspace-tree"]);
-        left_pane.set_content(Some(&scroll(&tree)));
+        let left_body = ui::vbox(0, &[]);
+        left_body.append(&host_switcher_bar);
+        left_body.append(&scroll(&tree));
+        left_pane.set_content(Some(&left_body));
 
         // Right pane: Editor with integrated WindowHandle header and collapse button.
         let right_collapse = toggle(&right, "sidebar-show-right-symbolic", Key::FilesTitle);
@@ -720,6 +760,14 @@ impl Window {
             expanded: RefCell::new(BTreeSet::new()),
             collapsed_workspaces: RefCell::new(BTreeSet::new()),
             ui_prefs,
+            host_switcher_bar,
+            host_switcher,
+            host_switcher_label,
+            host_switcher_menu_labels: RefCell::new(Vec::new()),
+            configured_peers: RefCell::new(Vec::new()),
+            is_remote_peer: Cell::new(false),
+            remote_peer_id: RefCell::new(None),
+            host_switch_gen: Cell::new(0),
             left,
             right,
             start_controls,
@@ -1103,6 +1151,9 @@ impl Window {
         self.config_reload_gen
             .set(self.config_reload_gen.get().wrapping_add(1));
         self.last_overview_revision.set(None);
+        self.apply_choices_federation(&choices);
+        self.editor
+            .set_remote_peer_mode(choices.remote_peer_id.clone());
         *self.choices.borrow_mut() = Some(choices);
         self.stage.show_ready();
         self.render_context();
@@ -1111,6 +1162,165 @@ impl Window {
             self.refresh_enabled.set(true);
             self.sync_refresh_timer();
         }
+    }
+
+    #[cfg(test)]
+    pub fn is_remote_peer(&self) -> bool {
+        self.is_remote_peer.get()
+    }
+
+    #[cfg(test)]
+    pub fn remote_peer_id(&self) -> Option<String> {
+        self.remote_peer_id.borrow().clone()
+    }
+
+    fn apply_choices_federation(self: &Rc<Self>, choices: &Choices) {
+        *self.configured_peers.borrow_mut() = choices.configured_peers.clone();
+        self.is_remote_peer.set(choices.is_remote_peer);
+        *self.remote_peer_id.borrow_mut() = choices.remote_peer_id.clone();
+        self.sync_host_switcher();
+    }
+
+    fn sync_host_switcher(self: &Rc<Self>) {
+        let peers = self.configured_peers.borrow().clone();
+        let active_peer = self.remote_peer_id.borrow().clone();
+        if peers.is_empty() && !self.is_remote_peer.get() {
+            self.host_switcher_bar.set_visible(false);
+            self.host_switcher.set_popover(None::<&gtk4::Popover>);
+            self.host_switcher_menu_labels.borrow_mut().clear();
+            return;
+        }
+        let current_label = active_peer
+            .clone()
+            .unwrap_or_else(|| text(Key::HostLocalLabel).to_owned());
+        self.host_switcher_label.set_text(&current_label);
+        let root_menu = gio::Menu::new();
+        let group = gio::SimpleActionGroup::new();
+        let active_value = active_peer.clone().unwrap_or_default();
+        let selected_action = gio::SimpleAction::new_stateful(
+            "select",
+            Some(glib::VariantTy::STRING),
+            &active_value.to_variant(),
+        );
+        selected_action.connect_activate(glib::clone!(
+            #[weak(rename_to = window)]
+            self,
+            move |action, param| {
+                let Some(value) = param.and_then(|v| v.str()) else {
+                    return;
+                };
+                action.set_state(&value.to_variant());
+                let target = (!value.is_empty()).then(|| value.to_owned());
+                window.switch_host(target);
+            }
+        ));
+        group.add_action(&selected_action);
+
+        let mut labels = Vec::with_capacity(peers.len() + 1);
+        let local_label = text(Key::HostLocalLabel).to_owned();
+        let local_item = gio::MenuItem::new(Some(&local_label), None);
+        local_item.set_action_and_target_value(Some("host-switch.select"), Some(&"".to_variant()));
+        root_menu.append_item(&local_item);
+        labels.push(local_label);
+
+        if !peers.is_empty() {
+            let remote_section = gio::Menu::new();
+            for peer in &peers {
+                let item = gio::MenuItem::new(Some(&peer.peer_id), None);
+                item.set_action_and_target_value(
+                    Some("host-switch.select"),
+                    Some(&peer.peer_id.to_variant()),
+                );
+                remote_section.append_item(&item);
+                labels.push(peer.peer_id.clone());
+            }
+            root_menu.append_section(None, &remote_section);
+        }
+
+        let popover = gtk4::PopoverMenu::from_model(Some(&root_menu));
+        popover.insert_action_group("host-switch", Some(&group));
+        self.host_switcher.set_popover(Some(&popover));
+        *self.host_switcher_menu_labels.borrow_mut() = labels;
+        self.host_switcher_bar.set_visible(true);
+    }
+
+    pub fn switch_host(self: &Rc<Self>, peer_id: Option<String>) {
+        if self.closing.get() {
+            return;
+        }
+        let target = peer_id
+            .map(|id| id.trim().to_owned())
+            .filter(|id| !id.is_empty());
+        if self.is_remote_peer.get() == target.is_some()
+            && self.remote_peer_id.borrow().as_deref() == target.as_deref()
+        {
+            return;
+        }
+        let switch_gen = self.host_switch_gen.get().wrapping_add(1);
+        self.host_switch_gen.set(switch_gen);
+        self.refresh_generation
+            .set(self.refresh_generation.get().wrapping_add(1));
+        self.config_reload_gen
+            .set(self.config_reload_gen.get().wrapping_add(1));
+        self.refresh_pending.set(false);
+        self.host_switcher.set_sensitive(false);
+
+        self.close_settings_dialog();
+        self.close_stats_window();
+        self.dismiss_history_popover();
+        self.dismiss_session_context_popover();
+        self.cancel_all_restart_waits();
+        self.stage.clear_all_session_views();
+        self.active.borrow_mut().take();
+        self.transient_preview.borrow_mut().take();
+        self.selecting.borrow_mut().take();
+        self.overview.borrow_mut().take();
+        self.tree_state.borrow_mut().take();
+        self.middle_header_cache.borrow_mut().take();
+        self.launch_meta.borrow_mut().clear();
+        self.resumed_sessions.borrow_mut().clear();
+        self.last_overview_revision.set(None);
+        clear(&self.tree);
+        self.editor.set_remote_peer_mode(target.clone());
+
+        let target_for_worker = target.clone();
+        self.worker.call::<Outcome<Choices>>(
+            move |state| state.switch_host(target_for_worker),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if this.closing.get() || this.host_switch_gen.get() != switch_gen {
+                        return;
+                    }
+                    this.host_switcher.set_sensitive(true);
+                    match result {
+                        Ok(choices) => {
+                            this.apply_choices_federation(&choices);
+                            this.editor
+                                .set_remote_peer_mode(choices.remote_peer_id.clone());
+                            *this.choices.borrow_mut() = Some(choices);
+                            this.last_overview_revision.set(None);
+                            this.stage.show_ready();
+                            this.render_context();
+                            this.refresh();
+                            if !this.closing.get() {
+                                this.refresh_enabled.set(true);
+                                this.sync_refresh_timer();
+                            }
+                        }
+                        Err(error) => {
+                            this.is_remote_peer.set(false);
+                            this.remote_peer_id.borrow_mut().take();
+                            this.sync_host_switcher();
+                            this.editor.set_remote_peer_mode(None);
+                            this.render_context();
+                            alert(&this.widget, Key::GenericError, Some(&error));
+                        }
+                    }
+                }
+            ),
+        );
     }
 
     fn schedule_refresh_timer(self: &Rc<Self>, interval: Duration) {
@@ -1608,6 +1818,7 @@ impl Window {
     pub fn refresh_choices(self: &Rc<Self>, next: Choices) {
         self.config_reload_gen
             .set(self.config_reload_gen.get().wrapping_add(1));
+        self.apply_choices_federation(&next);
         *self.choices.borrow_mut() = Some(next);
         self.stage.refresh_controls_display();
         self.refresh();
@@ -1641,6 +1852,34 @@ impl Window {
     #[cfg(test)]
     pub fn test_editor(&self) -> &Rc<Editor> {
         &self.editor
+    }
+
+    #[cfg(test)]
+    pub fn test_host_switcher_visible(&self) -> bool {
+        self.host_switcher_bar.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_host_switcher_label(&self) -> String {
+        self.host_switcher_label.text().into()
+    }
+
+    #[cfg(test)]
+    pub fn test_host_switcher_menu_labels(&self) -> Vec<String> {
+        self.host_switcher_menu_labels.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub fn test_middle_subtitle(&self) -> String {
+        self.middle_title.subtitle().into()
+    }
+
+    #[cfg(test)]
+    pub fn test_apply_choices_federation(self: &Rc<Self>, choices: &Choices) {
+        self.apply_choices_federation(choices);
+        self.editor
+            .set_remote_peer_mode(choices.remote_peer_id.clone());
+        self.render_context();
     }
 
     #[cfg(test)]
@@ -2965,7 +3204,10 @@ impl Window {
                 self.stage.show_welcome();
             }
         }
-        if self.editor.widget.is_visible() && self.active.borrow().is_none() {
+        if self.editor.widget.is_visible()
+            && self.active.borrow().is_none()
+            && !self.is_remote_peer.get()
+        {
             let root = self
                 .overview
                 .borrow()
@@ -3009,24 +3251,33 @@ impl Window {
     }
 
     fn render_context_inner(&self, sync_stage: bool) {
+        let remote_peer = self.remote_peer_id.borrow().clone();
         let Some(current) = self.current() else {
-            let (title, subtitle) = empty_header_title();
+            let (title, base_subtitle) = empty_header_title();
+            let subtitle = match remote_peer.as_deref() {
+                Some(peer_id) => format!("@{peer_id}"),
+                None => base_subtitle.to_owned(),
+            };
             let next = MiddleHeaderState {
                 title: title.to_owned(),
-                subtitle: subtitle.to_owned(),
-                tooltip: None,
+                subtitle,
+                tooltip: remote_peer.map(|peer_id| format!("@{peer_id}")),
                 parent_visible: false,
             };
             if self.middle_header_cache.borrow().as_ref() != Some(&next) {
                 self.middle_title.set_title(&next.title);
                 self.middle_title.set_subtitle(&next.subtitle);
-                self.middle_title.set_tooltip_text(None);
+                self.middle_title.set_tooltip_text(next.tooltip.as_deref());
                 self.parent.set_visible(false);
                 *self.middle_header_cache.borrow_mut() = Some(next);
             }
             return;
         };
-        let (title, subtitle) = header_title(&current);
+        let (title, base_subtitle) = header_title(&current);
+        let subtitle = match remote_peer.as_deref() {
+            Some(peer_id) => format!("@{peer_id} · {base_subtitle}"),
+            None => base_subtitle,
+        };
         let tip = format!("{title} · {subtitle}");
         let next = MiddleHeaderState {
             title,
@@ -3061,6 +3312,30 @@ impl Window {
         let Some(session) = session else {
             return;
         };
+        if self.is_remote_peer.get() {
+            let peer_id = self.remote_peer_id.borrow().clone().unwrap_or_default();
+            self.editor.set_remote_session(
+                peer_id,
+                session.session_id.clone(),
+                session.cwd.clone(),
+            );
+            let id = session.session_id.clone();
+            let previous_active = self.active.borrow().clone();
+            self.evict_transient_preview_except(Some(&id));
+            self.ensure_session(&session);
+            self.stage.select_session(&id);
+            *self.active.borrow_mut() = Some(id.clone());
+            if let Some(prev) = previous_active
+                && prev != id
+                && !self.restarting_sessions.borrow().contains(&prev)
+                && self.session_by_id(&prev).is_none()
+            {
+                self.stage.evict_missing_session(&self.worker, &prev);
+            }
+            self.render_tree();
+            self.render_context();
+            return;
+        }
         self.editor.set_root(
             session.cwd.clone(),
             glib::clone!(
@@ -3656,6 +3931,17 @@ impl Window {
     }
 
     pub fn browse_workspace(self: &Rc<Self>, workspace: &WorkspaceOverview) {
+        if self.is_remote_peer.get() {
+            self.right.set_show_sidebar(true);
+            if let Some(session) = self.current() {
+                let peer_id = self.remote_peer_id.borrow().clone().unwrap_or_default();
+                self.editor
+                    .set_remote_session(peer_id, session.session_id, session.cwd);
+            } else {
+                self.editor.show_remote_no_session();
+            }
+            return;
+        }
         self.editor.set_root(
             workspace.path.clone(),
             glib::clone!(

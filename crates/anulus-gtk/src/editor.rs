@@ -7,6 +7,10 @@ use crate::{
     ui,
     worker::{Outcome, Worker, problem},
 };
+use anulus_core::daemon::{
+    MAX_REMOTE_DIR_ENTRIES, MAX_REMOTE_FILE_BYTES, RemoteDirEntry, RemoteDirListing,
+    RemoteEntryKind, RemoteFileContent,
+};
 use gtk4::{gdk, gio, glib, pango, prelude::*};
 use libadwaita::{self as adw, prelude::*};
 use std::{
@@ -153,6 +157,14 @@ struct Entry {
     path: PathBuf,
     name: String,
     is_dir: bool,
+    remote_rel_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RemoteSessionContext {
+    peer_id: String,
+    session_id: String,
+    cwd: PathBuf,
 }
 
 pub struct Editor {
@@ -183,6 +195,10 @@ pub struct Editor {
     view: gtk4::TextView,
     source_scroll: gtk4::ScrolledWindow,
     banner: gtk4::Box,
+    remote_truncated_banner: adw::Banner,
+    remote_peer_id: RefCell<Option<String>>,
+    remote_context: RefCell<Option<RemoteSessionContext>>,
+    remote_rel_path: RefCell<Option<String>>,
     conflict: RefCell<Option<String>>,
     document: RefCell<Option<Document>>,
     root: RefCell<Option<PathBuf>>,
@@ -281,6 +297,9 @@ impl Editor {
         banner.set_visible(false);
         page.append(&banner);
 
+        let remote_truncated_banner = ui::adw_banner(text(Key::RemotePreviewTruncated), None, None);
+        page.append(&remote_truncated_banner);
+
         let mode_stack = gtk4::Stack::new();
         mode_stack.set_vexpand(true);
         mode_stack.set_hexpand(true);
@@ -363,6 +382,10 @@ impl Editor {
             view,
             source_scroll,
             banner,
+            remote_truncated_banner,
+            remote_peer_id: RefCell::new(None),
+            remote_context: RefCell::new(None),
+            remote_rel_path: RefCell::new(None),
             conflict: RefCell::new(None),
             document: RefCell::new(None),
             root: RefCell::new(None),
@@ -652,6 +675,29 @@ impl Editor {
     }
 
     fn update_root_path_hint(&self) {
+        if let Some(ctx) = self.remote_context.borrow().as_ref() {
+            let leaf = ctx
+                .cwd
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .filter(|name| !name.is_empty());
+            let display = match leaf {
+                Some(name) => format!("@{} · {name}", ctx.peer_id),
+                None => format!("@{}", ctx.peer_id),
+            };
+            let full = format!("@{}:{}", ctx.peer_id, ctx.cwd.display());
+            self.root_path_label.set_text(&display);
+            self.root_path_label.set_tooltip_text(Some(&full));
+            self.root_bar.set_visible(true);
+            return;
+        }
+        if let Some(peer_id) = self.remote_peer_id.borrow().as_deref() {
+            let display = format!("@{peer_id}");
+            self.root_path_label.set_text(&display);
+            self.root_path_label.set_tooltip_text(Some(&display));
+            self.root_bar.set_visible(true);
+            return;
+        }
         let info = {
             let root = self.root.borrow();
             root.as_deref().map(|root_path| {
@@ -673,17 +719,107 @@ impl Editor {
         self.root_bar.set_visible(true);
     }
 
+    pub fn is_remote_mode(&self) -> bool {
+        self.remote_peer_id.borrow().is_some() || self.remote_context.borrow().is_some()
+    }
+
+    pub fn set_remote_peer_mode(&self, peer_id: Option<String>) {
+        self.dismiss_context_popover();
+        self.clear_file_monitor();
+        self.bump();
+        self.bump_preview();
+        self.tree_revision.set(self.tree_revision.get() + 1);
+        self.root_load_gen
+            .set(self.root_load_gen.get().wrapping_add(1));
+        self.highlight_gen
+            .set(self.highlight_gen.get().wrapping_add(1));
+        if let Some(source) = self.highlight_source.borrow_mut().take() {
+            source.remove();
+        }
+        self.cached_text.borrow_mut().take();
+        self.watched_stamp.set(None);
+        self.release_source_focus();
+        self.document.borrow_mut().take();
+        self.root.borrow_mut().take();
+        self.remote_context.borrow_mut().take();
+        self.remote_rel_path.borrow_mut().take();
+        self.conflict.borrow_mut().take();
+        self.banner.set_visible(false);
+        self.remote_truncated_banner.set_revealed(false);
+        self.clear_file_pages();
+        self.view_mode.set(ViewMode::Source);
+        self.applying.set(true);
+        self.buffer.set_text("");
+        self.buffer.set_modified(false);
+        self.view.set_editable(peer_id.is_none());
+        self.view.set_wrap_mode(gtk4::WrapMode::WordChar);
+        self.applying.set(false);
+        let is_remote = peer_id.is_some();
+        *self.remote_peer_id.borrow_mut() = peer_id;
+        super::window::clear(&self.listing);
+        self.listing.append(&centered_message(if is_remote {
+            Key::RemoteNoSessionEmpty
+        } else {
+            Key::SelectFile
+        }));
+        self.controls(false, false, false);
+        self.stack.set_visible_child_name("tree");
+        self.update_root_path_hint();
+        self.update_header();
+    }
+
+    pub fn set_remote_session(self: &Rc<Self>, peer_id: String, session_id: String, cwd: PathBuf) {
+        let next = RemoteSessionContext {
+            peer_id: peer_id.clone(),
+            session_id,
+            cwd,
+        };
+        if self.remote_context.borrow().as_ref() == Some(&next) {
+            return;
+        }
+        *self.remote_peer_id.borrow_mut() = Some(peer_id);
+        *self.remote_context.borrow_mut() = Some(next.clone());
+        self.root.borrow_mut().take();
+        self.update_root_path_hint();
+        self.show_tree();
+        self.tree_revision.set(self.tree_revision.get() + 1);
+        self.load_remote_directory(
+            next,
+            ".".to_owned(),
+            &self.listing,
+            &self.root_load_gen,
+            false,
+        );
+    }
+
+    pub fn show_remote_no_session(&self) {
+        self.remote_context.borrow_mut().take();
+        self.remote_rel_path.borrow_mut().take();
+        self.show_tree();
+        super::window::clear(&self.listing);
+        self.listing
+            .append(&centered_message(Key::RemoteNoSessionEmpty));
+        self.update_root_path_hint();
+    }
+
     pub fn is_dirty(&self) -> bool {
-        self.document.borrow().is_some() && self.buffer.is_modified()
+        !self.is_remote_mode() && self.document.borrow().is_some() && self.buffer.is_modified()
     }
 
     pub fn initialize_root(self: &Rc<Self>, root: PathBuf) {
+        if self.is_remote_mode() {
+            return;
+        }
         if self.root.borrow().is_none() {
             self.set_root(root, || {});
         }
     }
 
     pub fn set_root(self: &Rc<Self>, root: PathBuf, then: impl FnOnce() + 'static) {
+        if self.is_remote_mode() {
+            then();
+            return;
+        }
         if self.root.borrow().as_ref() == Some(&root) {
             then();
             return;
@@ -727,6 +863,9 @@ impl Editor {
     }
 
     pub fn reveal_target(&self) -> Option<(PathBuf, bool)> {
+        if self.is_remote_mode() {
+            return None;
+        }
         if let Some(doc) = self.document.borrow().as_ref() {
             Some((doc.path.clone(), false))
         } else {
@@ -735,10 +874,23 @@ impl Editor {
     }
 
     fn sync_reveal_visibility(&self) {
+        if self.is_remote_mode() {
+            self.reveal.set_visible(false);
+            return;
+        }
         self.reveal.set_visible(self.reveal_target().is_some());
     }
 
     fn controls(&self, document: bool, editable: bool, previewable: bool) {
+        if self.is_remote_mode() {
+            self.list_button.set_visible(document);
+            self.mode_toggle.set_visible(false);
+            self.external.set_visible(false);
+            self.save.set_visible(false);
+            self.save.set_sensitive(false);
+            self.reveal.set_visible(false);
+            return;
+        }
         self.list_button.set_visible(document);
         self.mode_toggle.set_visible(previewable);
         self.external.set_visible(document);
@@ -771,7 +923,14 @@ impl Editor {
         self.image_page.append(&frame);
     }
 
-    fn show_nontext(self: &Rc<Self>, file: &Path, bytes: u64, reason: NonTextReason) {
+    fn show_nontext_inner(
+        self: &Rc<Self>,
+        file: &Path,
+        subtitle: &str,
+        bytes: u64,
+        reason: NonTextReason,
+        allow_local_actions: bool,
+    ) {
         let card = ui::vbox(12, &["file-info-card"]);
         card.set_halign(gtk4::Align::Fill);
         card.set_valign(gtk4::Align::Center);
@@ -795,35 +954,39 @@ impl Editor {
             Some(&format!("{} · {}", file_format(file), format_size(bytes))),
             &["dim-label"],
         ));
-        card.append(&ui::centered_wrapping_label(
-            Some(&relative_path_for(self.root.borrow().as_deref(), file)),
-            &["dim-label"],
-        ));
+        card.append(&ui::centered_wrapping_label(Some(subtitle), &["dim-label"]));
         let message = match reason {
             NonTextReason::Binary => Key::FileBinaryMessage,
             NonTextReason::Large => Key::FileLargeMessage,
             NonTextReason::BrokenImage => Key::FileImageErrorMessage,
         };
         card.append(&ui::centered_wrapping_label(Some(text(message)), &[]));
-        let actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-        actions.set_halign(gtk4::Align::Center);
-        let open = gtk4::Button::with_label(text(Key::ExternalBtn));
-        open.add_css_class("suggested-action");
-        open.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| this.external_open()
-        ));
-        let reveal = gtk4::Button::with_label(text(Key::FileMenuRevealInFiles));
-        reveal.connect_clicked(glib::clone!(
-            #[weak(rename_to = this)]
-            self,
-            move |_| this.reveal.emit_clicked()
-        ));
-        actions.append(&open);
-        actions.append(&reveal);
-        card.append(&actions);
+        if allow_local_actions {
+            let actions = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+            actions.set_halign(gtk4::Align::Center);
+            let open = gtk4::Button::with_label(text(Key::ExternalBtn));
+            open.add_css_class("suggested-action");
+            open.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.external_open()
+            ));
+            let reveal = gtk4::Button::with_label(text(Key::FileMenuRevealInFiles));
+            reveal.connect_clicked(glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |_| this.reveal.emit_clicked()
+            ));
+            actions.append(&open);
+            actions.append(&reveal);
+            card.append(&actions);
+        }
         self.nontext_page.append(&clamp);
+    }
+
+    fn show_nontext(self: &Rc<Self>, file: &Path, bytes: u64, reason: NonTextReason) {
+        let subtitle = relative_path_for(self.root.borrow().as_deref(), file);
+        self.show_nontext_inner(file, &subtitle, bytes, reason, true);
     }
 
     fn update_mode_toggle(&self) {
@@ -846,6 +1009,9 @@ impl Editor {
     }
 
     pub fn toggle_mode(self: &Rc<Self>) {
+        if self.is_remote_mode() {
+            return;
+        }
         if self.current_preview_kind().is_none() {
             return;
         }
@@ -901,6 +1067,37 @@ impl Editor {
     }
 
     fn update_header(&self) {
+        if self.is_remote_mode() {
+            let (title, subtitle, tooltip) = {
+                let rel = self.remote_rel_path.borrow();
+                let ctx = self.remote_context.borrow();
+                match (rel.as_deref(), ctx.as_ref()) {
+                    (Some(rel_path), Some(ctx)) => {
+                        let path = Path::new(rel_path);
+                        let filename = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or_else(|| rel_path.to_owned());
+                        let parent = path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(|p| p.display().to_string());
+                        let subtitle = match parent {
+                            Some(parent) => format!("@{} · {parent}", ctx.peer_id),
+                            None => format!("@{}", ctx.peer_id),
+                        };
+                        let tooltip = format!("@{}:{rel_path}", ctx.peer_id);
+                        (filename, subtitle, Some(tooltip))
+                    }
+                    _ => (String::new(), String::new(), None),
+                }
+            };
+            self.header_title.set_title(&title);
+            self.header_title.set_subtitle(&subtitle);
+            self.header_title.set_tooltip_text(tooltip.as_deref());
+            return;
+        }
         let (title, subtitle, tooltip) = {
             let root = self.root.borrow();
             let document = self.document.borrow();
@@ -941,7 +1138,8 @@ impl Editor {
         self.watched_stamp.set(None);
         self.release_source_focus();
         self.document.borrow_mut().take();
-        self.view.set_editable(true);
+        self.remote_rel_path.borrow_mut().take();
+        self.view.set_editable(!self.is_remote_mode());
         self.view.set_wrap_mode(gtk4::WrapMode::WordChar);
         self.controls(false, false, false);
         self.clear_file_pages();
@@ -951,6 +1149,7 @@ impl Editor {
         self.buffer.set_modified(false);
         self.applying.set(false);
         self.banner.set_visible(false);
+        self.remote_truncated_banner.set_revealed(false);
         self.conflict.borrow_mut().take();
         self.stack.set_visible_child_name("tree");
         self.update_header();
@@ -1016,6 +1215,55 @@ impl Editor {
         );
     }
 
+    fn load_remote_directory(
+        self: &Rc<Self>,
+        ctx: RemoteSessionContext,
+        rel_path: String,
+        target: &gtk4::Box,
+        node_gen: &Rc<Cell<u64>>,
+        require_visible: bool,
+    ) {
+        self.dismiss_context_popover();
+        super::window::clear(target);
+        target.append(&centered_message(Key::Loading));
+        let revision = self.tree_revision.get();
+        let expected_node_gen = node_gen.get().wrapping_add(1);
+        node_gen.set(expected_node_gen);
+        let node_gen = node_gen.clone();
+        let session_id = ctx.session_id.clone();
+        self.worker.call::<Outcome<RemoteDirListing>>(
+            move |state| state.list_session_dir(&session_id, &rel_path, MAX_REMOTE_DIR_ENTRIES),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                #[weak]
+                target,
+                move |result| {
+                    if this.tree_revision.get() != revision
+                        || node_gen.get() != expected_node_gen
+                        || this.remote_context.borrow().as_ref() != Some(&ctx)
+                        || (require_visible && !target.is_visible())
+                    {
+                        return;
+                    }
+                    this.dismiss_context_popover();
+                    super::window::clear(&target);
+                    match result {
+                        Ok(listing) => {
+                            if listing.entries.is_empty() {
+                                target.append(&centered_message(Key::FileEmpty));
+                            }
+                            for entry in listing.entries {
+                                this.file_entry(remote_entry_to_view(entry), &target);
+                            }
+                        }
+                        Err(error) => this.error(Key::FileError, &error),
+                    }
+                }
+            ),
+        );
+    }
+
     fn file_entry(self: &Rc<Self>, entry: Entry, target: &gtk4::Box) {
         let row = gtk4::Button::new();
         row.add_css_class("flat");
@@ -1041,7 +1289,12 @@ impl Editor {
         label.set_hexpand(true);
         content.append(&label);
         row.set_child(Some(&content));
-        self.attach_context_menu(&row, entry.path.clone(), entry.is_dir);
+        self.attach_context_menu(
+            &row,
+            entry.path.clone(),
+            entry.is_dir,
+            entry.remote_rel_path.clone(),
+        );
 
         if entry.is_dir {
             row.add_css_class("folder-row");
@@ -1059,6 +1312,7 @@ impl Editor {
             children.set_visible(false);
             branch.append(&children);
             let node_gen = Rc::new(Cell::new(0u64));
+            let remote_rel = entry.remote_rel_path.clone();
             row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -1077,7 +1331,13 @@ impl Editor {
                         "pan-end-symbolic"
                     }));
                     if expanded {
-                        this.load_directory(entry.path.clone(), &children, &node_gen, true);
+                        if let Some(rel) = remote_rel.clone() {
+                            if let Some(ctx) = this.remote_context.borrow().clone() {
+                                this.load_remote_directory(ctx, rel, &children, &node_gen, true);
+                            }
+                        } else {
+                            this.load_directory(entry.path.clone(), &children, &node_gen, true);
+                        }
                     } else {
                         node_gen.set(node_gen.get().wrapping_add(1));
                     }
@@ -1086,14 +1346,21 @@ impl Editor {
             target.append(&branch);
         } else {
             disclosure.add_css_class("file-disclosure-spacer");
+            let remote_rel = entry.remote_rel_path.clone();
             row.connect_clicked(glib::clone!(
                 #[weak(rename_to = this)]
                 self,
-                move |_| this.open(Location {
-                    path: entry.path.clone(),
-                    line: None,
-                    col: None,
-                })
+                move |_| {
+                    if let Some(rel) = remote_rel.clone() {
+                        this.open_remote(rel, None, None);
+                    } else {
+                        this.open(Location {
+                            path: entry.path.clone(),
+                            line: None,
+                            col: None,
+                        });
+                    }
+                }
             ));
             target.append(&row);
         }
@@ -1104,6 +1371,7 @@ impl Editor {
         widget: &impl IsA<gtk4::Widget>,
         path: PathBuf,
         is_dir: bool,
+        remote_rel_path: Option<String>,
     ) {
         let click = gtk4::GestureClick::builder().button(3).build();
         click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
@@ -1114,7 +1382,14 @@ impl Editor {
             move |gesture, _, x, y| {
                 gesture.set_state(gtk4::EventSequenceState::Claimed);
                 if let Some(anchor) = anchor_widget.upgrade() {
-                    this.show_entry_context_menu(&anchor, path.clone(), is_dir, x, y);
+                    this.show_entry_context_menu(
+                        &anchor,
+                        path.clone(),
+                        is_dir,
+                        remote_rel_path.clone(),
+                        x,
+                        y,
+                    );
                 }
             }
         ));
@@ -1126,79 +1401,85 @@ impl Editor {
         anchor: &gtk4::Widget,
         path: PathBuf,
         is_dir: bool,
+        remote_rel_path: Option<String>,
         x: f64,
         y: f64,
     ) {
         self.dismiss_context_popover();
         let callbacks = self.callbacks.borrow().clone();
         let can_insert = (callbacks.can_insert_path)();
+        let is_remote = remote_rel_path.is_some() || self.is_remote_mode();
 
-        let insert_path = path.clone();
+        let insert_target = remote_rel_path
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| path.clone());
         let on_insert = callbacks.on_insert_path.clone();
         let copy_path = path.clone();
+        let copy_rel = remote_rel_path;
         let ext_path = path.clone();
         let reveal_path = path;
 
-        let popover = ui::context_popover_menu(
-            anchor,
-            x,
-            y,
-            "file-ctx",
-            vec![
-                vec![
-                    ui::MenuAction::new(
-                        "insert-path",
-                        text(Key::FileMenuInsertPath),
-                        can_insert,
+        let mut sections = vec![vec![
+            ui::MenuAction::new(
+                "insert-path",
+                text(Key::FileMenuInsertPath),
+                can_insert,
+                move || {
+                    let _ = on_insert(insert_target.clone());
+                },
+            ),
+            ui::MenuAction::new(
+                "copy-relative-path",
+                text(Key::FileMenuCopyRelativePath),
+                true,
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || {
+                        if let Some(rel) = copy_rel.as_deref() {
+                            this.copy_text_with_toast(rel);
+                        } else {
+                            this.copy_relative_path(&copy_path);
+                        }
+                    }
+                ),
+            ),
+        ]];
+        if !is_remote {
+            sections.push(vec![
+                ui::MenuAction::new(
+                    "open-externally",
+                    text(Key::ExternalBtn),
+                    true,
+                    glib::clone!(
+                        #[weak(rename_to = this)]
+                        self,
                         move || {
-                            let _ = on_insert(insert_path.clone());
-                        },
-                    ),
-                    ui::MenuAction::new(
-                        "copy-relative-path",
-                        text(Key::FileMenuCopyRelativePath),
-                        true,
-                        glib::clone!(
-                            #[weak(rename_to = this)]
-                            self,
-                            move || {
-                                this.copy_relative_path(&copy_path);
+                            if is_dir {
+                                this.launch_system_file(ext_path.clone());
+                            } else {
+                                this.external_open_entry(ext_path.clone());
                             }
-                        ),
+                        }
                     ),
-                ],
-                vec![
-                    ui::MenuAction::new(
-                        "open-externally",
-                        text(Key::ExternalBtn),
-                        true,
-                        glib::clone!(
-                            #[weak(rename_to = this)]
-                            self,
-                            move || {
-                                if is_dir {
-                                    this.launch_system_file(ext_path.clone());
-                                } else {
-                                    this.external_open_entry(ext_path.clone());
-                                }
-                            }
-                        ),
+                ),
+                ui::MenuAction::new(
+                    "reveal-in-files",
+                    text(Key::FileMenuRevealInFiles),
+                    true,
+                    glib::clone!(
+                        #[weak(rename_to = this)]
+                        self,
+                        move || {
+                            this.reveal_in_file_manager(reveal_path.clone(), is_dir);
+                        }
                     ),
-                    ui::MenuAction::new(
-                        "reveal-in-files",
-                        text(Key::FileMenuRevealInFiles),
-                        true,
-                        glib::clone!(
-                            #[weak(rename_to = this)]
-                            self,
-                            move || {
-                                this.reveal_in_file_manager(reveal_path.clone(), is_dir);
-                            }
-                        ),
-                    ),
-                ],
-            ],
-        );
+                ),
+            ]);
+        }
+
+        let popover = ui::context_popover_menu(anchor, x, y, "file-ctx", sections);
         popover.connect_closed(glib::clone!(
             #[weak(rename_to = this)]
             self,
@@ -1234,17 +1515,24 @@ impl Editor {
         }
     }
 
-    pub fn copy_relative_path(&self, path: &Path) -> String {
-        let relative = relative_path_for(self.root.borrow().as_deref(), path);
+    fn copy_text_with_toast(&self, value: &str) {
         if let Some(display) = gdk::Display::default() {
-            display.clipboard().set_text(&relative);
+            display.clipboard().set_text(value);
         }
         let on_toast = self.callbacks.borrow().on_toast.clone();
         on_toast(Key::CopiedMessage);
+    }
+
+    pub fn copy_relative_path(&self, path: &Path) -> String {
+        let relative = relative_path_for(self.root.borrow().as_deref(), path);
+        self.copy_text_with_toast(&relative);
         relative
     }
 
     fn reveal_in_file_manager(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
+        if self.is_remote_mode() {
+            return;
+        }
         let uri = gio::File::for_path(&path).uri().to_string();
         gio::bus_get(
             gio::BusType::Session,
@@ -1330,7 +1618,182 @@ impl Editor {
         );
     }
 
+    fn map_path_to_remote_rel(&self, target: &Path) -> Option<String> {
+        let ctx = self.remote_context.borrow();
+        let ctx = ctx.as_ref()?;
+        let rel = if target.is_absolute() {
+            target.strip_prefix(&ctx.cwd).ok()?
+        } else {
+            target
+        };
+        if rel.as_os_str().is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    parts.push(seg.to_string_lossy().into_owned());
+                }
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => return None,
+            }
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("/"))
+        }
+    }
+
+    pub fn open_remote(self: &Rc<Self>, rel_path: String, line: Option<usize>, col: Option<usize>) {
+        let Some(ctx) = self.remote_context.borrow().clone() else {
+            let on_toast = self.callbacks.borrow().on_toast.clone();
+            on_toast(Key::RemotePathUnavailableToast);
+            return;
+        };
+        let revision = self.bump();
+        let session_id = ctx.session_id.clone();
+        let rel_for_call = rel_path.clone();
+        self.worker.call::<Outcome<RemoteFileContent>>(
+            move |state| state.read_session_file(&session_id, &rel_for_call, MAX_REMOTE_FILE_BYTES),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move |result| {
+                    if this.revision.get() != revision
+                        || this.remote_context.borrow().as_ref() != Some(&ctx)
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(content) => this.show_remote_file(content, line, col),
+                        Err(error) => this.error(Key::FileError, &error),
+                    }
+                }
+            ),
+        );
+    }
+
+    fn show_remote_file(
+        self: &Rc<Self>,
+        file: RemoteFileContent,
+        line: Option<usize>,
+        col: Option<usize>,
+    ) {
+        self.dismiss_context_popover();
+        self.clear_file_monitor();
+        self.watched_stamp.set(None);
+        self.conflict.borrow_mut().take();
+        self.banner.set_visible(false);
+        self.highlight_gen
+            .set(self.highlight_gen.get().wrapping_add(1));
+        if let Some(source) = self.highlight_source.borrow_mut().take() {
+            source.remove();
+        }
+        let pseudo_path = PathBuf::from(&file.rel_path);
+        *self.remote_rel_path.borrow_mut() = Some(file.rel_path.clone());
+        if file.is_binary || file.content.is_none() {
+            self.remote_truncated_banner.set_revealed(false);
+            self.clear_file_pages();
+            self.cached_text.borrow_mut().take();
+            let subtitle = self
+                .remote_context
+                .borrow()
+                .as_ref()
+                .map(|ctx| format!("@{}:{}", ctx.peer_id, file.rel_path))
+                .unwrap_or_else(|| file.rel_path.clone());
+            self.show_nontext_inner(
+                &pseudo_path,
+                &subtitle,
+                file.total_bytes,
+                NonTextReason::Binary,
+                false,
+            );
+            let document = Document {
+                path: pseudo_path,
+                content: DocumentContent::NonText {
+                    bytes: file.total_bytes,
+                    reason: NonTextReason::Binary,
+                },
+                read_only: true,
+                stamp: None,
+            };
+            self.finish_nontext_render(document, "nontext");
+            return;
+        }
+        let text_value = file.content.unwrap_or_default();
+        self.remote_truncated_banner.set_revealed(file.truncated);
+        super::window::clear(&self.image_page);
+        super::window::clear(&self.nontext_page);
+        let previewable = preview_kind(&pseudo_path).is_some();
+        let mode = if previewable && line.is_none() {
+            ViewMode::Preview
+        } else {
+            ViewMode::Source
+        };
+        let overlong_line = has_overlong_line(&text_value);
+        let pango_chunked = has_pango_hazard_line(&text_value);
+        let display_text = if pango_chunked {
+            format_read_only_display_text(&text_value)
+        } else {
+            text_value.clone()
+        };
+        let cached = Arc::new(display_text.clone());
+        self.applying.set(true);
+        self.view.set_wrap_mode(if overlong_line {
+            gtk4::WrapMode::None
+        } else {
+            gtk4::WrapMode::WordChar
+        });
+        self.buffer.set_text(&display_text);
+        self.buffer.set_modified(false);
+        self.view.set_editable(false);
+        self.applying.set(false);
+        *self.cached_text.borrow_mut() = Some(cached);
+        self.cached_text_rev.set(self.edit_version.get());
+        *self.document.borrow_mut() = Some(Document {
+            path: pseudo_path,
+            content: DocumentContent::Text(text_value),
+            read_only: true,
+            stamp: None,
+        });
+        self.preview_scroll.vadjustment().set_value(0.0);
+        self.stack.set_visible_child_name("source");
+        self.controls(true, false, false);
+        self.update_header();
+        self.view_mode.set(mode);
+        self.update_mode_toggle();
+        match mode {
+            ViewMode::Preview => {
+                self.release_source_focus();
+                self.mode_stack.set_visible_child_name("preview");
+                self.refresh_preview();
+            }
+            ViewMode::Source => {
+                self.bump_preview();
+                self.release_preview_focus();
+                self.mode_stack.set_visible_child_name("source");
+                if !pango_chunked {
+                    self.highlight_window(None);
+                }
+                self.locate(line, col);
+            }
+        }
+    }
+
     pub fn open(self: &Rc<Self>, location: Location) {
+        if self.is_remote_mode() {
+            if let Some(rel) = self.map_path_to_remote_rel(&location.path) {
+                self.open_remote(rel, location.line, location.col);
+            } else {
+                let on_toast = self.callbacks.borrow().on_toast.clone();
+                on_toast(Key::RemotePathUnavailableToast);
+            }
+            return;
+        }
         let normalized = normalize_path(&location.path);
         let same_document = self.document.borrow().as_ref().and_then(|doc| {
             if doc.path != normalized {
@@ -1592,7 +2055,11 @@ impl Editor {
         let source = self.value();
         let mmd = kind == PreviewKind::Mermaid;
         let dark = adw::StyleManager::default().is_dark();
-        let base_dir = path.parent().map(Path::to_path_buf);
+        let base_dir = if self.is_remote_mode() {
+            None
+        } else {
+            path.parent().map(Path::to_path_buf)
+        };
         let content_width = f64::from(self.preview_scroll.width())
             .max(f64::from(self.widget.width()))
             .max(320.0);
@@ -1908,6 +2375,9 @@ impl Editor {
     }
 
     fn poll_file(self: &Rc<Self>) {
+        if self.is_remote_mode() {
+            return;
+        }
         let Some(document) = self.document.borrow().clone() else {
             return;
         };
@@ -1979,6 +2449,10 @@ impl Editor {
     }
 
     pub fn save_with_callback(self: &Rc<Self>, done: impl FnOnce(bool) + 'static) {
+        if self.is_remote_mode() {
+            done(true);
+            return;
+        }
         let Some(Document {
             path,
             content: DocumentContent::Text(original),
@@ -2063,6 +2537,9 @@ impl Editor {
     }
 
     fn external_open(self: &Rc<Self>) {
+        if self.is_remote_mode() {
+            return;
+        }
         let target = self
             .document
             .borrow()
@@ -2153,7 +2630,55 @@ impl Editor {
     #[cfg(test)]
     pub fn test_open_entry_context_menu(self: &Rc<Self>, path: PathBuf, is_dir: bool) {
         let anchor: gtk4::Widget = self.listing.clone().upcast();
-        self.show_entry_context_menu(&anchor, path, is_dir, 12.0, 12.0);
+        self.show_entry_context_menu(&anchor, path, is_dir, None, 12.0, 12.0);
+    }
+
+    #[cfg(test)]
+    pub fn test_open_remote_context_menu(self: &Rc<Self>, rel_path: String, is_dir: bool) {
+        let anchor: gtk4::Widget = self.listing.clone().upcast();
+        self.show_entry_context_menu(
+            &anchor,
+            PathBuf::from(&rel_path),
+            is_dir,
+            Some(rel_path),
+            12.0,
+            12.0,
+        );
+    }
+
+    #[cfg(test)]
+    pub fn test_is_remote_mode(&self) -> bool {
+        self.is_remote_mode()
+    }
+
+    #[cfg(test)]
+    pub fn test_remote_rel_path(&self) -> Option<String> {
+        self.remote_rel_path.borrow().clone()
+    }
+
+    #[cfg(test)]
+    pub fn test_remote_truncated_visible(&self) -> bool {
+        self.remote_truncated_banner.is_revealed()
+    }
+
+    #[cfg(test)]
+    pub fn test_save_visible(&self) -> bool {
+        self.save.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_external_visible(&self) -> bool {
+        self.external.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_list_button_visible(&self) -> bool {
+        self.list_button.is_visible()
+    }
+
+    #[cfg(test)]
+    pub fn test_header_subtitle(&self) -> String {
+        self.header_title.subtitle().into()
     }
 
     #[cfg(test)]
@@ -2445,6 +2970,7 @@ fn read_directory(dir: &Path) -> io::Result<Vec<Entry>> {
                 path: entry.path(),
                 name,
                 is_dir: kind.is_dir(),
+                remote_rel_path: None,
             })
         })
         .collect::<Vec<_>>();
@@ -2454,6 +2980,16 @@ fn read_directory(dir: &Path) -> io::Result<Vec<Entry>> {
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
     Ok(entries)
+}
+
+fn remote_entry_to_view(entry: RemoteDirEntry) -> Entry {
+    let is_dir = entry.kind == RemoteEntryKind::Directory;
+    Entry {
+        path: PathBuf::from(&entry.rel_path),
+        name: entry.name,
+        is_dir,
+        remote_rel_path: Some(entry.rel_path),
+    }
 }
 
 fn read_open_target(path: &Path, svg_preview: bool) -> io::Result<OpenTarget> {

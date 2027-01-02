@@ -2070,3 +2070,50 @@ progressbar.stats-share-bar.ok progress {
   margin-top: 4px;
   padding: 6px 22px;
 }
+
+/* Host switcher in left sidebar */
+.host-switcher-bar {
+  padding: 6px 8px 4px;
+  border-bottom: 1px solid alpha(@borders, 0.45);
+}
+
+button.host-switcher-btn,
+menubutton.host-switcher-btn > button {
+  min-height: 28px;
+  padding: 2px 8px;
+  border-radius: 6px;
+}
+
+.host-switcher-label {
+  font-size: 0.88em;
+  font-weight: 600;
+}
+
+/* Pairing management in Settings */
+.pairing-error-label {
+  font-size: 0.86em;
+  color: @destructive_color;
+}
+
+.pairing-bundle-card {
+  border: 1px solid alpha(@accent_color, 0.35);
+  border-radius: 12px;
+  background-color: @card_bg_color;
+}
+
+.pairing-bundle-header {
+  padding: 10px 12px;
+}
+
+.pairing-bundle-row {
+  padding: 8px 12px;
+}
+
+.pairing-field-label {
+  font-size: 0.86em;
+}
+
+.pairing-mono-value {
+  font-family: monospace;
+  font-size: 0.84em;
+}
