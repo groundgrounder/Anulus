@@ -1861,11 +1861,32 @@ fn start_prepared_remote_job(
     Ok(response)
 }
 
+fn ensure_relay_client<'a>(
+    slot: &'a mut Option<Arc<DaemonClient>>,
+    meta: &RemoteOriginJob,
+) -> Result<&'a Arc<DaemonClient>> {
+    if slot.is_none() {
+        *slot = Some(DaemonClient::attach_transport(
+            meta.transport.clone(),
+            meta.home_dir.clone(),
+            false,
+        )?);
+    }
+    Ok(slot.as_ref().expect("relay client initialized"))
+}
+
+fn reset_relay_client(slot: &mut Option<Arc<DaemonClient>>) {
+    if let Some(client) = slot.take() {
+        client.detach();
+    }
+}
+
 fn upload_bundle_if_needed(
     meta: &RemoteOriginJob,
     job_id: &str,
     git_check: &PeerGitCheck,
     path_env: Option<&OsStr>,
+    relay_client: &mut Option<Arc<DaemonClient>>,
 ) -> Result<()> {
     if git_check.has_base {
         return Ok(());
@@ -1890,31 +1911,26 @@ fn upload_bundle_if_needed(
     }
     let total_sha256 = sha256_hex(&bytes);
     let total_chunks = bytes.len().div_ceil(MAX_BUNDLE_CHUNK_BYTES).max(1) as u32;
-    let client =
-        DaemonClient::attach_transport(meta.transport.clone(), meta.home_dir.clone(), false)?;
-    let upload_res = (|| -> Result<()> {
-        for idx in 0..total_chunks {
-            let start = idx as usize * MAX_BUNDLE_CHUNK_BYTES;
-            let end = (start + MAX_BUNDLE_CHUNK_BYTES).min(bytes.len());
-            let encoded = base64_encode(&bytes[start..end]);
-            let complete = client.peer_upload_git_bundle(
-                job_id,
-                &meta.repo_id,
-                idx,
-                total_chunks,
-                encoded,
-                &total_sha256,
-            )?;
-            if idx + 1 == total_chunks && !complete {
-                return Err(HostError::operation(
-                    "peer did not finalize uploaded git bundle",
-                ));
-            }
+    let client = ensure_relay_client(relay_client, meta)?;
+    for idx in 0..total_chunks {
+        let start = idx as usize * MAX_BUNDLE_CHUNK_BYTES;
+        let end = (start + MAX_BUNDLE_CHUNK_BYTES).min(bytes.len());
+        let encoded = base64_encode(&bytes[start..end]);
+        let complete = client.peer_upload_git_bundle(
+            job_id,
+            &meta.repo_id,
+            idx,
+            total_chunks,
+            encoded,
+            &total_sha256,
+        )?;
+        if idx + 1 == total_chunks && !complete {
+            return Err(HostError::operation(
+                "peer did not finalize uploaded git bundle",
+            ));
         }
-        Ok(())
-    })();
-    client.detach();
-    upload_res
+    }
+    Ok(())
 }
 
 fn download_result_bundle(
@@ -1922,6 +1938,7 @@ fn download_result_bundle(
     job_id: &str,
     expected_bytes: u64,
     expected_sha256: Option<&str>,
+    relay_client: &mut Option<Arc<DaemonClient>>,
 ) -> Result<tempfile::TempPath> {
     if expected_bytes > MAX_BUNDLE_TOTAL_BYTES {
         return Err(HostError::invalid("result git bundle exceeds 64 MiB limit"));
@@ -1944,13 +1961,8 @@ fn download_result_bundle(
         if meta.relay_stop.load(Ordering::Acquire) {
             return Err(HostError::operation("relay stopped during bundle download"));
         }
-        let chunk_res =
-            DaemonClient::attach_transport(meta.transport.clone(), meta.home_dir.clone(), false)
-                .and_then(|client| {
-                    let chunk = client.peer_download_result_bundle(job_id, chunk_index);
-                    client.detach();
-                    chunk
-                });
+        let chunk_res = ensure_relay_client(relay_client, meta)
+            .and_then(|client| client.peer_download_result_bundle(job_id, chunk_index));
         match chunk_res {
             Ok(chunk) => {
                 backoff = RELAY_BACKOFF_INITIAL;
@@ -1981,6 +1993,7 @@ fn download_result_bundle(
                 }
             }
             Err(HostError::Operation(msg)) => {
+                reset_relay_client(relay_client);
                 let since = *disconnect_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= RELAY_MAX_DISCONNECT_WAIT {
                     return Err(HostError::operation(format!(
@@ -2006,23 +2019,38 @@ fn download_result_bundle(
     Ok(path)
 }
 
-fn ack_remote_best_effort(meta: &RemoteOriginJob, job_id: &str) {
+fn ack_remote_best_effort(
+    meta: &RemoteOriginJob,
+    job_id: &str,
+    relay_client: Option<&mut Option<Arc<DaemonClient>>>,
+) {
+    let mut owned_slot: Option<Arc<DaemonClient>> = None;
+    let mut owned = false;
+    let slot = match relay_client {
+        Some(existing) => existing,
+        None => {
+            owned = true;
+            &mut owned_slot
+        }
+    };
     let mut backoff = RELAY_BACKOFF_INITIAL;
     for attempt in 0..ACK_MAX_ATTEMPTS {
         let res =
-            DaemonClient::attach_transport(meta.transport.clone(), meta.home_dir.clone(), false)
-                .and_then(|client| {
-                    let r = client.peer_ack_remote_job(job_id);
-                    client.detach();
-                    r
-                });
+            ensure_relay_client(slot, meta).and_then(|client| client.peer_ack_remote_job(job_id));
         if res.is_ok() {
+            if owned {
+                reset_relay_client(slot);
+            }
             return;
         }
+        reset_relay_client(slot);
         if attempt + 1 < ACK_MAX_ATTEMPTS {
             thread::sleep(backoff);
             backoff = (backoff * 2).min(RELAY_BACKOFF_MAX);
         }
+    }
+    if owned {
+        reset_relay_client(slot);
     }
 }
 
@@ -2035,9 +2063,17 @@ fn run_origin_relay(
     git_check: PeerGitCheck,
     path_env: Option<OsString>,
 ) {
-    if let Err(error) = upload_bundle_if_needed(&meta, &job_id, &git_check, path_env.as_deref()) {
+    let mut relay_client: Option<Arc<DaemonClient>> = None;
+    if let Err(error) = upload_bundle_if_needed(
+        &meta,
+        &job_id,
+        &git_check,
+        path_env.as_deref(),
+        &mut relay_client,
+    ) {
+        reset_relay_client(&mut relay_client);
         if let Some((parent_meta, parent_job_id)) = meta.ack_parent_after_start.as_ref() {
-            ack_remote_best_effort(parent_meta, parent_job_id);
+            ack_remote_best_effort(parent_meta, parent_job_id, None);
         }
         fail_origin_remote_job(
             &state,
@@ -2055,30 +2091,24 @@ fn run_origin_relay(
         let mut disconnect_since: Option<Instant> = None;
         loop {
             if meta.relay_stop.load(Ordering::Acquire) {
+                reset_relay_client(&mut relay_client);
                 if let Some((parent_meta, parent_job_id)) = meta.ack_parent_after_start.as_ref() {
-                    ack_remote_best_effort(parent_meta, parent_job_id);
+                    ack_remote_best_effort(parent_meta, parent_job_id, None);
                 }
                 return;
             }
-            let res = DaemonClient::attach_transport(
-                meta.transport.clone(),
-                meta.home_dir.clone(),
-                false,
-            )
-            .and_then(|client| {
-                let started = client.peer_start_remote_job(spec.clone());
-                client.detach();
-                started
-            });
+            let res = ensure_relay_client(&mut relay_client, &meta)
+                .and_then(|client| client.peer_start_remote_job(spec.clone()));
             match res {
                 Ok(started) => break started,
                 Err(HostError::Operation(msg)) => {
+                    reset_relay_client(&mut relay_client);
                     let since = *disconnect_since.get_or_insert_with(Instant::now);
                     if since.elapsed() >= RELAY_MAX_DISCONNECT_WAIT {
                         if let Some((parent_meta, parent_job_id)) =
                             meta.ack_parent_after_start.as_ref()
                         {
-                            ack_remote_best_effort(parent_meta, parent_job_id);
+                            ack_remote_best_effort(parent_meta, parent_job_id, None);
                         }
                         fail_origin_remote_job(
                             &state,
@@ -2093,9 +2123,10 @@ fn run_origin_relay(
                     backoff = (backoff * 2).min(RELAY_BACKOFF_MAX);
                 }
                 Err(error) => {
+                    reset_relay_client(&mut relay_client);
                     if let Some((parent_meta, parent_job_id)) = meta.ack_parent_after_start.as_ref()
                     {
-                        ack_remote_best_effort(parent_meta, parent_job_id);
+                        ack_remote_best_effort(parent_meta, parent_job_id, None);
                     }
                     fail_origin_remote_job(
                         &state,
@@ -2110,7 +2141,12 @@ fn run_origin_relay(
         }
     };
     if let Some((parent_meta, parent_job_id)) = meta.ack_parent_after_start.as_ref() {
-        ack_remote_best_effort(parent_meta, parent_job_id);
+        let same_peer = parent_meta.peer_id == meta.peer_id;
+        ack_remote_best_effort(
+            parent_meta,
+            parent_job_id,
+            same_peer.then_some(&mut relay_client),
+        );
     }
 
     {
@@ -2135,25 +2171,13 @@ fn run_origin_relay(
     let mut disconnect_since: Option<Instant> = None;
     let final_result: RemoteJobResult = loop {
         if meta.relay_stop.load(Ordering::Acquire) {
-            let _ = DaemonClient::attach_transport(
-                meta.transport.clone(),
-                meta.home_dir.clone(),
-                false,
-            )
-            .and_then(|client| {
-                let r = client.peer_cancel_remote_job(&job_id, true);
-                client.detach();
-                r
-            });
+            let _ = ensure_relay_client(&mut relay_client, &meta)
+                .and_then(|client| client.peer_cancel_remote_job(&job_id, true));
+            reset_relay_client(&mut relay_client);
             return;
         }
-        let poll_res =
-            DaemonClient::attach_transport(meta.transport.clone(), meta.home_dir.clone(), false)
-                .and_then(|client| {
-                    let poll = client.peer_poll_remote_job(&job_id, after_seq);
-                    client.detach();
-                    poll
-                });
+        let poll_res = ensure_relay_client(&mut relay_client, &meta)
+            .and_then(|client| client.peer_poll_remote_job(&job_id, after_seq));
         let poll = match poll_res {
             Ok(poll) => {
                 backoff = RELAY_BACKOFF_INITIAL;
@@ -2161,6 +2185,7 @@ fn run_origin_relay(
                 poll
             }
             Err(HostError::Operation(msg)) => {
+                reset_relay_client(&mut relay_client);
                 let since = *disconnect_since.get_or_insert_with(Instant::now);
                 if since.elapsed() >= RELAY_MAX_DISCONNECT_WAIT {
                     fail_origin_remote_job(
@@ -2177,6 +2202,7 @@ fn run_origin_relay(
                 continue;
             }
             Err(error) => {
+                reset_relay_client(&mut relay_client);
                 fail_origin_remote_job(
                     &state,
                     &job_id,
@@ -2239,7 +2265,9 @@ fn run_origin_relay(
         &meta,
         final_result,
         path_env.as_deref(),
+        &mut relay_client,
     );
+    reset_relay_client(&mut relay_client);
 }
 
 fn apply_origin_gap_blocked(
@@ -2328,11 +2356,13 @@ fn finalize_origin_remote_job(
     meta: &RemoteOriginJob,
     remote: RemoteJobResult,
     path_env: Option<&OsStr>,
+    relay_client: &mut Option<Arc<DaemonClient>>,
 ) {
     let (job_snapshot, skip_auto_verify, shutting_down, local_host_id) = {
         let guard = state.lock().unwrap();
         let Some(job) = guard.jobs.get(job_id).cloned() else {
-            ack_remote_best_effort(meta, job_id);
+            drop(guard);
+            ack_remote_best_effort(meta, job_id, Some(relay_client));
             return;
         };
         (
@@ -2408,6 +2438,7 @@ fn finalize_origin_remote_job(
             job_id,
             remote.result_bundle_bytes,
             remote.result_bundle_sha256.as_deref(),
+            relay_client,
         )
         .and_then(|tmp_bundle| {
             git::import_result_bundle_to_branch(
@@ -2501,7 +2532,7 @@ fn finalize_origin_remote_job(
 
     // For non-same-host verify (or terminal jobs), ack target right away after local durability.
     if !same_host_verify {
-        ack_remote_best_effort(meta, job_id);
+        ack_remote_best_effort(meta, job_id, Some(relay_client));
     }
 
     let verify_launch = {
@@ -2583,7 +2614,7 @@ fn finalize_origin_remote_job(
         );
         if let Err(error) = launch_res {
             if same_host_verify {
-                ack_remote_best_effort(meta, job_id);
+                ack_remote_best_effort(meta, job_id, Some(relay_client));
             }
             let mut guard = state.lock().unwrap();
             guard

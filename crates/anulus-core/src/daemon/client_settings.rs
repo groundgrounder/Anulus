@@ -2,6 +2,7 @@
 
 use super::{
     client::{DaemonClient, unexpected},
+    clients::{PairedClientInfo, PairingBundle},
     protocol::{PROBE_RPC_TIMEOUT, RpcRequest, RpcResponse},
     remote_fs::{RemoteDirListing, RemoteFileContent},
     remote_jobs::{
@@ -31,8 +32,36 @@ use std::{
 impl DaemonClient {
     pub fn hello(&self) -> Result<HostHello, HostError> {
         match self.call(RpcRequest::Hello)? {
-            RpcResponse::Hello { value } => Ok(value),
+            RpcResponse::Hello { value } => {
+                self.cache_capabilities(&value.capabilities);
+                Ok(value)
+            }
             other => Err(unexpected("hello", other)),
+        }
+    }
+
+    pub fn pair_client(&self, label: &str) -> Result<PairingBundle, HostError> {
+        match self.call(RpcRequest::PairClient {
+            label: label.to_owned(),
+        })? {
+            RpcResponse::PairingBundle { value } => Ok(value),
+            other => Err(unexpected("pairing bundle", other)),
+        }
+    }
+
+    pub fn revoke_paired_client(&self, client_id: &str) -> Result<bool, HostError> {
+        match self.call(RpcRequest::RevokePairedClient {
+            client_id: client_id.to_owned(),
+        })? {
+            RpcResponse::Bool { value } => Ok(value),
+            other => Err(unexpected("bool", other)),
+        }
+    }
+
+    pub fn list_paired_clients(&self) -> Result<Vec<PairedClientInfo>, HostError> {
+        match self.call(RpcRequest::ListPairedClients)? {
+            RpcResponse::PairedClients { value } => Ok(value),
+            other => Err(unexpected("paired clients", other)),
         }
     }
 

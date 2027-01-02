@@ -17,6 +17,7 @@ use crate::{
     AnulusHost,
     bus::random_hex,
     orchestrator::{HostError, HostOptions},
+    paths::normalize_lexical_absolute,
 };
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use std::{
@@ -40,6 +41,7 @@ use subtle::ConstantTimeEq;
 
 const MAX_CONNECTIONS: usize = 128;
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const PERSISTENT_RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Options required to run the single-instance shared host daemon.
 pub struct DaemonServeOptions {
@@ -52,14 +54,22 @@ pub struct DaemonServeOptions {
 
 pub(super) struct SubscriptionControl {
     client_id: Option<String>,
+    pub(super) paired_client_id: Option<String>,
+    canceler: StreamCanceler,
     state: Mutex<(bool, bool)>, // (dirty, closed)
     cv: Condvar,
 }
 
 impl SubscriptionControl {
-    fn new(client_id: Option<String>) -> Self {
+    fn new(
+        client_id: Option<String>,
+        paired_client_id: Option<String>,
+        canceler: StreamCanceler,
+    ) -> Self {
         Self {
             client_id,
+            paired_client_id,
+            canceler,
             state: Mutex::new((false, false)),
             cv: Condvar::new(),
         }
@@ -75,6 +85,8 @@ impl SubscriptionControl {
         let mut guard = self.state.lock().unwrap();
         guard.1 = true;
         self.cv.notify_all();
+        drop(guard);
+        self.canceler.cancel();
     }
 }
 
@@ -84,13 +96,40 @@ enum AuthKind {
     Tls,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum AuthPrincipal {
+    LocalAdmin,
+    PairedPeer { client_id: String },
+}
+
+impl AuthPrincipal {
+    pub(super) fn paired_client_id(&self) -> Option<&str> {
+        match self {
+            Self::LocalAdmin => None,
+            Self::PairedPeer { client_id } => Some(client_id.as_str()),
+        }
+    }
+}
+
+struct ActiveLeaseEntry {
+    client_id: String,
+    paired_client_id: Option<String>,
+    canceler: StreamCanceler,
+}
+
+struct ActiveRpcEntry {
+    paired_client_id: Option<String>,
+    canceler: StreamCanceler,
+}
+
 pub(super) struct DaemonInner {
     pub(super) accepting: bool,
     pub(super) stop_requested: bool,
     next_lease_id: u64,
     next_sub_id: u64,
-    active_leases: BTreeMap<u64, String>,
-    lease_streams: BTreeMap<u64, StreamCanceler>,
+    next_rpc_id: u64,
+    active_leases: BTreeMap<u64, ActiveLeaseEntry>,
+    active_rpc_streams: BTreeMap<u64, ActiveRpcEntry>,
     pub(super) subscriptions: BTreeMap<u64, Arc<SubscriptionControl>>,
 }
 
@@ -101,8 +140,9 @@ impl DaemonInner {
             stop_requested: false,
             next_lease_id: 1,
             next_sub_id: 1,
+            next_rpc_id: 1,
             active_leases: BTreeMap::new(),
-            lease_streams: BTreeMap::new(),
+            active_rpc_streams: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
         }
     }
@@ -111,13 +151,12 @@ impl DaemonInner {
         let lease_ids: Vec<u64> = self
             .active_leases
             .iter()
-            .filter(|(_, active)| active.as_str() == client_id)
+            .filter(|(_, entry)| entry.client_id == client_id)
             .map(|(id, _)| *id)
             .collect();
         for id in lease_ids {
-            self.active_leases.remove(&id);
-            if let Some(stream) = self.lease_streams.remove(&id) {
-                stream.cancel();
+            if let Some(entry) = self.active_leases.remove(&id) {
+                entry.canceler.cancel();
             }
         }
         self.close_client_subscriptions(client_id);
@@ -127,7 +166,7 @@ impl DaemonInner {
         if self
             .active_leases
             .values()
-            .any(|active| active == client_id)
+            .any(|entry| entry.client_id == client_id)
         {
             return;
         }
@@ -143,6 +182,48 @@ impl DaemonInner {
             }
         }
     }
+
+    fn detach_paired_client(
+        &mut self,
+        paired_client_id: &str,
+    ) -> (Vec<StreamCanceler>, Vec<Arc<SubscriptionControl>>) {
+        let mut cancelers = Vec::new();
+        let lease_ids: Vec<u64> = self
+            .active_leases
+            .iter()
+            .filter(|(_, entry)| entry.paired_client_id.as_deref() == Some(paired_client_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in lease_ids {
+            if let Some(entry) = self.active_leases.remove(&id) {
+                cancelers.push(entry.canceler);
+            }
+        }
+        let rpc_ids: Vec<u64> = self
+            .active_rpc_streams
+            .iter()
+            .filter(|(_, entry)| entry.paired_client_id.as_deref() == Some(paired_client_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in rpc_ids {
+            if let Some(entry) = self.active_rpc_streams.remove(&id) {
+                cancelers.push(entry.canceler);
+            }
+        }
+        let sub_ids: Vec<u64> = self
+            .subscriptions
+            .iter()
+            .filter(|(_, sub)| sub.paired_client_id.as_deref() == Some(paired_client_id))
+            .map(|(id, _)| *id)
+            .collect();
+        let mut subs = Vec::with_capacity(sub_ids.len());
+        for id in sub_ids {
+            if let Some(sub) = self.subscriptions.remove(&id) {
+                subs.push(sub);
+            }
+        }
+        (cancelers, subs)
+    }
 }
 
 pub(super) struct SharedDaemon {
@@ -151,7 +232,8 @@ pub(super) struct SharedDaemon {
     pub(super) host: Arc<AnulusHost>,
     token: String,
     config_path: PathBuf,
-    data_dir: PathBuf,
+    pub(super) logical_config_path: PathBuf,
+    pub(super) data_dir: PathBuf,
     socket_path: PathBuf,
     host_id: String,
     tls_listen_addr: Option<String>,
@@ -172,6 +254,56 @@ impl SharedDaemon {
 
     pub(super) fn tls_enabled(&self) -> bool {
         self.tls_listen_addr.is_some()
+    }
+
+    pub(super) fn pair_client_local(
+        &self,
+        label: &str,
+    ) -> Result<clients::PairingBundle, HostError> {
+        let listen = self.tls_listen_addr.clone().ok_or_else(|| {
+            HostError::invalid(
+                "host.network.listen is not configured and no TLS listener is running",
+            )
+        })?;
+        clients::pair_client_with_identity(
+            &self.data_dir,
+            self.host_id.clone(),
+            listen,
+            self.tls_cert_sha256.clone(),
+            label,
+        )
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::InvalidInput => HostError::invalid(error.to_string()),
+            _ => HostError::operation(error),
+        })
+    }
+
+    pub(super) fn list_paired_clients_local(
+        &self,
+    ) -> Result<Vec<clients::PairedClientInfo>, HostError> {
+        clients::list_paired_clients(&self.data_dir).map_err(HostError::operation)
+    }
+
+    pub(super) fn revoke_paired_client_local(&self, client_id: &str) -> Result<bool, HostError> {
+        let found = clients::revoke_paired_client_record(&self.data_dir, client_id)
+            .map_err(HostError::operation)?;
+        self.disconnect_paired_client(client_id);
+        Ok(found)
+    }
+
+    pub(super) fn disconnect_paired_client(&self, paired_client_id: &str) {
+        let (cancelers, subs) = {
+            let mut inner = self.inner.lock().unwrap();
+            let detached = inner.detach_paired_client(paired_client_id);
+            self.cv.notify_all();
+            detached
+        };
+        for sub in subs {
+            sub.close();
+        }
+        for canceler in cancelers {
+            canceler.cancel();
+        }
     }
 
     pub(super) fn status(&self) -> DaemonStatus {
@@ -251,6 +383,8 @@ pub fn serve_daemon(
         .data_dir
         .clone()
         .ok_or_else(|| HostError::invalid("shared daemon requires data_dir"))?;
+    let logical_config_path = normalize_lexical_absolute(&serve_options.config_path)
+        .map_err(|error| HostError::invalid(format!("config path: {error}")))?;
     let config_path = canonicalize_key_path(&serve_options.config_path)
         .map_err(|error| HostError::invalid(format!("config path: {error}")))?;
     let data_dir = canonicalize_key_path(&data_dir_raw)
@@ -310,6 +444,7 @@ pub fn serve_daemon(
         host: host.clone(),
         token: token.clone(),
         config_path: config_path.clone(),
+        logical_config_path,
         data_dir: data_dir.clone(),
         socket_path: socket_path.clone(),
         host_id: host_id.clone(),
@@ -400,17 +535,22 @@ pub fn serve_daemon(
 
     // Stop accepting and publish endpoint removal while still holding daemon-<key>.lock.
     stopping.store(true, Ordering::Release);
-    let (subs, leases) = {
+    let (subs, leases, rpc_streams) = {
         let mut inner = shared.inner.lock().unwrap();
         inner.accepting = false;
         inner.stop_requested = true;
         let subs: Vec<_> = std::mem::take(&mut inner.subscriptions)
             .into_values()
             .collect();
-        let leases: Vec<_> = std::mem::take(&mut inner.lease_streams)
+        let leases: Vec<_> = std::mem::take(&mut inner.active_leases)
             .into_values()
+            .map(|entry| entry.canceler)
             .collect();
-        (subs, leases)
+        let rpc_streams: Vec<_> = std::mem::take(&mut inner.active_rpc_streams)
+            .into_values()
+            .map(|entry| entry.canceler)
+            .collect();
+        (subs, leases, rpc_streams)
     };
     let _ = fs::remove_file(&ep_path);
     let _ = UnixStream::connect(&socket_path);
@@ -424,6 +564,9 @@ pub fn serve_daemon(
     }
     for lease in leases {
         lease.cancel();
+    }
+    for rpc_stream in rpc_streams {
+        rpc_stream.cancel();
     }
     let _ = accept_handle.join();
     if let Some(handle) = tls_accept_handle {
@@ -568,6 +711,21 @@ fn tls_accept_loop(
     }
 }
 
+fn authenticate_frame(
+    shared: &SharedDaemon,
+    auth_kind: AuthKind,
+    token: &str,
+) -> Option<AuthPrincipal> {
+    match auth_kind {
+        AuthKind::LocalUnix => shared
+            .verify_token(token)
+            .then_some(AuthPrincipal::LocalAdmin),
+        // TLS connections only accept revocable paired client tokens, never the local Unix token.
+        AuthKind::Tls => clients::verify_client_token(&shared.data_dir, token)
+            .map(|client_id| AuthPrincipal::PairedPeer { client_id }),
+    }
+}
+
 fn handle_connection(
     stream: DaemonStream,
     canceler: StreamCanceler,
@@ -586,12 +744,7 @@ fn handle_connection(
             return;
         }
     };
-    let authenticated = match auth_kind {
-        AuthKind::LocalUnix => shared.verify_token(&envelope.token),
-        // TLS connections only accept revocable paired client tokens, never the local Unix token.
-        AuthKind::Tls => clients::verify_client_token(&shared.data_dir, &envelope.token).is_some(),
-    };
-    if !authenticated {
+    let Some(principal) = authenticate_frame(&shared, auth_kind, &envelope.token) else {
         let mut stream = reader.into_inner();
         match envelope.request {
             RpcRequest::SubscribeSessionEvents { .. } => {
@@ -615,29 +768,160 @@ fn handle_connection(
         }
         let _ = stream.shutdown(Shutdown::Both);
         return;
-    }
+    };
 
     match envelope.request {
-        RpcRequest::Lease { client_id } => handle_lease(reader, canceler, shared, client_id),
+        RpcRequest::Lease { client_id } => {
+            handle_lease(reader, canceler, shared, principal, client_id)
+        }
         RpcRequest::SubscribeSessionEvents {
             session_id,
             client_id,
-        } => handle_subscription(reader.into_inner(), shared, session_id, client_id),
+        } => handle_subscription(
+            reader.into_inner(),
+            canceler,
+            shared,
+            principal,
+            session_id,
+            client_id,
+        ),
         request => {
-            let mut stream = reader.into_inner();
-            let response = dispatch_request(&shared, request);
-            let _ = write_frame(&mut stream, &response, MAX_RPC_FRAME_BYTES, RPC_TIMEOUT);
-            let _ = stream.shutdown(Shutdown::Both);
+            handle_rpc_connection(reader, canceler, shared, auth_kind, principal, request);
         }
     }
+}
+
+fn handle_rpc_connection(
+    mut reader: BufReader<DaemonStream>,
+    canceler: StreamCanceler,
+    shared: Arc<SharedDaemon>,
+    auth_kind: AuthKind,
+    principal: AuthPrincipal,
+    mut current_request: RpcRequest,
+) {
+    let rpc_id = {
+        let mut inner = shared.inner.lock().unwrap();
+        if !inner.accepting || inner.stop_requested {
+            drop(inner);
+            let mut stream = reader.into_inner();
+            let _ = write_frame(
+                &mut stream,
+                &RpcResponse::Error {
+                    error: WireError::Operation {
+                        message: "daemon shutting down".into(),
+                    },
+                },
+                MAX_RPC_FRAME_BYTES,
+                RPC_TIMEOUT,
+            );
+            let _ = stream.shutdown(Shutdown::Both);
+            return;
+        }
+        let id = inner.next_rpc_id;
+        inner.next_rpc_id = inner.next_rpc_id.saturating_add(1);
+        inner.active_rpc_streams.insert(
+            id,
+            ActiveRpcEntry {
+                paired_client_id: principal.paired_client_id().map(str::to_owned),
+                canceler,
+            },
+        );
+        id
+    };
+
+    struct RpcStreamGuard {
+        shared: Arc<SharedDaemon>,
+        rpc_id: u64,
+    }
+    impl Drop for RpcStreamGuard {
+        fn drop(&mut self) {
+            self.shared
+                .inner
+                .lock()
+                .unwrap()
+                .active_rpc_streams
+                .remove(&self.rpc_id);
+        }
+    }
+    let _guard = RpcStreamGuard {
+        shared: shared.clone(),
+        rpc_id,
+    };
+
+    loop {
+        let is_shutdown = matches!(
+            current_request,
+            RpcRequest::Shutdown | RpcRequest::ShutdownIfIdle { .. }
+        );
+        let response = dispatch_request(&shared, &principal, current_request);
+        if write_frame(
+            reader.get_mut(),
+            &response,
+            MAX_RPC_FRAME_BYTES,
+            RPC_TIMEOUT,
+        )
+        .is_err()
+        {
+            break;
+        }
+        if is_shutdown && shared.inner.lock().unwrap().stop_requested {
+            break;
+        }
+        let next_envelope = match read_frame_buffered::<AuthEnvelope>(
+            &mut reader,
+            MAX_RPC_FRAME_BYTES,
+            Some(PERSISTENT_RPC_IDLE_TIMEOUT),
+        ) {
+            Ok(Some(envelope)) => envelope,
+            Ok(None) | Err(_) => break,
+        };
+        if shared.inner.lock().unwrap().stop_requested {
+            break;
+        }
+        if matches!(auth_kind, AuthKind::Tls) {
+            let reauth = authenticate_frame(&shared, auth_kind, &next_envelope.token);
+            if reauth.as_ref() != Some(&principal) {
+                let _ = write_frame(
+                    reader.get_mut(),
+                    &RpcResponse::Error {
+                        error: WireError::Unauthorized,
+                    },
+                    MAX_RPC_FRAME_BYTES,
+                    RPC_TIMEOUT,
+                );
+                break;
+            }
+        }
+        if matches!(
+            next_envelope.request,
+            RpcRequest::Lease { .. } | RpcRequest::SubscribeSessionEvents { .. }
+        ) {
+            let _ = write_frame(
+                reader.get_mut(),
+                &RpcResponse::Error {
+                    error: WireError::Invalid {
+                        message: "streaming request requires dedicated connection".into(),
+                    },
+                },
+                MAX_RPC_FRAME_BYTES,
+                RPC_TIMEOUT,
+            );
+            break;
+        }
+        current_request = next_envelope.request;
+    }
+
+    let _ = reader.into_inner().shutdown(Shutdown::Both);
 }
 
 fn handle_lease(
     mut reader: BufReader<DaemonStream>,
     canceler: StreamCanceler,
     shared: Arc<SharedDaemon>,
+    principal: AuthPrincipal,
     client_id: String,
 ) {
+    let paired_client_id = principal.paired_client_id().map(str::to_owned);
     let lease_id = {
         let mut inner = shared.inner.lock().unwrap();
         if !inner.accepting || inner.stop_requested {
@@ -658,8 +942,14 @@ fn handle_lease(
         }
         let id = inner.next_lease_id;
         inner.next_lease_id = inner.next_lease_id.saturating_add(1);
-        inner.active_leases.insert(id, client_id.clone());
-        inner.lease_streams.insert(id, canceler);
+        inner.active_leases.insert(
+            id,
+            ActiveLeaseEntry {
+                client_id: client_id.clone(),
+                paired_client_id,
+                canceler,
+            },
+        );
         shared.cv.notify_all();
         id
     };
@@ -683,7 +973,6 @@ fn handle_lease(
     {
         let mut inner = shared.inner.lock().unwrap();
         inner.active_leases.remove(&lease_id);
-        inner.lease_streams.remove(&lease_id);
         inner.close_client_subscriptions(&client_id);
         shared.cv.notify_all();
     }
@@ -692,7 +981,9 @@ fn handle_lease(
 
 fn handle_subscription(
     mut stream: DaemonStream,
+    canceler: StreamCanceler,
     shared: Arc<SharedDaemon>,
+    principal: AuthPrincipal,
     session_id: String,
     client_id: Option<String>,
 ) {
@@ -713,7 +1004,11 @@ fn handle_subscription(
         inner.next_sub_id = inner.next_sub_id.saturating_add(1);
         id
     };
-    let control = Arc::new(SubscriptionControl::new(client_id));
+    let control = Arc::new(SubscriptionControl::new(
+        client_id,
+        principal.paired_client_id().map(str::to_owned),
+        canceler,
+    ));
     let wake_control = control.clone();
     let wake = Arc::new(move || wake_control.wake());
     let Some((initial, receiver)) = shared

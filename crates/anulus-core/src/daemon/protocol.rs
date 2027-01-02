@@ -1,6 +1,7 @@
 //! Newline-delimited JSON RPC and streaming frames for the shared daemon.
 
 use super::{
+    clients::{PairedClientInfo, PairingBundle},
     remote_fs::{RemoteDirListing, RemoteFileContent},
     remote_jobs::{
         PeerGitCheck, RemoteBundleChunk, RemoteJobPoll, RemoteJobSpec, RemoteJobStarted,
@@ -130,6 +131,13 @@ pub(crate) enum RpcRequest {
         #[serde(default)]
         releasing_client_id: Option<String>,
     },
+    PairClient {
+        label: String,
+    },
+    RevokePairedClient {
+        client_id: String,
+    },
+    ListPairedClients,
     BusAddress,
     OverviewStatus,
     OverviewIfChanged {
@@ -357,6 +365,12 @@ pub(crate) enum RpcResponse {
     Status {
         value: DaemonStatus,
     },
+    PairingBundle {
+        value: PairingBundle,
+    },
+    PairedClients {
+        value: Vec<PairedClientInfo>,
+    },
     RemoteDir {
         value: RemoteDirListing,
     },
@@ -461,12 +475,7 @@ pub(crate) enum SubscribeFrame {
     Ended,
 }
 
-pub(crate) fn write_frame(
-    stream: &mut DaemonStream,
-    value: &impl Serialize,
-    max_bytes: u64,
-    timeout: Duration,
-) -> io::Result<()> {
+pub(crate) fn encode_frame(value: &impl Serialize, max_bytes: u64) -> io::Result<Vec<u8>> {
     let mut frame = serde_json::to_vec(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     frame.push(b'\n');
@@ -476,8 +485,16 @@ pub(crate) fn write_frame(
             "daemon frame exceeds size limit",
         ));
     }
+    Ok(frame)
+}
+
+pub(crate) fn write_encoded_frame(
+    stream: &mut DaemonStream,
+    frame: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
     let deadline = Instant::now() + timeout;
-    let mut pending = frame.as_slice();
+    let mut pending = frame;
     while !pending.is_empty() {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -507,6 +524,16 @@ pub(crate) fn write_frame(
         }
     }
     stream.flush()
+}
+
+pub(crate) fn write_frame(
+    stream: &mut DaemonStream,
+    value: &impl Serialize,
+    max_bytes: u64,
+    timeout: Duration,
+) -> io::Result<()> {
+    let frame = encode_frame(value, max_bytes)?;
+    write_encoded_frame(stream, &frame, timeout)
 }
 
 pub(crate) fn read_frame_buffered<T: serde::de::DeserializeOwned>(

@@ -1,14 +1,15 @@
 use anulus_core::{
-    AnulusHost, Config, HostSessionEvent, Role, StatsFilter,
+    AnulusHost, Config, ErrorCode, FederationOverview, HostSessionEvent, Role, StatsFilter,
     agent::{AgentEvent, SessionState},
     bus::{Credentials, invoke},
     daemon::{
-        BridgeOptions, DaemonClient, DaemonServeOptions, DaemonTransport, MAX_REMOTE_DIR_ENTRIES,
-        MAX_REMOTE_FILE_BYTES, RemoteEntryKind, bridge_stdio, instance_key, list_paired_clients,
-        pair_client, query_status, revoke_paired_client, serve_daemon, stop_daemon,
+        BridgeOptions, CAPABILITY_FEDERATION_OVERVIEW, DaemonClient, DaemonServeOptions,
+        DaemonTransport, MAX_REMOTE_DIR_ENTRIES, MAX_REMOTE_FILE_BYTES, RemoteEntryKind,
+        bridge_stdio, instance_key, list_paired_clients, pair_client, query_status,
+        revoke_paired_client, serve_daemon, stop_daemon,
     },
     guardrails::Tool,
-    orchestrator::{HostOptions, SessionRequest},
+    orchestrator::{HostError, HostOptions, SessionRequest},
 };
 use serde_json::{Value, json};
 use std::{
@@ -823,4 +824,649 @@ fn l1_open_session_local_confirm_remote_peer_and_role_guards() {
     )
     .unwrap();
     remote_handle.join().unwrap();
+}
+
+fn assert_permission_denied<T: std::fmt::Debug>(res: Result<T, HostError>, label: &str) {
+    match res {
+        Err(HostError::Guardrail(err)) => {
+            assert_eq!(
+                err.error_code,
+                ErrorCode::ErrUnauthorized,
+                "{label}: unexpected error code: {err}"
+            );
+            assert!(
+                err.message
+                    .to_ascii_lowercase()
+                    .contains("permission denied"),
+                "{label}: expected permission denied message, got: {}",
+                err.message
+            );
+        }
+        other => panic!("{label}: expected permission denied guardrail error, got {other:?}"),
+    }
+}
+
+#[test]
+fn tls_paired_client_cannot_invoke_admin_rpcs_local_settings_locked_and_revoke_cuts_live_streams_and_lease()
+ {
+    let fixture = FederationFixture::new("node-rbac", true);
+    let (_stop, handle) = fixture.start_daemon();
+
+    let status = query_status(&fixture.config_path, &fixture.data_dir).unwrap();
+    assert!(status.running);
+    let listen = status.tls_listen_addr.clone().unwrap();
+    let cert_fp = status.tls_cert_sha256.clone().unwrap();
+
+    let bundle = pair_client(
+        &fixture.config_path,
+        &fixture.load_config(),
+        &fixture.data_dir,
+        "fallback",
+        "tablet",
+    )
+    .unwrap();
+
+    // Attach TLS client WITH a lease and open an active session + live subscription stream.
+    let client_cfg = fixture.write_tls_peer_config(&listen, &cert_fp, &bundle.token);
+    let tls_client =
+        DaemonClient::attach_peer("remote", &client_cfg, Some(&fixture.data_dir)).unwrap();
+    wait_until("tls lease registered", Duration::from_secs(3), || {
+        query_status(&fixture.config_path, &fixture.data_dir)
+            .is_ok_and(|st| st.connected_clients == 1)
+    });
+
+    let session = tls_client
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "domain",
+            "general",
+        ))
+        .unwrap();
+    wait_until("tls session ready", Duration::from_secs(5), || {
+        tls_client
+            .session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let (_initial, rx) = tls_client
+        .subscribe_session_events_with_wake(&session, None)
+        .unwrap();
+
+    // 1. All host configuration, proxy injection, pairing management, and shutdown RPCs MUST be
+    // rejected for TLS paired clients.
+    let cfg_before = fs::read_to_string(&fixture.config_path).unwrap();
+    let loaded = fixture.load_config();
+    let workspaces = tls_client.configured_workspaces();
+    let engines = tls_client.configured_engines();
+    let profiles = tls_client.configured_profiles();
+    let descriptions = tls_client.configured_profile_descriptions();
+    let settings = tls_client.runtime_settings();
+    let decoy_path = fixture.root.join("decoy-tls.toml");
+
+    assert_permission_denied(tls_client.apply_config(loaded), "apply_config");
+    assert_permission_denied(
+        tls_client.reload_config(&fixture.config_path),
+        "reload_config",
+    );
+    assert_permission_denied(
+        tls_client.update_engines(engines.clone(), Some(&decoy_path)),
+        "update_engines",
+    );
+    assert_permission_denied(
+        tls_client.update_runtime_settings(settings.clone(), Some(&decoy_path)),
+        "update_runtime_settings",
+    );
+    assert_permission_denied(
+        tls_client.update_settings_and_engines(
+            settings.clone(),
+            engines.clone(),
+            Some(&decoy_path),
+        ),
+        "update_settings_and_engines",
+    );
+    assert_permission_denied(
+        tls_client.update_all_settings(
+            settings.clone(),
+            workspaces.clone(),
+            engines.clone(),
+            &decoy_path,
+        ),
+        "update_all_settings",
+    );
+    assert_permission_denied(
+        tls_client.update_full_settings(
+            settings.clone(),
+            workspaces.clone(),
+            engines.clone(),
+            profiles.clone(),
+            &decoy_path,
+        ),
+        "update_full_settings",
+    );
+    assert_permission_denied(
+        tls_client.update_full_settings_with_descriptions(
+            settings.clone(),
+            workspaces.clone(),
+            engines.clone(),
+            profiles.clone(),
+            descriptions.clone(),
+            &decoy_path,
+        ),
+        "update_full_settings_with_descriptions",
+    );
+    assert_permission_denied(
+        tls_client.set_inherited_proxy_env(std::collections::BTreeMap::from([(
+            "HTTP_PROXY".to_owned(),
+            "http://127.0.0.1:9999".to_owned(),
+        )])),
+        "set_inherited_proxy_env",
+    );
+    assert_permission_denied(tls_client.pair_client("evil"), "pair_client");
+    assert_permission_denied(
+        tls_client.revoke_paired_client(&bundle.client_id),
+        "revoke_paired_client",
+    );
+    assert_permission_denied(tls_client.list_paired_clients(), "list_paired_clients");
+    assert_permission_denied(
+        tls_client.call_shutdown_for_test_or_raw(&listen, &cert_fp, &bundle.token),
+        "shutdown_over_tls",
+    );
+    assert!(!decoy_path.exists());
+    assert_eq!(
+        fs::read_to_string(&fixture.config_path).unwrap(),
+        cfg_before
+    );
+    assert!(
+        query_status(&fixture.config_path, &fixture.data_dir)
+            .unwrap()
+            .running
+    );
+
+    // 2. Local admin Update*Settings* MUST ignore arbitrary external paths and always write to the
+    // daemon's own bound config file.
+    let ep_socket = status.socket_path.clone().unwrap();
+    let local_token = fixture.read_endpoint_token();
+    let local_client = DaemonClient::attach_transport(
+        DaemonTransport::unix(ep_socket, local_token),
+        fixture.root.clone(),
+        false,
+    )
+    .unwrap();
+    let external_target = fixture.root.join("external-protected.toml");
+    let external_sentinel = "# DO NOT OVERWRITE\n";
+    fs::write(&external_target, external_sentinel).unwrap();
+
+    let mut updated_settings = local_client.runtime_settings();
+    updated_settings.confirm_before_dispatch = true;
+    local_client
+        .update_runtime_settings(updated_settings.clone(), Some(&external_target))
+        .unwrap();
+    local_client
+        .update_engines(engines.clone(), Some(&external_target))
+        .unwrap();
+    local_client
+        .update_settings_and_engines(
+            updated_settings.clone(),
+            engines.clone(),
+            Some(&external_target),
+        )
+        .unwrap();
+    local_client
+        .update_all_settings(
+            updated_settings.clone(),
+            workspaces.clone(),
+            engines.clone(),
+            &external_target,
+        )
+        .unwrap();
+    local_client
+        .update_full_settings(
+            updated_settings.clone(),
+            workspaces.clone(),
+            engines.clone(),
+            profiles.clone(),
+            &external_target,
+        )
+        .unwrap();
+    local_client
+        .update_full_settings_with_descriptions(
+            updated_settings,
+            workspaces,
+            engines,
+            profiles,
+            descriptions,
+            &external_target,
+        )
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&external_target).unwrap(),
+        external_sentinel,
+        "local admin settings RPC must never write to an arbitrary external path"
+    );
+    assert!(
+        fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .contains("confirm_before_dispatch = true"),
+        "daemon's bound config path should receive the update"
+    );
+
+    // 3. Revoking the paired client MUST immediately sever both its active event stream and its
+    // live lease without waiting for any new session event or client detach.
+    assert!(revoke_paired_client(&fixture.data_dir, &bundle.client_id).unwrap());
+
+    let stream_closed = Instant::now() + Duration::from_secs(3);
+    loop {
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    Instant::now() < stream_closed,
+                    "revoked TLS client subscription stream was not disconnected promptly"
+                );
+            }
+        }
+    }
+    wait_until("revoked TLS lease severed", Duration::from_secs(3), || {
+        query_status(&fixture.config_path, &fixture.data_dir)
+            .is_ok_and(|st| st.connected_clients == 0)
+    });
+    assert!(
+        tls_client.overview_status().is_err(),
+        "revoked TLS client must be rejected on subsequent RPCs"
+    );
+
+    local_client.kill_session(&session).unwrap();
+    local_client.detach();
+    tls_client.detach();
+    stop_daemon(
+        &fixture.config_path,
+        &fixture.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    handle.join().unwrap();
+}
+
+trait TlsShutdownTestExt {
+    fn call_shutdown_for_test_or_raw(
+        &self,
+        _listen: &str,
+        _cert_fp: &str,
+        _token: &str,
+    ) -> Result<(), HostError>;
+}
+
+impl TlsShutdownTestExt for DaemonClient {
+    fn call_shutdown_for_test_or_raw(
+        &self,
+        listen: &str,
+        cert_fp: &str,
+        token: &str,
+    ) -> Result<(), HostError> {
+        // Use a dedicated temporary TLS client so calling shutdown_daemon() does not detach
+        // the caller's live subscription/lease client before revocation is tested.
+        let tmp_dir = tempfile::tempdir().unwrap();
+        let tok = tmp_dir.path().join("t.tok");
+        fs::write(&tok, token).unwrap();
+        let cfg = Config::parse(
+            &format!(
+                r#"
+[level1]
+id = "root"
+path = "root"
+[engines.e]
+program = "true"
+protocol = "acp"
+[profiles]
+general = [{{ engine = "e" }}]
+[peers.tmp]
+transport = "tls"
+address = "{listen}"
+cert_sha256 = "{cert_fp}"
+token_file = {:?}
+"#,
+                tok
+            ),
+            tmp_dir.path(),
+            tmp_dir.path(),
+        )
+        .unwrap();
+        let probe = DaemonClient::connect_peer("tmp", &cfg, None)?;
+        probe.shutdown_daemon()
+    }
+}
+
+#[test]
+fn persistent_rpc_reuses_single_connection_for_ssh_bridge_and_tls_and_reconnects_after_drop() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+    use std::sync::{Mutex, atomic::AtomicUsize};
+
+    let fixture = FederationFixture::new("node-persist", true);
+    let (_stop, handle) = fixture.start_daemon();
+
+    let key = instance_key(&fixture.config_path, &fixture.data_dir).unwrap();
+    let ep_path = fixture.data_dir.join(format!("daemon/endpoint-{key}.json"));
+    let spawn_count_file = fixture.root.join("bridge_spawns.txt");
+    let pid_file = fixture.root.join("bridge_pid.txt");
+    let bridge_script = fixture.root.join("counting_bridge.py");
+    fs::write(
+        &bridge_script,
+        format!(
+            r#"#!/usr/bin/env python3
+import json, os, socket, sys, threading
+with open({spawn_count_file:?}, "a", encoding="utf-8") as f:
+    f.write("1\n")
+with open({pid_file:?}, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+ep = json.load(open({ep_path:?}, "r", encoding="utf-8"))
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(ep["socket_path"])
+def pump_in():
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            try:
+                sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            break
+        env = json.loads(line.decode("utf-8"))
+        env["token"] = ep["token"]
+        sock.sendall((json.dumps(env) + "\n").encode("utf-8"))
+threading.Thread(target=pump_in, daemon=True).start()
+while True:
+    chunk = sock.recv(8192)
+    if not chunk:
+        break
+    sys.stdout.buffer.write(chunk)
+    sys.stdout.buffer.flush()
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&bridge_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let count_spawns = || {
+        fs::read_to_string(&spawn_count_file)
+            .map(|raw| raw.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 1. SshBridge: attach_transport (Hello) + 6 regular RPCs must spawn the bridge process once.
+    let ssh_client = DaemonClient::attach_transport(
+        DaemonTransport::local_bridge(bridge_script, Vec::new()),
+        fixture.root.clone(),
+        false,
+    )
+    .unwrap();
+    for _ in 0..3 {
+        let h = ssh_client.hello().unwrap();
+        assert_eq!(h.host_id, "node-persist");
+        let ov = ssh_client.overview_status().unwrap();
+        assert!(ov.workspaces.iter().any(|w| w.id == "domain"));
+    }
+    let _ = ssh_client.federation_overview().unwrap();
+    assert_eq!(
+        count_spawns(),
+        1,
+        "SshBridge should reuse a single spawned bridge process across consecutive RPCs"
+    );
+
+    // Actively kill the cached bridge subprocess, then confirm transparent reconnect + reuse.
+    let bridge_pid: u32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let kill_status = Command::new("kill")
+        .args(["-9", &bridge_pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_status.success());
+    // Wait briefly so the killed child exits cleanly before the next RPC triggers reconnect.
+    thread::sleep(Duration::from_millis(50));
+
+    for _ in 0..3 {
+        let h = ssh_client.hello().unwrap();
+        assert_eq!(h.host_id, "node-persist");
+    }
+    assert_eq!(
+        count_spawns(),
+        2,
+        "SshBridge should transparently reconnect once after forced disconnect and reuse the new child"
+    );
+    ssh_client.detach();
+
+    // 2. TLS: raw TCP proxy counting accepted TCP/TLS handshakes + forced mid-session cut.
+    let status = query_status(&fixture.config_path, &fixture.data_dir).unwrap();
+    let real_tls_addr = status.tls_listen_addr.clone().unwrap();
+    let cert_fp = status.tls_cert_sha256.clone().unwrap();
+    let bundle = pair_client(
+        &fixture.config_path,
+        &fixture.load_config(),
+        &fixture.data_dir,
+        "fallback",
+        "persist-tls",
+    )
+    .unwrap();
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let accept_count = Arc::new(AtomicUsize::new(0));
+    let active_sockets: Arc<Mutex<Vec<TcpStream>>> = Arc::new(Mutex::new(Vec::new()));
+    let proxy_stop = Arc::new(AtomicBool::new(false));
+
+    let p_accepts = accept_count.clone();
+    let p_sockets = active_sockets.clone();
+    let p_stop = proxy_stop.clone();
+    let p_target = real_tls_addr.clone();
+    let proxy_thread = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !p_stop.load(Ordering::Acquire) {
+            let Ok((client_sock, _)) = proxy_listener.accept() else {
+                break;
+            };
+            if p_stop.load(Ordering::Acquire) {
+                let _ = client_sock.shutdown(Shutdown::Both);
+                break;
+            }
+            p_accepts.fetch_add(1, Ordering::AcqRel);
+            let Ok(server_sock) = TcpStream::connect(&p_target) else {
+                let _ = client_sock.shutdown(Shutdown::Both);
+                continue;
+            };
+            {
+                let mut guard = p_sockets.lock().unwrap();
+                if let Ok(c) = client_sock.try_clone() {
+                    guard.push(c);
+                }
+                if let Ok(s) = server_sock.try_clone() {
+                    guard.push(s);
+                }
+            }
+            let mut c_read = client_sock.try_clone().unwrap();
+            let mut s_write = server_sock.try_clone().unwrap();
+            let t1 = thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match c_read.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if s_write.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = s_write.shutdown(Shutdown::Both);
+            });
+            let mut s_read = server_sock;
+            let mut c_write = client_sock;
+            let t2 = thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    match s_read.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if c_write.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = c_write.shutdown(Shutdown::Both);
+            });
+            workers.push(t1);
+            workers.push(t2);
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let tls_cfg = fixture.write_tls_peer_config(&proxy_addr.to_string(), &cert_fp, &bundle.token);
+    let tls_client =
+        DaemonClient::connect_peer("remote", &tls_cfg, Some(&fixture.data_dir)).unwrap();
+    for _ in 0..3 {
+        let h = tls_client.hello().unwrap();
+        assert_eq!(h.host_id, "node-persist");
+        assert!(
+            h.capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_FEDERATION_OVERVIEW)
+        );
+        let ov = tls_client.overview_status().unwrap();
+        assert!(ov.workspaces.iter().any(|w| w.id == "domain"));
+    }
+    assert_eq!(
+        accept_count.load(Ordering::Acquire),
+        1,
+        "TLS client should reuse a single TCP/TLS connection across consecutive RPCs"
+    );
+
+    // Actively sever the proxied TCP/TLS connection, then confirm transparent reconnect + reuse.
+    for sock in active_sockets.lock().unwrap().drain(..) {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    thread::sleep(Duration::from_millis(50));
+
+    for _ in 0..3 {
+        let h = tls_client.hello().unwrap();
+        assert_eq!(h.host_id, "node-persist");
+    }
+    assert_eq!(
+        accept_count.load(Ordering::Acquire),
+        2,
+        "TLS client should transparently reconnect once after forced drop and reuse the new session"
+    );
+
+    tls_client.detach();
+    proxy_stop.store(true, Ordering::Release);
+    for sock in active_sockets.lock().unwrap().drain(..) {
+        let _ = sock.shutdown(Shutdown::Both);
+    }
+    let _ = TcpStream::connect(proxy_addr);
+    proxy_thread.join().unwrap();
+    stop_daemon(
+        &fixture.config_path,
+        &fixture.data_dir,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn legacy_v052_hello_without_federation_overview_returns_empty_without_sending_unknown_frame() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+    use std::sync::Mutex;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock_path = tmp.path().join("legacy.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let recorded_ops: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let srv_ops = recorded_ops.clone();
+    let srv_stop = stop.clone();
+    let server = thread::spawn(move || {
+        while !srv_stop.load(Ordering::Acquire) {
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if srv_stop.load(Ordering::Acquire) {
+                break;
+            }
+            let mut reader = BufReader::new(stream);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        let env: Value = serde_json::from_str(&line).unwrap();
+                        let op = env["request"]["op"]
+                            .as_str()
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        srv_ops.lock().unwrap().push(op.clone());
+                        let reply = match op.as_str() {
+                            "hello" => json!({
+                                "type": "hello",
+                                "value": {
+                                    "protocol_version": 1,
+                                    "app_version": "0.5.2",
+                                    "host_id": "legacy-v052",
+                                    "os": "linux",
+                                    "arch": "x86_64",
+                                    "capabilities": ["remote_fs_read"],
+                                    "workspaces": ["root"],
+                                    "repos": []
+                                }
+                            }),
+                            _ => {
+                                // Simulate v0.5.2 server closing immediately on unknown RPC variants.
+                                break;
+                            }
+                        };
+                        let mut out = serde_json::to_vec(&reply).unwrap();
+                        out.push(b'\n');
+                        if reader.get_mut().write_all(&out).is_err()
+                            || reader.get_mut().flush().is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let client = DaemonClient::attach_transport(
+        DaemonTransport::unix(sock_path.clone(), "legacy-token".into()),
+        tmp.path().to_path_buf(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        client.has_capability(CAPABILITY_FEDERATION_OVERVIEW),
+        Some(false)
+    );
+    let fed1 = client.federation_overview().unwrap();
+    let fed2 = client.federation_overview().unwrap();
+    assert_eq!(fed1, FederationOverview::default());
+    assert_eq!(fed2, FederationOverview::default());
+
+    let ops = recorded_ops.lock().unwrap().clone();
+    assert_eq!(
+        ops,
+        vec!["hello".to_owned()],
+        "client must never send FederationOverview when peer Hello omitted federation_overview"
+    );
+
+    client.detach();
+    stop.store(true, Ordering::Release);
+    let _ = UnixStream::connect(&sock_path);
+    server.join().unwrap();
 }

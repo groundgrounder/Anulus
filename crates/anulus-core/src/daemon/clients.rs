@@ -1,7 +1,9 @@
 //! Revocable paired client tokens stored as SHA-256 digests under `<data_dir>/daemon/clients.json`.
 
 use super::{
-    daemon_dir, ensure_daemon_dir, open_lock_file, protocol::sha256_hex, query_status, tls,
+    daemon_dir, daemon_lock_path, ensure_daemon_dir, is_daemon_lock_free, open_lock_file,
+    protocol::{RpcRequest, sha256_hex},
+    query_status, read_endpoint, rpc_call, tls,
 };
 use crate::{Config, bus::random_hex, paths::OPEN_NOFOLLOW_NONBLOCK};
 use chrono::{DateTime, Utc};
@@ -13,13 +15,14 @@ use std::{
     net::SocketAddr,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    time::SystemTime,
+    time::{Duration, SystemTime},
 };
 use subtle::ConstantTimeEq;
 
 const CLIENTS_FILE: &str = "clients.json";
 const CLIENTS_LOCK_FILE: &str = "clients.lock";
 const MAX_CLIENTS_BYTES: u64 = 1024 * 1024;
+const REVOKE_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct PairedClientRecord {
@@ -155,17 +158,6 @@ pub fn pair_client(
     fallback_host_id: &str,
     label: &str,
 ) -> io::Result<PairingBundle> {
-    let label = label.trim();
-    if label.is_empty() || label.chars().any(char::is_control) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "pairing label must be non-empty and contain no control characters",
-        ));
-    }
-    let dir = ensure_daemon_dir(data_dir)?;
-    let lock = open_lock_file(&clients_lock_path(&dir))?;
-    lock.lock()?;
-
     let live_status = query_status(config_path, data_dir).ok();
     let host_id = live_status
         .as_ref()
@@ -181,12 +173,33 @@ pub fn pair_client(
                 "host.network.listen is not configured and no TLS listener is running",
             )
         })?;
-    let parsed_listen = listen.parse::<SocketAddr>().ok();
-    let identity = tls::load_or_create_server_identity(&dir, &host_id, parsed_listen.as_ref())?;
     let cert_sha256 = live_status
         .as_ref()
-        .and_then(|status| status.tls_cert_sha256.clone())
-        .unwrap_or(identity.cert_sha256);
+        .and_then(|status| status.tls_cert_sha256.clone());
+    pair_client_with_identity(data_dir, host_id, listen, cert_sha256, label)
+}
+
+pub(crate) fn pair_client_with_identity(
+    data_dir: &Path,
+    host_id: String,
+    listen: String,
+    live_cert_sha256: Option<String>,
+    label: &str,
+) -> io::Result<PairingBundle> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().any(char::is_control) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pairing label must be non-empty and contain no control characters",
+        ));
+    }
+    let dir = ensure_daemon_dir(data_dir)?;
+    let lock = open_lock_file(&clients_lock_path(&dir))?;
+    lock.lock()?;
+
+    let parsed_listen = listen.parse::<SocketAddr>().ok();
+    let identity = tls::load_or_create_server_identity(&dir, &host_id, parsed_listen.as_ref())?;
+    let cert_sha256 = live_cert_sha256.unwrap_or(identity.cert_sha256);
 
     let client_id = format!("cli_{}", random_hex::<8>()?);
     let token = random_hex::<32>()?;
@@ -221,8 +234,8 @@ pub fn list_paired_clients(data_dir: &Path) -> io::Result<Vec<PairedClientInfo>>
     Ok(records.iter().map(PairedClientInfo::from).collect())
 }
 
-/// Revoke a paired client by ID. Returns `Ok(true)` if the client was found, `Ok(false)` otherwise.
-pub fn revoke_paired_client(data_dir: &Path, client_id: &str) -> io::Result<bool> {
+/// Persist revocation for `client_id` in `clients.json` without sending daemon notifications.
+pub(crate) fn revoke_paired_client_record(data_dir: &Path, client_id: &str) -> io::Result<bool> {
     let dir = ensure_daemon_dir(data_dir)?;
     let lock = open_lock_file(&clients_lock_path(&dir))?;
     lock.lock()?;
@@ -238,5 +251,50 @@ pub fn revoke_paired_client(data_dir: &Path, client_id: &str) -> io::Result<bool
         write_records(&dir, &records)?;
     }
     drop(lock);
+    Ok(found)
+}
+
+/// Best-effort online notification to all live daemons sharing `data_dir` so active streams and
+/// leases belonging to `client_id` are severed immediately.
+fn notify_live_daemons_revoked(data_dir: &Path, client_id: &str) {
+    let dir = daemon_dir(data_dir);
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
+            continue;
+        };
+        let Some(key) = name
+            .strip_prefix("endpoint-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if is_daemon_lock_free(&daemon_lock_path(&dir, key)) {
+            continue;
+        }
+        let Ok(Some(endpoint)) = read_endpoint(&path) else {
+            continue;
+        };
+        let _ = rpc_call(
+            &endpoint,
+            RpcRequest::RevokePairedClient {
+                client_id: client_id.to_owned(),
+            },
+            REVOKE_NOTIFY_TIMEOUT,
+        );
+    }
+}
+
+/// Revoke a paired client by ID and notify any live daemon sharing `data_dir` to disconnect its
+/// active leases and event streams immediately.
+/// Returns `Ok(true)` if the client was found, `Ok(false)` otherwise.
+pub fn revoke_paired_client(data_dir: &Path, client_id: &str) -> io::Result<bool> {
+    let found = revoke_paired_client_record(data_dir, client_id)?;
+    if found {
+        notify_live_daemons_revoked(data_dir, client_id);
+    }
     Ok(found)
 }

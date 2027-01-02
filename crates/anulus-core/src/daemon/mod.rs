@@ -56,6 +56,7 @@ use std::{
 };
 
 pub(crate) const MAX_UNIX_SOCKET_PATH_BYTES: usize = 96;
+pub const CAPABILITY_FEDERATION_OVERVIEW: &str = "federation_overview";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(5);
 const STOP_POLL_DELAY: Duration = Duration::from_millis(15);

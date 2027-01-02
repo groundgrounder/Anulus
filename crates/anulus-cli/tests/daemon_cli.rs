@@ -900,7 +900,56 @@ listen = "127.0.0.1:0"
     bridged_client.kill_session(&session).unwrap();
     bridged_client.detach();
 
-    // Revoke client and confirm list reflects revocation; unknown ID fails.
+    // Attach a live TLS client with a lease and active event subscription, then revoke via CLI
+    // and verify the daemon immediately severs both the subscription stream and the lease.
+    let token_file = data_dir.join("daemon/cli-peer.token");
+    fs::write(&token_file, &token).unwrap();
+    let tls_peer_cfg = Config::parse(
+        &format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[engines.example]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{{ engine = "example" }}]
+
+[peers.cli_tls]
+transport = "tls"
+address = "{listen_addr}"
+cert_sha256 = "{cert_fp}"
+token_file = {token_file:?}
+"#
+        ),
+        &root,
+        &root,
+    )
+    .unwrap();
+    let tls_client = DaemonClient::attach_peer("cli_tls", &tls_peer_cfg, Some(&data_dir)).unwrap();
+    let tls_session = tls_client
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            WORKSPACE,
+            "general",
+        ))
+        .unwrap();
+    wait_until("cli tls session ready", Duration::from_secs(5), || {
+        tls_client
+            .session_protocol(&tls_session)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    let (_, tls_rx) = tls_client
+        .subscribe_session_events_with_wake(&tls_session, None)
+        .unwrap();
+    wait_until("cli tls lease active", Duration::from_secs(3), || {
+        status_cmd()["connected_clients"] == 1
+    });
+
+    // Revoke client via CLI and confirm immediate online stream & lease disconnect; unknown ID fails.
     let revoke_out = Command::new(BIN)
         .args(["daemon", "clients", "revoke", &client_id])
         .arg(&config_path)
@@ -912,6 +961,23 @@ listen = "127.0.0.1:0"
         .output()
         .unwrap();
     assert!(revoke_out.status.success());
+    let disconnect_deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match tls_rx.recv_timeout(Duration::from_millis(25)) {
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Ok(_) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                assert!(
+                    Instant::now() < disconnect_deadline,
+                    "CLI revoke did not disconnect active TLS event stream promptly"
+                );
+            }
+        }
+    }
+    wait_until("cli tls lease severed", Duration::from_secs(3), || {
+        status_cmd()["connected_clients"] == 0
+    });
+    tls_client.detach();
     let revoke_missing = Command::new(BIN)
         .args(["daemon", "clients", "revoke", "cli_nonexistent"])
         .arg("--data-dir")

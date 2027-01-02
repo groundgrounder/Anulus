@@ -932,6 +932,72 @@ impl AnulusHost {
             stopping.clone(),
             shutdown_requested.clone(),
         )?;
+        Self::from_remote_client(
+            config,
+            data_dir,
+            output_filter,
+            options,
+            stopping,
+            shutdown_requested,
+            remote,
+        )
+    }
+
+    /// Attach to an already-running local shared host daemon without spawning one; falls back
+    /// to an in-process standalone host when no active daemon is running.
+    pub fn attach_existing_or_standalone(
+        config_path: &Path,
+        home_dir: &Path,
+        config: Config,
+        options: HostOptions,
+    ) -> Result<Self> {
+        if options.data_dir.is_none() || !config.host.shared_daemon {
+            return Self::new(config, options);
+        }
+        let stopping = Arc::new(AtomicBool::new(false));
+        let shutdown_requested = Arc::new(AtomicBool::new(false));
+        let Some(remote) = crate::daemon::DaemonClient::attach_existing(
+            config_path,
+            home_dir,
+            &options,
+            stopping.clone(),
+            shutdown_requested.clone(),
+        )?
+        else {
+            return Self::new(config, options);
+        };
+        let data_dir = options
+            .data_dir
+            .as_deref()
+            .map(|path| {
+                resolve_absolute(path)
+                    .map_err(|error| HostError::invalid(format!("data directory: {error}")))
+            })
+            .transpose()?;
+        let output_filter = Arc::new(RuntimeOutputFilter::default());
+        output_filter.remember_config(&config);
+        output_filter.remember_environment(std::env::vars_os());
+        output_filter.remember_environment(options.inherited_proxy_env.clone());
+        Self::from_remote_client(
+            config,
+            data_dir,
+            output_filter,
+            options,
+            stopping,
+            shutdown_requested,
+            remote,
+        )
+    }
+
+    fn from_remote_client(
+        config: Config,
+        data_dir: Option<PathBuf>,
+        output_filter: Arc<RuntimeOutputFilter>,
+        options: HostOptions,
+        stopping: Arc<AtomicBool>,
+        shutdown_requested: Arc<AtomicBool>,
+        remote: Arc<crate::daemon::DaemonClient>,
+    ) -> Result<Self> {
         let timeouts = build_timeouts(&config);
         let catalog = Arc::new(EngineCatalogStore::open(None));
         let supervisor_thread = Arc::new(Mutex::new(None));
@@ -1089,6 +1155,43 @@ impl AnulusHost {
         self.local_hello(false)
     }
 
+    pub fn pair_client(&self, label: &str) -> Result<crate::daemon::PairingBundle> {
+        if let Some(remote) = &self.remote {
+            return remote.pair_client(label);
+        }
+        Err(HostError::invalid(
+            "pairing requires a running shared daemon with TLS enabled",
+        ))
+    }
+
+    pub fn revoke_paired_client(&self, client_id: &str) -> Result<bool> {
+        if let Some(remote) = &self.remote {
+            return remote.revoke_paired_client(client_id);
+        }
+        let data_dir = self
+            .state
+            .lock()
+            .unwrap()
+            .data_dir
+            .clone()
+            .ok_or_else(|| HostError::invalid("shared daemon requires data_dir"))?;
+        crate::daemon::revoke_paired_client(&data_dir, client_id).map_err(HostError::operation)
+    }
+
+    pub fn list_paired_clients(&self) -> Result<Vec<crate::daemon::PairedClientInfo>> {
+        if let Some(remote) = &self.remote {
+            return remote.list_paired_clients();
+        }
+        let data_dir = self
+            .state
+            .lock()
+            .unwrap()
+            .data_dir
+            .clone()
+            .ok_or_else(|| HostError::invalid("shared daemon requires data_dir"))?;
+        crate::daemon::list_paired_clients(&data_dir).map_err(HostError::operation)
+    }
+
     pub(crate) fn local_hello(&self, tls_enabled: bool) -> Result<crate::daemon::HostHello> {
         let state = self.state.lock().unwrap();
         let mut capabilities = vec![
@@ -1096,6 +1199,7 @@ impl AnulusHost {
             "open_l2_interactive".to_owned(),
             "federated_dispatch_verify".to_owned(),
             "federated_dispatch_l3".to_owned(),
+            crate::daemon::CAPABILITY_FEDERATION_OVERVIEW.to_owned(),
         ];
         if tls_enabled {
             capabilities.push("tls_transport".to_owned());

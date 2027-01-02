@@ -1,15 +1,17 @@
 //! Remote client for the single-instance shared host daemon.
 
 use super::{
-    autostart_lock_path, canonicalize_key_path, cleanup_stale_endpoint_if_unlocked,
-    daemon_lock_path, endpoint_path, ensure_daemon_dir, instance_key, open_lock_file,
+    CAPABILITY_FEDERATION_OVERVIEW, autostart_lock_path, canonicalize_key_path,
+    cleanup_stale_endpoint_if_unlocked, daemon_lock_path, endpoint_path, ensure_daemon_dir,
+    instance_key, open_lock_file,
     protocol::{
         AuthEnvelope, MAX_RPC_FRAME_BYTES, MAX_STREAM_FRAME_BYTES, RPC_TIMEOUT, RpcRequest,
-        RpcResponse, SubscribeFrame, read_frame_buffered, write_frame,
+        RpcResponse, SubscribeFrame, encode_frame, read_frame_buffered, write_encoded_frame,
+        write_frame,
     },
     read_endpoint, rpc_call_transport,
-    transport::{DaemonTransport, StreamCanceler},
-    wire_types::EndpointInfo,
+    transport::{DaemonStream, DaemonTransport, StreamCanceler},
+    wire_types::{EndpointInfo, WireError},
 };
 use crate::{
     Config, FederationOverview, HostOverview, HostOverviewUpdate, HostSessionEvent,
@@ -26,8 +28,8 @@ use anulus_agent::{
 };
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
-    io::{BufReader, Read},
+    collections::{BTreeMap, BTreeSet},
+    io::{self, BufReader, Read},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -75,8 +77,19 @@ struct ActiveSubscription {
 }
 
 struct ActiveLease {
-    _stream: BufReader<super::transport::DaemonStream>,
+    _stream: BufReader<DaemonStream>,
     canceler: StreamCanceler,
+}
+
+struct PersistentRpcConn {
+    reader: BufReader<DaemonStream>,
+    canceler: StreamCanceler,
+}
+
+impl Drop for PersistentRpcConn {
+    fn drop(&mut self) {
+        self.canceler.cancel();
+    }
 }
 
 /// Transparent client handle connected to a local or remote shared host daemon.
@@ -86,6 +99,8 @@ pub struct DaemonClient {
     daemon_pid: u32,
     client_id: String,
     pub(super) home_dir: PathBuf,
+    rpc_conn: Mutex<Option<PersistentRpcConn>>,
+    capabilities: Mutex<Option<BTreeSet<String>>>,
     lease: Mutex<Option<ActiveLease>>,
     subscriptions: Arc<Mutex<Vec<ActiveSubscription>>>,
     pub(super) auto_stop_on_close: AtomicBool,
@@ -293,25 +308,28 @@ impl DaemonClient {
         }
         drop(autostart_lock);
 
-        let bus_address = match rpc_call_transport(&transport, RpcRequest::BusAddress, RPC_TIMEOUT)
-        {
-            Ok(RpcResponse::String { value }) => value,
-            _ => String::new(),
-        };
         let client = Arc::new(Self {
             transport,
             peer_id: None,
             daemon_pid: endpoint.pid,
             client_id,
             home_dir,
+            rpc_conn: Mutex::new(None),
+            capabilities: Mutex::new(None),
             lease: Mutex::new(Some(lease)),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
             auto_stop_on_close: AtomicBool::new(auto_stop_on_close),
             detached: AtomicBool::new(false),
-            cached_bus_address: Mutex::new(bus_address),
+            cached_bus_address: Mutex::new(String::new()),
             stopping,
             shutdown_requested,
         });
+        let _ = client.bus_address();
+        // Negotiate Hello capabilities once on attach; older v0.5.2 daemons do not implement
+        // Hello and close the frame, which we cache as an empty capability set.
+        if client.hello().is_err() {
+            client.mark_legacy_capabilities();
+        }
         if !options.inherited_proxy_env.is_empty() {
             let env = options
                 .inherited_proxy_env
@@ -326,6 +344,66 @@ impl DaemonClient {
             client.set_inherited_proxy_env(env)?;
         }
         Ok(client)
+    }
+
+    /// Attach to an already-running local shared daemon without spawning one or acquiring a lease.
+    /// Returns `Ok(None)` when no active daemon is running for `(config_path, options.data_dir)`.
+    pub fn attach_existing(
+        config_path: &Path,
+        home_dir: &Path,
+        options: &HostOptions,
+        stopping: Arc<AtomicBool>,
+        shutdown_requested: Arc<AtomicBool>,
+    ) -> Result<Option<Arc<Self>>, HostError> {
+        let Some(data_dir_raw) = options.data_dir.as_deref() else {
+            return Ok(None);
+        };
+        let logical_config_path = normalize_lexical_absolute(config_path)
+            .map_err(|error| HostError::invalid(format!("config path: {error}")))?;
+        let home_dir = normalize_lexical_absolute(home_dir)
+            .map_err(|error| HostError::invalid(format!("home directory: {error}")))?;
+        let data_dir = canonicalize_key_path(data_dir_raw)
+            .map_err(|error| HostError::invalid(format!("data directory: {error}")))?;
+        let dir = super::daemon_dir(&data_dir);
+        let key = instance_key(&logical_config_path, &data_dir).map_err(HostError::operation)?;
+        let ep_path = endpoint_path(&dir, &key);
+        let daemon_lock = daemon_lock_path(&dir, &key);
+        let Ok(Some(endpoint)) = read_endpoint(&ep_path) else {
+            return Ok(None);
+        };
+        if cleanup_stale_endpoint_if_unlocked(&ep_path, &daemon_lock, Some(&endpoint.socket_path)) {
+            return Ok(None);
+        }
+        let transport = DaemonTransport::unix(endpoint.socket_path.clone(), endpoint.token.clone());
+        let client_id = random_hex::<16>().map_err(HostError::operation)?;
+        let client = Arc::new(Self {
+            transport,
+            peer_id: None,
+            daemon_pid: endpoint.pid,
+            client_id,
+            home_dir,
+            rpc_conn: Mutex::new(None),
+            capabilities: Mutex::new(None),
+            lease: Mutex::new(None),
+            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            auto_stop_on_close: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
+            cached_bus_address: Mutex::new(String::new()),
+            stopping,
+            shutdown_requested,
+        });
+        if !matches!(
+            client.call(RpcRequest::Status),
+            Ok(RpcResponse::Status { .. })
+        ) {
+            client.detach();
+            return Ok(None);
+        }
+        let _ = client.bus_address();
+        if client.hello().is_err() {
+            client.mark_legacy_capabilities();
+        }
+        Ok(Some(client))
     }
 
     /// Connect to a configured remote peer without acquiring a long-lived lease.
@@ -385,6 +463,8 @@ impl DaemonClient {
             daemon_pid: 0,
             client_id,
             home_dir,
+            rpc_conn: Mutex::new(None),
+            capabilities: Mutex::new(None),
             lease: Mutex::new(lease),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
             auto_stop_on_close: AtomicBool::new(false),
@@ -393,12 +473,31 @@ impl DaemonClient {
             stopping: Arc::new(AtomicBool::new(false)),
             shutdown_requested: Arc::new(AtomicBool::new(false)),
         });
-        // Verify connectivity, TLS fingerprint pin, and token auth immediately via Hello.
+        // Verify connectivity, TLS fingerprint pin, token auth, and negotiated capabilities via Hello.
         if let Err(error) = client.hello() {
             client.detach();
             return Err(error);
         }
         Ok(client)
+    }
+
+    pub(super) fn cache_capabilities(&self, capabilities: &[String]) {
+        *self.capabilities.lock().unwrap() = Some(capabilities.iter().cloned().collect());
+    }
+
+    fn mark_legacy_capabilities(&self) {
+        *self.capabilities.lock().unwrap() = Some(BTreeSet::new());
+    }
+
+    /// Returns `Some(true)` if the peer advertised `capability` in `Hello`, `Some(false)` if
+    /// negotiated without it (or attached to a legacy pre-`Hello` daemon), or `None` if not yet
+    /// negotiated.
+    pub fn has_capability(&self, capability: &str) -> Option<bool> {
+        self.capabilities
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|caps| caps.contains(capability))
     }
 
     pub fn daemon_pid(&self) -> u32 {
@@ -417,9 +516,7 @@ impl DaemonClient {
     }
 
     pub fn bus_address(&self) -> String {
-        if let Ok(RpcResponse::String { value }) =
-            rpc_call_transport(&self.transport, RpcRequest::BusAddress, RPC_TIMEOUT)
-        {
+        if let Ok(RpcResponse::String { value }) = self.call(RpcRequest::BusAddress) {
             *self.cached_bus_address.lock().unwrap() = value.clone();
             return value;
         }
@@ -434,6 +531,7 @@ impl DaemonClient {
         }
         self.stopping.store(true, Ordering::Release);
         self.shutdown_requested.store(true, Ordering::Release);
+        drop(self.rpc_conn.lock().unwrap().take());
         let subs: Vec<ActiveSubscription> = {
             let mut guard = self.subscriptions.lock().unwrap();
             std::mem::take(&mut *guard)
@@ -481,11 +579,78 @@ impl DaemonClient {
         request: RpcRequest,
         timeout: Duration,
     ) -> Result<RpcResponse, HostError> {
-        let response = rpc_call_transport(&self.transport, request, timeout)?;
-        if let RpcResponse::Error { error } = response {
-            return Err(error.into());
+        let is_shutdown = matches!(
+            request,
+            RpcRequest::Shutdown | RpcRequest::ShutdownIfIdle { .. }
+        );
+        let frame = encode_frame(
+            &AuthEnvelope {
+                token: self.transport.token().to_owned(),
+                request,
+            },
+            MAX_RPC_FRAME_BYTES,
+        )
+        .map_err(HostError::operation)?;
+
+        let mut cached = self.rpc_conn.lock().unwrap().take();
+        for attempt in 0..2 {
+            let was_cached = cached.is_some();
+            let mut conn = match cached.take() {
+                Some(conn) => conn,
+                None => {
+                    let (stream, canceler) =
+                        self.transport.connect().map_err(HostError::operation)?;
+                    PersistentRpcConn {
+                        reader: BufReader::new(stream),
+                        canceler,
+                    }
+                }
+            };
+            let rpc_res = (|| -> io::Result<RpcResponse> {
+                write_encoded_frame(conn.reader.get_mut(), &frame, timeout)?;
+                read_frame_buffered::<RpcResponse>(
+                    &mut conn.reader,
+                    MAX_RPC_FRAME_BYTES,
+                    Some(timeout),
+                )?
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "daemon closed connection before replying",
+                    )
+                })
+            })();
+            match rpc_res {
+                Ok(response) => {
+                    let keep_conn = !is_shutdown
+                        && !self.detached.load(Ordering::Acquire)
+                        && !matches!(
+                            response,
+                            RpcResponse::Error {
+                                error: WireError::Unauthorized
+                            }
+                        );
+                    if keep_conn {
+                        let mut slot = self.rpc_conn.lock().unwrap();
+                        if slot.is_none() && !self.detached.load(Ordering::Acquire) {
+                            *slot = Some(conn);
+                        }
+                    }
+                    if let RpcResponse::Error { error } = response {
+                        return Err(error.into());
+                    }
+                    return Ok(response);
+                }
+                Err(error) => {
+                    drop(conn);
+                    if was_cached && attempt == 0 && !self.detached.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    return Err(HostError::operation(error));
+                }
+            }
         }
-        Ok(response)
+        unreachable!("persistent RPC loop runs at most two attempts")
     }
 
     pub(super) fn call_unit(&self, request: RpcRequest) -> Result<(), HostError> {
@@ -568,6 +733,20 @@ impl DaemonClient {
     }
 
     pub fn federation_overview(&self) -> Result<FederationOverview, HostError> {
+        match self.has_capability(CAPABILITY_FEDERATION_OVERVIEW) {
+            Some(false) => return Ok(FederationOverview::default()),
+            Some(true) => {}
+            None => {
+                let hello = self.hello()?;
+                if !hello
+                    .capabilities
+                    .iter()
+                    .any(|cap| cap == CAPABILITY_FEDERATION_OVERVIEW)
+                {
+                    return Ok(FederationOverview::default());
+                }
+            }
+        }
         match self.call(RpcRequest::FederationOverview)? {
             RpcResponse::FederationOverview { value } => Ok(value),
             other => Err(unexpected("federation overview", other)),
