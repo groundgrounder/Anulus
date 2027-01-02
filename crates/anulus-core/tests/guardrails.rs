@@ -48,55 +48,30 @@ fn brief_document_checks_regular_file_utf8_and_body() {
 }
 
 #[test]
-fn initial_and_rework_briefs_require_both_elements() {
-    use DispatchKind::{Initial, Rework};
+fn l3_and_verify_briefs_accept_concise_prose_without_ritual_keywords() {
+    use DispatchKind::{Initial, Rework, Verify};
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("brief.md");
-    for (kind, body, missing) in [
+    for (role, kind, body) in [
         (
+            Role::L3,
             Initial,
-            "A1: rerun the tests.",
-            "missing scope/deliverables/whitelist",
+            "Audit terminal signal cleanup and daemon socket lifecycle under $TMPDIR.",
         ),
-        (Initial, "范围：配置文件。", "missing acceptance criteria"),
-        (Rework, "R1: rerun the tests.", "missing rework gap/repro"),
         (
-            Rework,
-            "复现：执行测试。",
-            "missing re-verification criteria",
+            Role::L3,
+            Initial,
+            "> TASK · v1 · standard · 2026-05-12\n\nKeep HostOverview wire-compatible in anulus-core.",
         ),
+        (
+            Role::L3,
+            Rework,
+            "Null input still panics in parse_peer_session_id; add unit coverage.",
+        ),
+        (Role::Verify, Verify, "# Check\n\nCompare both outputs."),
     ] {
         fs::write(&path, body).unwrap();
-        assert_eq!(
-            validate_brief_document(&path, Role::L3, kind).unwrap_err(),
-            missing
-        );
-    }
-    fs::write(&path, "Compare both outputs.").unwrap();
-    assert_eq!(
-        validate_brief_document(&path, Role::L3, Initial).unwrap_err(),
-        "missing scope/deliverables/whitelist; missing acceptance criteria",
-    );
-    for (kind, body) in [
-        (
-            Initial,
-            "> TASK · v1 · 标准 · 2026-05-12\n\n交付物：配置文件。\n验收：运行测试。",
-        ),
-        (
-            Initial,
-            "# Brief\n\nEDITABLE file list.\nAcceptance CRITERIA.",
-        ),
-        (Rework, "差距：遗漏空值。\n继承之前的验收记录。"),
-        (
-            Rework,
-            "> TASK · v2 · strict · 2026-05-12\n\nREPRODUCTION steps.\nREGRESSION checks.",
-        ),
-    ] {
-        fs::write(&path, body).unwrap();
-        assert!(
-            validate_brief_document(&path, Role::L3, kind).is_ok(),
-            "{body}"
-        );
+        assert!(validate_brief_document(&path, role, kind).is_ok(), "{body}");
     }
 }
 
@@ -653,23 +628,14 @@ fn launch_chain_and_retry_boundaries_are_enforced() {
 }
 
 #[test]
-fn brief_rejects_heading_skeleton_and_rework_keywords_inside_other_words() {
+fn brief_rejects_heading_only_skeletons() {
     use DispatchKind::{Initial, Rework};
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("brief.md");
     for (kind, body) in [
         (Initial, "# Scope\n## A1\n### Deliverables"),
         (Initial, "Scope\n=====\nA1\n---"),
-        (
-            Initial,
-            "Scope describes the checkout. Only sha1 is mentioned.",
-        ),
-        (
-            Rework,
-            "The prefix contains a directory listing. R1: Run tests.",
-        ),
-        (Rework, "Gap: the build fails. The dir1 path is affected."),
-        (Rework, "An issue42 is mentioned. R1: Run tests."),
+        (Rework, "# Rework\n## Checks"),
     ] {
         fs::write(&path, body).unwrap();
         assert!(

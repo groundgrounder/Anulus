@@ -25,10 +25,10 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
         Some(Role::L2Interactive) => (
             concat!(
                 "Reread skill_path before drafting a brief or dispatching. ",
-                "For standard or strict work, save a brief with Context & Pointers, Deliverables & Editable Whitelist, ",
-                "and a Verifiable Acceptance Checklist (A1..An) before calling anulus_dispatch. Delegate implementation to L3. ",
-                "For rework, increment vN and save the gaps and reproduction steps, required re-verification checks, and pointers to inherited acceptance records. ",
-                "Use anulus_reply only for gap_blocked (including mid-execution pauses; resume in place or abort before restructuring); anulus_handoff for symptoms and reproduction only (one hop maximum); ",
+                "Save a concise brief before calling anulus_dispatch: for read_only analysis or audits, state target scope, intentional trade-offs or sandbox boundaries, and evidence bar without pre-seeding checklists; ",
+                "for write work, state external contracts, module-level scope boundaries, and objective checks without internal pseudocode. Delegate implementation to L3. ",
+                "For rework, increment vN and save a short delta covering gaps, reproduction, and required re-verification. ",
+                "Use anulus_reply only for gap_blocked (including mid-execution pauses; resume in place or abort before restructuring); anulus_handoff to pass observed symptoms or requirement contracts across workspaces without prescribing the recipient's solution (one hop maximum); ",
                 "and anulus_record_event for lightweight completion or human sign-off. ",
                 "Pause for the user only on hard boundaries (irreversible external effects, confirm_before_dispatch, hard-stop error codes) or genuine goal/scope/ambiguity questions; treat VERIFY needs_human as objective unverified facts and decide when to confirm. ",
                 "Use anulus_status for caller, next_brief_version, active locks and undelivered receipts. ",
@@ -53,8 +53,8 @@ pub fn session_instructions(context: &SessionInstructionContext) -> String {
         ),
         Some(Role::L3) => (
             concat!(
-                "Follow the brief's editable whitelist and access_mode. ",
-                "If blocked by missing prerequisites, ambiguity, or a whitelist gap before starting or mid-execution, pause and keep the current worktree intact (no rollback required), then report gap_blocked to L2 with confirmed facts, the blocker, options with trade-offs, and current worktree state; resume from that worktree after [ANULUS CLARIFICATION]. ",
+                "Follow the brief's scope boundary and access_mode. ",
+                "If blocked by missing prerequisites, ambiguity, or a scope boundary gap before starting or mid-execution, pause and keep the current worktree intact (no rollback required), then report gap_blocked to L2 with confirmed facts, the blocker, options with trade-offs, and current worktree state; resume from that worktree after [ANULUS CLARIFICATION]. ",
                 "Collaborate only with L2 rather than deciding to escalate directly to the user. ",
                 "Always report the job outcome with anulus_report_outcome."
             ),
@@ -144,7 +144,7 @@ pub fn tools() -> Vec<Value> {
                     "role":choices(&["L3","VERIFY"]), "task_id":text(), "brief_version":describe(json!({"type":"string","pattern":"^v[1-9][0-9]*$"}),
                         "Start at v1. Increment vN for rework and use a new brief and report path. Query anulus_status for next_brief_version."),
                     "tier":choices(&["standard","strict"]), "brief_path":describe(text(),
-                        "Save a UTF-8 brief before dispatch. Initial L3 needs context and pointers, deliverables and an editable whitelist, and a verifiable A1..An checklist. VERIFY may reuse a brief with a nonempty body."), "execution_cwd":text(),
+                        "Save a non-empty UTF-8 brief before dispatch: read_only briefs state scope, boundaries, and evidence bar; write briefs state external contracts, module boundaries, and objective checks."), "execution_cwd":text(),
                     "target_workspace":text(), "report_path":text(), "access_mode":choices(&["write","read_only"]),
                     "profile":text(), "stack_override":{"type":["array","null"],"items":stack},
                     "model_override":{"type":["string","null"]}, "kind":describe(choices(&["initial","rework","verify"]),
@@ -213,11 +213,11 @@ pub fn tools() -> Vec<Value> {
         ),
         tool(
             "anulus_handoff",
-            "Only L2_INTERACTIVE can hand off symptoms and reproduction to an isolated L2_HANDOFF session in another workspace. A handoff can travel at most one hop.",
+            "Only L2_INTERACTIVE can hand off observed symptoms or cross-workspace requirement contracts to an isolated L2_HANDOFF session in another workspace without prescribing its solution. A handoff can travel at most one hop.",
             object(
                 json!({
                     "target_workspace":text(), "handoff_path":describe(text(),
-                        "An existing Markdown file in the origin workspace's configured handoff directory. Describe observed symptoms and reproduction. The recipient treats the original as read-only."),
+                        "An existing Markdown file in the origin workspace's configured handoff directory. State observed symptoms or requirement and consumption contracts only; leave the solution to the recipient, who treats the original as read-only."),
                     "kind":choices(&["bug_report","delivery_request"]), "summary":text()
                 }),
                 &["target_workspace", "handoff_path", "kind"],

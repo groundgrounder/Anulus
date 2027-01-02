@@ -848,10 +848,7 @@ fn brief_gate_accepts_bilingual_initial_and_rework_and_base_only_verify() {
         };
         let ledger_before = fixture.ledger();
         let jobs_before = fixture.status()["jobs"].as_array().unwrap().len();
-        for (text, error) in [
-            ("R1: rerun the checks.\n", "missing rework gap/repro"),
-            ("复现：等候回执。\n", "missing re-verification criteria"),
-        ] {
+        for (text, error) in [("", "empty brief body"), ("# Rework\n", "empty brief body")] {
             fs::write(&rework, text).unwrap();
             let result = dispatch_rework();
             assert_eq!(result["error_code"], "ERR_INVALID_ARGUMENT", "{result}");
@@ -1044,14 +1041,12 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
             "level2-core",
             &[
                 "before drafting a brief or dispatching",
-                "Context & Pointers",
-                "Deliverables & Editable Whitelist",
-                "A1..An",
+                "without pre-seeding checklists",
+                "module-level scope boundaries",
                 "Delegate implementation to L3",
                 "increment vN",
                 "reproduction",
                 "re-verification",
-                "inherited acceptance records",
                 "anulus_reply only for gap_blocked",
                 "mid-execution pauses",
                 "one hop maximum",
@@ -1083,7 +1078,7 @@ fn mcp_initialize_exposes_role_contracts_without_credentials() {
             "L3",
             "level3-core",
             &[
-                "editable whitelist",
+                "scope boundary",
                 "access_mode: write",
                 "brief_path: brief.md",
                 "report_path: report.md",
@@ -1778,16 +1773,6 @@ fn brief_gate_rejects_invalid_handoff_dispatches_before_side_effects() {
                 "empty brief body",
             ),
             ("title", Some(&b"# Title\n"[..]), "empty brief body"),
-            (
-                "no scope",
-                Some(&b"A1: check output.\n"[..]),
-                "missing scope/deliverables/whitelist",
-            ),
-            (
-                "no acceptance",
-                Some(&b"Scope: fixture checkout.\n"[..]),
-                "missing acceptance criteria",
-            ),
         ] {
             match (case, body) {
                 ("directory", _) => fs::create_dir(&brief).unwrap(),

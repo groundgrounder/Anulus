@@ -158,7 +158,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 
 由 `L2_INTERACTIVE` 或 `L2_HANDOFF` 调用，拉起纯净 `L3` 或 `VERIFY` 结构化会话。是否直接启动还是先弹出确认条由用户设置开关决定（默认直接启动）。
 
-直接启动和审批派发均先检查任务书，验证通过后才建 worktree、加锁、写账本或排队审批。宿主要求现有 UTF-8 常规文件，忽略开头的轻抬头与空白行后须有正文。只有标题视为空正文。初始 `L3` 须包含范围、交付物或可改白名单，以及可核验的验收要素。返工 `L3` 须包含差距、复现或修复要素，以及重验、验收或继承要素。`VERIFY` 只检查文件与正文。结构门禁识别中英文关键词，不要求固定标题。失败返回 `ERR_INVALID_ARGUMENT`，列出缺项并附调用方的规范路径。
+直接启动和审批派发均先检查任务书，验证通过后才建 worktree、加锁、写账本或排队审批。宿主要求现有 UTF-8 常规文件，忽略开头的轻抬头与空白行后须有非空正文（仅含标题视为空正文）；不再对正文做机械关键词门禁。失败返回 `ERR_INVALID_ARGUMENT` 并附调用方的规范路径。
 
 **输入参数**：
 ```json
@@ -286,7 +286,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 
 ### 6.5 `anulus_handoff`（跨区闭环）
 
-仅由 `L2_INTERACTIVE` 调用（`L1`/`L2_HANDOFF`/`L3`/`VERIFY` 在参数校验前即返回 `ERR_ROLE_FORBIDDEN`，硬约束 L2→L2 最多 1 跳）。当 L2(A) 发现问题归属其他工作区时，**只描述现象与复现事实**落盘发起方 `handoffs/*.md` 常规文件，调用本工具交付目标工作区。宿主校验 `target_workspace` 为已配置 `level2` 工作区、校验 `call_chain` 无环（`A → A` 返回 `ERR_CYCLE_DETECTED`）且深度合法、校验 `handoff_path` 位于发起方 `handoffs/` 目录且为既有 `.md` 常规文件（不改写原件）。
+仅由 `L2_INTERACTIVE` 调用（`L1`/`L2_HANDOFF`/`L3`/`VERIFY` 在参数校验前即返回 `ERR_ROLE_FORBIDDEN`，硬约束 L2→L2 最多 1 跳）。当 L2(A) 需要跨区报障或提交付需求时，在发起方 `handoffs/*.md` 落盘极简交接单（**只写现象/背景与消费端硬性接口契约，不代写目标方实现或创作方案**），调用本工具交付目标工作区。宿主校验 `target_workspace` 为已配置 `level2` 工作区、校验 `call_chain` 无环（`A → A` 返回 `ERR_CYCLE_DETECTED`）且深度合法、校验 `handoff_path` 位于发起方 `handoffs/` 目录且为既有 `.md` 常规文件（不改写原件）。
 
 宿主优先按 `handoff` 画像（未配置回落 `general`）在目标区拉起独立受理态 `L2_HANDOFF`（不打断或覆盖目标区前台 `L2_INTERACTIVE`；遵循 `confirm_before_dispatch` 开关），分配独立 `job_id`、`session_id` 与任务标识（如 `HO-<8 hex>`），注入 `ANULUS_HANDOFF_PATH`、`ANULUS_HANDOFF_KIND`、`ANULUS_HANDOFF_ORIGIN` 并仅向目标区账本追加 `handoff_started` → `handoff_delivered` / `handoff_escalated` / `failed`（不双写发起方账本，避免 `stats` 重复计次）。目标 `L2_HANDOFF` 独立评估后可走两条合法办理路径：① 本区 L2 轻量文档/简报/制作单交付且未命中停顿准则时，直接落盘自验、按需调 `anulus_record_event(event="light_done")` 记账并 `anulus_report_outcome(status="delivered", reason_code="ok", report_path=..., ...)` 原路交付（不改写交付件正文）；② 需改代码仓或执行 L3 重任务时，写任务书派本线 L3（Git 仓双轨强制 worktree 隔离；纯非 Git `level3` 目录由互斥写锁保护）并衔接 `VERIFY`，通过后调 `anulus_report_outcome(status="delivered", reason_code="ok", ...)` 原路回执发起方；撞排期、超范围、需人拍板或触达护栏上限时返回 `escalated`。
 
@@ -365,7 +365,7 @@ Anulus 仅通过会话级内存 MCP stdio 配置向 `anulus mcp` 子进程注入
 | `ERR_BRIEF_VERSION_CONFLICT` | `brief_version` 覆盖已有历史版本或跳号 | L2 可自处：按 `anulus_status` 返回的下一合法版本补齐或更新任务书后重试 |
 | `ERR_RETRY_LIMIT` | 触达极端死循环工程兜底上限（前台 `L2_INTERACTIVE` 高阈值），或无人后台 `L2_HANDOFF` 返工/热答复上限（`handoff_retry_limit`）或总 `L3` 写派发上限（`handoff_retry_limit + 1`）已满 | 宿主防失控熔断：停止自动流转，打包历史差距交用户拍板（`L2_HANDOFF` 向发起方返回 `escalated`） |
 | `ERR_HUMAN_GATE_REQUIRED` | 在 `anulus_report_outcome` 中上报 `status="needs_human"` 时 `reason_code` 非 `human_gate` | 补齐 `reason_code="human_gate"` 后重报（注：用户开启 `confirm_before_dispatch` 时不返回错误码，而是返回 `ok: true, status: "awaiting_approval"` 等待用户确认） |
-| `ERR_INVALID_ARGUMENT` | 请求参数格式非法、必填项或任务书结构门禁缺失、报告路径未命中预留路径、字段超体积预算或作业当前状态不允许该操作 | 按 `message` 与附带规范路径修正参数或任务书后重试 |
+| `ERR_INVALID_ARGUMENT` | 请求参数格式非法、必填项或任务书有效正文缺失、报告路径未命中预留路径、字段超体积预算或作业当前状态不允许该操作 | 按 `message` 与附带规范路径修正参数或任务书后重试 |
 | `ERR_RUNTIME` | 宿主运行时/文件系统/配置/路由选型或账本读写错误 | 排查对应路径、配置或环境状态；必要时上浮用户 |
 | `ERR_BUS_UNAVAILABLE` | `anulus mcp` 无法连接本地 `unix://` 宿主总线、请求超时或总线响应异常 | 检查宿主是否存活及 `ANULUS_BUS_ADDR` 状态，勿盲目重复写派发；确认不可恢复时上报用户 |
 

@@ -273,7 +273,11 @@ pub enum DispatchKind {
 }
 
 /// Read a task brief and check its minimum body without modifying the file.
-pub fn validate_brief_document(path: &Path, role: Role, kind: DispatchKind) -> Result<(), String> {
+pub fn validate_brief_document(
+    path: &Path,
+    _role: Role,
+    _kind: DispatchKind,
+) -> Result<(), String> {
     if !fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file()) {
         return Err("brief must be an existing regular file".into());
     }
@@ -282,10 +286,10 @@ pub fn validate_brief_document(path: &Path, role: Role, kind: DispatchKind) -> R
         io::ErrorKind::NotFound => "brief must be an existing regular file",
         _ => "brief could not be read",
     })?;
-    validate_brief_body(&text, role, kind)
+    validate_brief_body(&text)
 }
 
-fn validate_brief_body(text: &str, role: Role, kind: DispatchKind) -> Result<(), String> {
+fn validate_brief_body(text: &str) -> Result<(), String> {
     let mut lines = text
         .trim_start_matches('\u{feff}')
         .lines()
@@ -311,99 +315,7 @@ fn validate_brief_body(text: &str, role: Role, kind: DispatchKind) -> Result<(),
     if only_headings {
         return Err("empty brief body (headings only)".into());
     }
-    if role != Role::L3 {
-        return Ok(());
-    }
-    let required: &[(&str, &[&str])] = match kind {
-        DispatchKind::Initial => &[
-            (
-                "missing scope/deliverables/whitelist",
-                &[
-                    "白名单",
-                    "可改",
-                    "交付物",
-                    "范围",
-                    "允许修改",
-                    "whitelist",
-                    "deliverable",
-                    "editable",
-                    "scope",
-                ],
-            ),
-            (
-                "missing acceptance criteria",
-                &["a1", "r1", "验收", "acceptance", "verification", "criteria"],
-            ),
-        ],
-        DispatchKind::Rework => &[
-            (
-                "missing rework gap/repro",
-                &[
-                    "差距",
-                    "阻断",
-                    "缺陷",
-                    "复现",
-                    "修复",
-                    "返工",
-                    "gap",
-                    "rework",
-                    "repro",
-                    "fix",
-                    "fixes",
-                    "fixed",
-                    "fixing",
-                    "defect",
-                    "issue",
-                    "issues",
-                    "gaps",
-                    "reproduce",
-                    "reproduced",
-                    "reproduction",
-                    "reproducing",
-                ],
-            ),
-            (
-                "missing re-verification criteria",
-                &[
-                    "重验",
-                    "验收",
-                    "继承",
-                    "r1",
-                    "a1",
-                    "verify",
-                    "acceptance",
-                    "inherit",
-                    "regression",
-                ],
-            ),
-        ],
-        DispatchKind::Verify => &[],
-    };
-    let body = lines.join("\n").to_ascii_lowercase();
-    let missing: Vec<_> = required
-        .iter()
-        .filter(|(_, keywords)| {
-            !keywords.iter().any(|word| {
-                if word.is_ascii() && word.len() <= 5 {
-                    body.match_indices(word).any(|(start, text)| {
-                        (start == 0 || !body.as_bytes()[start - 1].is_ascii_alphanumeric())
-                            && body
-                                .as_bytes()
-                                .get(start + text.len())
-                                .is_none_or(|next| !next.is_ascii_alphanumeric())
-                    })
-                } else {
-                    body.contains(word)
-                }
-            })
-        })
-        .map(|(message, _)| *message)
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(missing.join("; "))
-    }
+    Ok(())
 }
 
 fn is_brief_header(line: &str) -> bool {

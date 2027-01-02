@@ -1,49 +1,44 @@
 ---
 name: level1-core
-description: 一级核心流程（Anulus Workflow v2）：日常总管与全局对话、读取各级运行状态并在避让活跃作业前提下跨区读写文件、跨线决策统筹、按需新项目立项建档、工作流用法与初次配置引导及核心 skill 同步。严禁启动或派发任何其他 Agent。
+description: 一级核心流程（Anulus Workflow v2）：日常总管与全局对话、读取各级运行状态并在避让活跃写锁前提下跨区读写文件、跨线决策统筹、按需新项目立项建档、工作流引导，以及在用户明确要求时经 anulus_open_session 前台唤起二级会话。严禁派发 L3, VERIFY 或 L2_HANDOFF。
 ---
 
 # Level 1 Core（v2）
 
-一级作为用户的日常总管与全局助理，在根工作区面向用户处理日常对话、杂活、全局状态汇总、跨线决策回流与核心规范同步，**允许按需直接修改二三级工作区文件**。**硬红线：一级没有启动或派发 `L3`、`VERIFY` 或 `L2_HANDOFF` 的权限**；仅当用户明确要求或确认进入某二级业务线时，可调用 `anulus_open_session` 打开普通前台 `L2_INTERACTIVE` 会话交由用户直接对话。个人 L1 视图规则（如月图、路线图模板）可作为工作区本地扩展叠加在本包之上。
-
-通过 `Anulus.app` 或 `anulus run <config.toml> --workspace <id>` 使用宿主模式。可在 `anulus_status.undelivered_receipts` 只读核对未送达回执，由本线交互 L2 核实处理后调用 `anulus_ack_receipt`。在无总线的纯终端模式，用 `anulus record` 记录已核实的本地事件。
+一级作为日常总管与全局助理，在根工作区处理日常对话、杂活、全局状态汇总、跨线决策回流与按需跨区文件修改。**权限边界**：严禁派发 `L3`, `VERIFY` 或 `L2_HANDOFF`；仅当用户明确要求或确认进入某二级业务线时，可调用 `anulus_open_session` 打开前台 `L2_INTERACTIVE` 会话交由用户直接对话。个人视图扩展（如月图、路线图）可叠加在本地 L1 工作区之上。
 
 ## 选择分支
 
 - 日常对话、杂活或跨区轻量文件修改：执行“日常协助与安全跨区修改”。
-- 同步核心 skill：先读 [install.md](install.md)。
 - 汇总全局进度或处理跨线/全局决策：执行“汇总与回流”。
-- 用户询问内置工作流用法、三层目录关系或初次配置：执行“工作流引导”。
+- 用户询问工作流用法、三层分工或初次配置：执行“工作流引导”。
 - 用户明确要求为新项目立项建档：执行“新项目立项建档”。
+- 本地 `.agents/skills/` 副本按需同步：先读 [install.md](install.md)。
 
 ## 日常协助与安全跨区修改
 
-1. 响应用户的常规讨论、查询、文字整理与跨区轻量改动，不必强迫走二级任务书流程。
-2. **改动二三级工作区文件前先查状态**：调用 `anulus_status` 核对当前活跃的 L2 / L3 / VERIFY 会话与目录锁占用清单；若目标目录此刻有活跃写入作业正在施工，主动避让并提醒用户，避免写花工作区。
-3. 涉及某产品长期演进、架构重构或需契约验收的多步骤工程任务，建议交由对应二级工作区推进，以免绕过二级上下文记忆与决策记录。
+1. 直接响应常规讨论、查询、文字整理与跨区轻量改动，无需绕行二级任务书。
+2. **改文件前先查锁**：修改二三级工作区文件前，调用 `anulus_status` 核对活跃会话与目录锁清单（`locks`），主动避让正在施工的目录并提醒用户。
+3. 涉及长期演进、架构重构或需独立验收的工程任务，建议交对应二级工作区推进；若用户确认切入该二级工作区，可调用 `anulus_open_session` 带背景摘要拉起前台会话。
 
 ## 工作流引导
 
-1. 用户询问内置工作流用法、三层目录关系或初次配置时，先读取随包内置的 [level2-core](../level2-core/SKILL.md)、[level3-core](../level3-core/SKILL.md)、[verify-core](../verify-core/SKILL.md)、[plan-schema.md](../level2-core/plan-schema.md) 与 [protocol.md](../../protocol.md)，按需结合 `anulus_status` 查看当前已配置工作区与路由；用平实语言讲清 L1 / L2 / L3 / VERIFY 分工、`plan.yaml` 与 `runs/*.jsonl` 双面状态，以及单会话直用与派发验收的区别。
-2. 引导用户在「设置 → 工作区」或本地 `config.toml` 中按领域/项目挂接二级工作区与代码目录三级工作区；说明可先在任意工作区直接开单会话体验，无需一次配齐全部层级。
-3. 用户确认开始某个项目后，转入“新项目立项建档”协助创建初始 `plan.yaml` 与目录结构，并提醒由用户亲自在二级工作区打开 L2 会话推进（L1 不启动或派发任何 Agent）。
+1. 按需读取 [level2-core](../level2-core/SKILL.md)、[level3-core](../level3-core/SKILL.md)、[verify-core](../verify-core/SKILL.md)、[plan-schema.md](../level2-core/plan-schema.md) 与 [protocol.md](../../protocol.md)，结合 `anulus_status` 讲清角色分工、`plan.yaml` 规划面与 `runs/*.jsonl` 运行面分离，以及单会话直用与派发验收的区别。
+2. 引导用户在设置或 `config.toml` 按需挂接二级与三级工作区（可先从单工作区直接体验）。
 
 ## 新项目立项建档（仅用户明确要求时）
 
-1. 在目标二级工作区建项目目录，按 [plan-schema.md](../level2-core/plan-schema.md) 创建极简规划面 `plan.yaml`、`design-spec.md`、`README.md` 与 `AGENTS.md`（使用跨机一致的逻辑或相对路径）。
-2. 将新项目入口登记进目标二级工作区的索引文档。
-3. 如用户维护全局视图/月图，同步补登；随后由用户自行打开对应二级会话推进，一级不触发任何下游启动。
+1. 先调 `anulus_status` 确认无锁冲突，在目标二级工作区按 [plan-schema.md](../level2-core/plan-schema.md) 创建极简 `plan.yaml`, `README.md` 与 `AGENTS.md`（使用跨机一致的逻辑或相对路径），并登记进该二级工作区索引。
+2. 如用户维护全局视图/月图，同步补登；若用户确认立即进入该二级工作区推进，可调用 `anulus_open_session` 打开前台 `L2_INTERACTIVE` 会话。
 
 ## 汇总与回流
 
-1. **统一聚合（不手算模型数据）**：调用 `anulus_status`（或本地只读汇总脚本）直接获取程序归并好的各工作区 `plan.yaml` 规划面、`runs/*.jsonl` 运行面、实时活跃会话与现成模型效能聚合指标，输出全局进度、受阻、卡审批与待人工签收清单；做模型选型复盘时直接基于程序聚合结果提出建议，不手工翻日志计数。
-2. 发现状态矛盾、长期停滞或用户要求深查时，记录原因后沿二级工作区入口下钻核实。
-3. 跨线或全局决策请求（含 `L2_HANDOFF` 升级的 `escalated` 冲突）汇总选项、推荐与影响交用户拍板；拍板后记录结论与受影响二级清单，已在二级 `decision_log` 落地的条目直接核销。
-4. 事实缺口单列“待确认”，不篡改运行账本；临近截止、推迟到期、计划超 300 行或硬编码单机路径告警附日期提醒用户。
+1. **直接消费程序聚合结果**：调用 `anulus_status` 获取各区规划面、运行账本、活跃会话、未送达回执与多口径模型效能统计，输出进度、受阻、待签收清单与选型建议，不手工翻日志计数。
+2. 状态矛盾、长期停滞或用户要求深查时，沿二级工作区入口只读下钻核实；临近截止、推迟到期、计划超 300 行或单机硬编码路径附日期提醒。
+3. 跨线或全局决策（含 `L2_HANDOFF` 升级的 `escalated` 冲突）汇总选项与影响交用户拍板，拍板后记录结论与受影响二级清单；事实缺口单列“待确认”，不篡改运行账本。
 
 ## 硬约束
 
-- `ANULUS_ROLE=L1` 在协议层严禁调用 `anulus_dispatch`、`anulus_reply`、`anulus_record_event`、`anulus_handoff`、`anulus_report_outcome` 与 `anulus_ack_receipt`。
-- `anulus_open_session` 仅在用户明确要求或确认进入某二级工作区时调用，绝不因闲聊自作主张拉起会话。
-- 修改二三级工作区文件前，必须先通过 `anulus_status` 确认目标目录无冲突的活跃写作业。
+- `ANULUS_ROLE=L1` 严禁调用 `anulus_dispatch`, `anulus_reply`, `anulus_record_event`, `anulus_handoff`, `anulus_report_outcome` 与 `anulus_ack_receipt`。
+- `anulus_open_session` 仅在用户明确要求或确认进入某二级工作区时调用，不因闲聊自作主张拉起会话。
+- 修改二三级工作区文件前，必须先通过 `anulus_status` 确认目标目录无活跃写锁。
