@@ -263,11 +263,15 @@ impl AnulusHost {
             return remote.has_running_work();
         }
         let unacked = self.has_unacked_remote_jobs();
+        let active_outbound = self.origin_remote_store.has_active_outbound();
         let state = self.state.lock().unwrap();
         unacked
+            || active_outbound
             || !state.remote_sessions.is_empty()
             || !state.pending_auto_verify.is_empty()
             || !state.pending_completions.is_empty()
+            || !state.pending_remote_seals.is_empty()
+            || !state.pending_remote_auto_verifies.is_empty()
             || !state.closing_rollbacks.is_empty()
             || state
                 .protocols
@@ -1132,10 +1136,15 @@ impl State {
         if include_remote_proxies {
             sessions.extend(self.remote_sessions.iter().map(|(id, proxy)| {
                 let job = self.jobs.get(&proxy.job_id);
+                let title = self
+                    .history
+                    .as_ref()
+                    .and_then(|history| history.get(id).ok())
+                    .and_then(|entry| history_title(&entry, &self.output_filter));
                 SessionOverview {
                     session_id: id.clone(),
                     label: None,
-                    title: None,
+                    title,
                     brief_version: job.map(|j| j.version.to_string()),
                     role: job.map_or(Role::L3, |j| j.role),
                     workspace: job.map_or_else(String::new, |j| j.target.clone()),

@@ -512,6 +512,7 @@ pub fn serve_daemon(
             inner.stop_requested = true;
             break;
         }
+        shared.host.gc_remote_jobs();
         let inner = shared.inner.lock().unwrap();
         if inner.stop_requested {
             break;

@@ -657,12 +657,14 @@ pub(super) fn merge_with_peers(
             if parse_peer_session_id(&remote_session.session_id).is_some() {
                 continue;
             }
-            // Deduplicate jobs dispatched locally to this peer (already represented by remote_sessions).
-            if remote_session
-                .job_id
-                .as_deref()
-                .is_some_and(|job_id| state.jobs.contains_key(job_id))
-            {
+            // Deduplicate only against active origin-side remote proxy sessions so completed
+            // or failed local records never hide a live remote session.
+            if remote_session.job_id.as_deref().is_some_and(|job_id| {
+                state
+                    .remote_sessions
+                    .values()
+                    .any(|proxy| proxy.job_id == job_id)
+            }) {
                 continue;
             }
             let mut merged = remote_session.clone();

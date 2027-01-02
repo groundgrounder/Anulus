@@ -52,6 +52,24 @@ impl State {
             }
         }
         self.verify_job_snapshot(&job)?;
+        if self.is_hosted_remote_job(&job.id)
+            && job.role == Role::L3
+            && job.access == AccessMode::Write
+            && request.status == OutcomeStatus::Delivered
+        {
+            let dirty =
+                git::uncommitted_status_entries(self.options.path_env.as_deref(), &job.cwd)?;
+            if !dirty.is_empty() {
+                return Err(GuardrailError::new(
+                    crate::ErrorCode::ErrDirtyWorktree,
+                    format!(
+                        "remote worktree has uncommitted or untracked changes ({}); commit or remove them before reporting delivered",
+                        dirty.join(", ")
+                    ),
+                )
+                .into());
+            }
+        }
         let report = if job.role == Role::L2Handoff {
             match request.report_path {
                 Some(path) => {
@@ -206,6 +224,38 @@ impl State {
         }
         result.observed = self.observed(job);
         let hosted_remote = self.is_hosted_remote_job(&job.id);
+        let local_host_id = self.config.effective_host_id(&self.options.host).to_owned();
+        let cross_host_verify = !hosted_remote
+            && job.role == Role::Verify
+            && (job.verify_worktree.is_some()
+                || job
+                    .parent
+                    .as_deref()
+                    .is_some_and(|pid| self.remote_jobs.contains_key(pid)));
+        if cross_host_verify {
+            let verified_commit = job
+                .read_only_snapshot
+                .as_ref()
+                .and_then(|snap| snap.head_commit().map(str::to_owned))
+                .or_else(|| git::head_commit(self.options.path_env.as_deref(), &job.cwd).ok());
+            if !result.details.is_object() {
+                result.details = json!({});
+            }
+            result.details["verify_host"] = json!(local_host_id);
+            if let Some(commit) = verified_commit {
+                result.details["verified_commit"] = json!(commit);
+            }
+        }
+        if !hosted_remote && job.role == Role::L3 && result.status == OutcomeStatus::Delivered {
+            let delivery_commit = git::head_commit(self.options.path_env.as_deref(), &job.cwd).ok();
+            if let Some(live) = self.jobs.get_mut(&job.id) {
+                live.delivery_meta = Some(DeliveryMetadata {
+                    delivery_host: local_host_id,
+                    remote_branch: live.worktree_branch.clone(),
+                    delivery_commit,
+                });
+            }
+        }
         if !hosted_remote {
             let mut event = self.job_event(
                 job,
@@ -232,6 +282,7 @@ impl State {
                 .map(ProtocolSession::next_queued_turn_floor);
             if let Some(live) = self.jobs.get_mut(&job.id) {
                 live.phase = Phase::GapBlocked;
+                live.block_epoch = live.block_epoch.saturating_add(1);
                 live.result = Some(result.clone());
                 live.gap_notified_turn = None;
             }
@@ -269,6 +320,11 @@ impl State {
             return;
         };
         if self.is_shutting_down() || job.phase != Phase::Verifying {
+            return;
+        }
+        let local_host_id = self.config.effective_host_id(&self.options.host).to_owned();
+        if let Some(verify_host) = job.verify_host.as_deref().filter(|vh| *vh != local_host_id) {
+            self.queue_local_to_remote_auto_verify(&job, verify_host, result);
             return;
         }
         match self.auto_verify(&job, &result) {
@@ -612,16 +668,20 @@ impl State {
             parent: Some(parent.id.clone()),
             auto_verify: false,
             verify_profile: None,
+            verify_host: None,
             phase: Phase::AwaitingApproval,
             started: None,
             summary: Some("Independent verification of the delivered artifact".into()),
             result: None,
             gap_replies: 0,
+            block_epoch: 0,
             gap_notified_turn: None,
             startup_retries: 0,
             handoff: None,
             created_worktree: None,
+            verify_worktree: None,
             worktree_branch: parent.worktree_branch.clone(),
+            delivery_meta: None,
             read_only_snapshot: None,
         };
         self.start_job(&mut job)?;
@@ -685,6 +745,63 @@ impl State {
                 .as_ref()
                 .and_then(|result| result.report.clone());
             result.verify_report.clone_from(&result.report);
+            // For cross-host / mixed-host deliveries or verifications, preserve full delivery
+            // provenance (delivery_host, actual remote_branch including any conflict suffix,
+            // delivery_commit) alongside verification host & observed commit.
+            let involves_remote = self.remote_jobs.contains_key(id)
+                || self.remote_jobs.contains_key(&parent.id)
+                || job.verify_worktree.is_some()
+                || parent.verify_host.is_some();
+            if involves_remote {
+                if !result.details.is_object() {
+                    result.details = json!({});
+                }
+                if let Some(meta) = &parent.delivery_meta {
+                    result.details["delivery_host"] = json!(meta.delivery_host);
+                    if let Some(branch) = &meta.remote_branch {
+                        result.details["remote_branch"] = json!(branch);
+                    }
+                    if let Some(commit) = &meta.delivery_commit {
+                        result.details["delivery_commit"] = json!(commit);
+                        if result.details.get("remote_commit").is_none() {
+                            result.details["remote_commit"] = json!(commit);
+                        }
+                    }
+                } else if let Some(parent_details) = parent.result.as_ref().map(|r| &r.details) {
+                    for key in [
+                        "delivery_host",
+                        "remote_branch",
+                        "delivery_commit",
+                        "remote_commit",
+                    ] {
+                        if result.details.get(key).is_none()
+                            && let Some(val) = parent_details.get(key)
+                        {
+                            result.details[key] = val.clone();
+                        }
+                    }
+                    if result.details.get("delivery_host").is_none()
+                        && let Some(val) = parent_details.get("target_host")
+                    {
+                        result.details["delivery_host"] = val.clone();
+                    }
+                }
+                if result.details.get("verify_host").is_none() {
+                    let verify_host = self
+                        .remote_jobs
+                        .get(id)
+                        .map(|m| m.peer_id.clone())
+                        .unwrap_or_else(|| {
+                            self.config.effective_host_id(&self.options.host).to_owned()
+                        });
+                    result.details["verify_host"] = json!(verify_host);
+                }
+                if result.details.get("verified_commit").is_none()
+                    && let Some(commit) = result.details.get("remote_commit").cloned()
+                {
+                    result.details["verified_commit"] = commit;
+                }
+            }
             if parent.phase == Phase::Verifying {
                 let stored = self.jobs.get_mut(&parent.id).expect("parent job exists");
                 let mut parent_result = result.clone();
@@ -703,10 +820,14 @@ impl State {
         stored.phase = Phase::Complete;
         stored.read_only_snapshot = None;
         stored.result = Some(result.clone());
+        if let Some(wt) = stored.verify_worktree.take() {
+            self.pending_verify_worktree_cleanups.push(wt);
+            self.unpark_supervisor();
+        }
         self.record_completed_job(id);
 
         if self.is_hosted_remote_job(id) {
-            self.finalize_hosted_remote_job(id, &result);
+            self.queue_hosted_remote_job_seal(id, &result);
             self.prune_completed_records();
             return;
         }
@@ -857,7 +978,11 @@ impl State {
         self.pending_outcomes.remove(&child.id);
         self.pending_auto_verify.remove(&child.id);
         self.pending_completions.remove(&child.id);
-        if self.protocols.contains_key(&child.session_id) {
+        let is_remote = self.remote_sessions.contains_key(&child.session_id)
+            || self.remote_jobs.contains_key(&child.id);
+        if is_remote {
+            self.abort_remote_child(child, summary);
+        } else if self.protocols.contains_key(&child.session_id) {
             let _ = self.kill_live_session(&child.session_id);
         } else {
             self.locks.release(&child.id);
@@ -869,6 +994,10 @@ impl State {
         stored.phase = Phase::Complete;
         stored.read_only_snapshot = None;
         stored.result = Some(aborted);
+        if let Some(wt) = stored.verify_worktree.take() {
+            self.pending_verify_worktree_cleanups.push(wt);
+            self.unpark_supervisor();
+        }
         self.record_completed_job(&child.id);
         if let Ok(mut event) = self.job_event(child, EventKind::Aborted, Some(observed)) {
             event.reason_code = Some(ReasonCode::EnvIssue);

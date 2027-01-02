@@ -85,6 +85,8 @@ pub(crate) enum RpcRequest {
         job_id: String,
         #[serde(default)]
         after_seq: u64,
+        #[serde(default)]
+        wait_ms: u64,
     },
     PeerRemoteJobApproval {
         job_id: String,
@@ -103,6 +105,10 @@ pub(crate) enum RpcRequest {
         message: String,
         #[serde(default)]
         whitelist_additions: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        block_epoch: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reply_id: Option<String>,
     },
     PeerCancelRemoteJob {
         job_id: String,

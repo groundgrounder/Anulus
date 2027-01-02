@@ -97,11 +97,13 @@ impl State {
             parent: None,
             auto_verify: false,
             verify_profile: None,
+            verify_host: None,
             phase: Phase::AwaitingApproval,
             started: None,
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            block_epoch: 0,
             gap_notified_turn: None,
             startup_retries: 0,
             handoff: Some(HandoffMeta {
@@ -110,7 +112,9 @@ impl State {
                 kind: request.kind,
             }),
             created_worktree: None,
+            verify_worktree: None,
             worktree_branch: None,
+            delivery_meta: None,
             read_only_snapshot: None,
         };
 

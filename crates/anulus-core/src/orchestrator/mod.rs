@@ -80,6 +80,7 @@ pub struct HostOptions {
     pub data_dir: Option<PathBuf>,
     pub path_env: Option<OsString>,
     pub inherited_proxy_env: BTreeMap<OsString, OsString>,
+    pub(crate) remote_job_gc_policy: crate::daemon::remote_jobs::RemoteJobGcPolicy,
 }
 
 impl HostOptions {
@@ -91,6 +92,7 @@ impl HostOptions {
             data_dir: None,
             path_env: None,
             inherited_proxy_env: BTreeMap::new(),
+            remote_job_gc_policy: crate::daemon::remote_jobs::RemoteJobGcPolicy::default(),
         }
     }
 
@@ -106,6 +108,22 @@ impl HostOptions {
 
     pub fn with_inherited_proxy_env(mut self, env: BTreeMap<OsString, OsString>) -> Self {
         self.inherited_proxy_env = env;
+        self
+    }
+
+    /// Override remote-job GC TTLs and cadence (intended for deterministic integration tests).
+    #[doc(hidden)]
+    pub fn with_remote_job_gc_tuning(
+        mut self,
+        job_ttl: Duration,
+        staging_ttl: Duration,
+        gc_min_interval: Duration,
+    ) -> Self {
+        self.remote_job_gc_policy = crate::daemon::remote_jobs::RemoteJobGcPolicy {
+            job_ttl_secs: job_ttl.as_secs(),
+            staging_ttl_secs: staging_ttl.as_secs(),
+            gc_min_interval,
+        };
         self
     }
 }
@@ -881,6 +899,7 @@ pub struct AnulusHost {
     catalog: Arc<EngineCatalogStore>,
     remote: Option<Arc<crate::daemon::DaemonClient>>,
     remote_job_store: Arc<crate::daemon::remote_jobs::RemoteJobStore>,
+    origin_remote_store: Arc<crate::daemon::remote_jobs::OriginRemoteJobStore>,
     peer_federation: Option<Arc<peer_federation::PeerFederation>>,
 }
 
@@ -1002,7 +1021,15 @@ impl AnulusHost {
         let catalog = Arc::new(EngineCatalogStore::open(None));
         let supervisor_thread = Arc::new(Mutex::new(None));
         let registry = Arc::new(Registry::default());
-        let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(None)?);
+        let remote_job_store = Arc::new(
+            crate::daemon::remote_jobs::RemoteJobStore::open_with_policy(
+                None,
+                crate::daemon::remote_jobs::RemoteJobGcPolicy::default(),
+            )?,
+        );
+        let origin_remote_store = Arc::new(crate::daemon::remote_jobs::OriginRemoteJobStore::open(
+            None,
+        )?);
         let state = Arc::new(Mutex::new(State {
             config,
             data_dir,
@@ -1033,9 +1060,15 @@ impl AnulusHost {
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
             remote_job_store: remote_job_store.clone(),
+            origin_remote_store: origin_remote_store.clone(),
             hosted_remote_jobs: BTreeMap::new(),
             remote_jobs: BTreeMap::new(),
             remote_sessions: BTreeMap::new(),
+            pending_remote_seals: Vec::new(),
+            pending_remote_auto_verifies: Vec::new(),
+            pending_remote_cancels: Vec::new(),
+            pending_verify_worktree_cleanups: Vec::new(),
+            background_threads: Vec::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -1059,6 +1092,7 @@ impl AnulusHost {
             catalog,
             remote: Some(remote),
             remote_job_store,
+            origin_remote_store,
             peer_federation: None,
         })
     }
@@ -1087,7 +1121,15 @@ impl AnulusHost {
         let catalog = Arc::new(EngineCatalogStore::open(None));
         let supervisor_thread = Arc::new(Mutex::new(None));
         let registry = Arc::new(Registry::default());
-        let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(None)?);
+        let remote_job_store = Arc::new(
+            crate::daemon::remote_jobs::RemoteJobStore::open_with_policy(
+                None,
+                crate::daemon::remote_jobs::RemoteJobGcPolicy::default(),
+            )?,
+        );
+        let origin_remote_store = Arc::new(crate::daemon::remote_jobs::OriginRemoteJobStore::open(
+            None,
+        )?);
         let state = Arc::new(Mutex::new(State {
             config: cloned,
             data_dir: data_dir.map(Path::to_path_buf),
@@ -1118,9 +1160,15 @@ impl AnulusHost {
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
             remote_job_store: remote_job_store.clone(),
+            origin_remote_store: origin_remote_store.clone(),
             hosted_remote_jobs: BTreeMap::new(),
             remote_jobs: BTreeMap::new(),
             remote_sessions: BTreeMap::new(),
+            pending_remote_seals: Vec::new(),
+            pending_remote_auto_verifies: Vec::new(),
+            pending_remote_cancels: Vec::new(),
+            pending_verify_worktree_cleanups: Vec::new(),
+            background_threads: Vec::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -1144,6 +1192,7 @@ impl AnulusHost {
             catalog,
             remote: Some(remote),
             remote_job_store,
+            origin_remote_store,
             peer_federation: None,
         })
     }
@@ -1427,6 +1476,13 @@ impl AnulusHost {
         }
     }
 
+    pub(crate) fn gc_remote_jobs(&self) -> usize {
+        if self.remote.is_some() {
+            return 0;
+        }
+        remote_dispatch::gc_remote_jobs_for_state(&self.state, &self.remote_job_store)
+    }
+
     pub(crate) fn active_session_count(&self) -> usize {
         let state = self.state.lock().unwrap();
         state.protocols.len() + state.remote_sessions.len()
@@ -1484,7 +1540,13 @@ impl AnulusHost {
         let stopping = Arc::new(AtomicBool::new(false));
         let shutdown_requested = Arc::new(AtomicBool::new(false));
         let supervisor_thread = Arc::new(Mutex::new(None));
-        let remote_job_store = Arc::new(crate::daemon::remote_jobs::RemoteJobStore::open(
+        let remote_job_store = Arc::new(
+            crate::daemon::remote_jobs::RemoteJobStore::open_with_policy(
+                data_dir.as_deref(),
+                options.remote_job_gc_policy,
+            )?,
+        );
+        let origin_remote_store = Arc::new(crate::daemon::remote_jobs::OriginRemoteJobStore::open(
             data_dir.as_deref(),
         )?);
         let peer_federation = Some(peer_federation::PeerFederation::new(
@@ -1522,9 +1584,15 @@ impl AnulusHost {
             jobs: BTreeMap::new(),
             pending_open_sessions: BTreeMap::new(),
             remote_job_store: remote_job_store.clone(),
+            origin_remote_store: origin_remote_store.clone(),
             hosted_remote_jobs: BTreeMap::new(),
             remote_jobs: BTreeMap::new(),
             remote_sessions: BTreeMap::new(),
+            pending_remote_seals: Vec::new(),
+            pending_remote_auto_verifies: Vec::new(),
+            pending_remote_cancels: Vec::new(),
+            pending_verify_worktree_cleanups: Vec::new(),
+            background_threads: Vec::new(),
             completed_job_order: VecDeque::new(),
             batches: BTreeMap::new(),
             completed_batch_order: VecDeque::new(),
@@ -1548,16 +1616,44 @@ impl AnulusHost {
         state.lock().unwrap().bus_address = bus.address();
         let stop_signal = stopping.clone();
         let managed = state.clone();
+        let gc_store = remote_job_store.clone();
         let supervisor = thread::Builder::new()
             .name("anulus-supervisor".into())
             .spawn(move || {
                 while !stop_signal.load(Ordering::Acquire) {
-                    let (rollbacks, path_env, idle) = {
+                    let (
+                        rollbacks,
+                        verify_cleanups,
+                        remote_seals,
+                        remote_auto_verifies,
+                        remote_cancels,
+                        path_env,
+                        idle,
+                    ) = {
                         let mut state = managed.lock().unwrap();
                         state.tick();
                         let rollbacks = std::mem::take(&mut state.checkout_rollbacks);
-                        let idle = rollbacks.is_empty() && !state.has_pending_supervisor_work();
-                        (rollbacks, state.options.path_env.clone(), idle)
+                        let verify_cleanups =
+                            std::mem::take(&mut state.pending_verify_worktree_cleanups);
+                        let remote_seals = std::mem::take(&mut state.pending_remote_seals);
+                        let remote_auto_verifies =
+                            std::mem::take(&mut state.pending_remote_auto_verifies);
+                        let remote_cancels = std::mem::take(&mut state.pending_remote_cancels);
+                        let idle = rollbacks.is_empty()
+                            && verify_cleanups.is_empty()
+                            && remote_seals.is_empty()
+                            && remote_auto_verifies.is_empty()
+                            && remote_cancels.is_empty()
+                            && !state.has_pending_supervisor_work();
+                        (
+                            rollbacks,
+                            verify_cleanups,
+                            remote_seals,
+                            remote_auto_verifies,
+                            remote_cancels,
+                            state.options.path_env.clone(),
+                            idle,
+                        )
                     };
                     if !rollbacks.is_empty() {
                         let mut completed = Vec::with_capacity(rollbacks.len());
@@ -1570,11 +1666,55 @@ impl AnulusHost {
                             state.finish_rollback(pending);
                         }
                     }
+                    for wt in verify_cleanups {
+                        git::cleanup_remote_worktree(
+                            path_env.as_deref(),
+                            &wt.repo_root,
+                            &wt.worktree_dir,
+                            wt.branch.as_deref(),
+                            wt.incoming_ref.as_deref(),
+                        );
+                    }
+                    for seal in remote_seals {
+                        let seal_state = managed.clone();
+                        let name =
+                            format!("anulus-seal-{}", &seal.job_id[..seal.job_id.len().min(12)]);
+                        if let Ok(handle) = thread::Builder::new()
+                            .name(name)
+                            .spawn(move || remote_dispatch::run_hosted_seal(seal_state, seal))
+                        {
+                            managed.lock().unwrap().background_threads.push(handle);
+                        }
+                    }
+                    for rv in remote_auto_verifies {
+                        let rv_state = managed.clone();
+                        let name = format!(
+                            "anulus-rverify-{}",
+                            &rv.parent_job_id[..rv.parent_job_id.len().min(10)]
+                        );
+                        if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
+                            remote_dispatch::run_local_to_remote_auto_verify(rv_state, rv);
+                        }) {
+                            managed.lock().unwrap().background_threads.push(handle);
+                        }
+                    }
+                    for rc in remote_cancels {
+                        let rc_state = managed.clone();
+                        let name =
+                            format!("anulus-rcancel-{}", &rc.job_id[..rc.job_id.len().min(10)]);
+                        if let Ok(handle) = thread::Builder::new().name(name).spawn(move || {
+                            remote_dispatch::run_remote_cancel_and_ack(rc_state, rc);
+                        }) {
+                            managed.lock().unwrap().background_threads.push(handle);
+                        }
+                    }
+                    remote_dispatch::gc_remote_jobs_for_state(&managed, &gc_store);
                     thread::park_timeout(if idle { SUPERVISOR_IDLE_TICK } else { TICK });
                 }
             })
             .map_err(HostError::operation)?;
         *supervisor_thread.lock().unwrap() = Some(supervisor.thread().clone());
+        remote_dispatch::recover_origin_remote_jobs(&state);
         Ok(Self {
             bus: Some(bus),
             state,
@@ -1585,6 +1725,7 @@ impl AnulusHost {
             catalog,
             remote: None,
             remote_job_store,
+            origin_remote_store,
             peer_federation,
         })
     }
@@ -2214,6 +2355,12 @@ impl AnulusHost {
             session.close(true);
             orphaned.extend(session.take_orphaned_receipts());
         }
+        for hosted in state.hosted_remote_jobs.values() {
+            hosted.notify_change();
+        }
+        for proxy in state.remote_sessions.values() {
+            proxy.signal_stop();
+        }
         if !orphaned.is_empty() {
             state.retain_receipts(Ok(orphaned));
         }
@@ -2231,9 +2378,9 @@ impl AnulusHost {
             }
             return Ok(());
         }
-        let remote_handle = self.state.lock().unwrap().remote_session_handle(id);
-        if let Some(handle) = remote_handle {
-            return remote_dispatch::remote_cancel(&handle, true);
+        let is_remote_proxy = self.state.lock().unwrap().remote_sessions.contains_key(id);
+        if is_remote_proxy {
+            return remote_dispatch::kill_remote_proxy_session(&self.state, id);
         }
         self.state.lock().unwrap().kill_live_session(id)
     }
@@ -2253,16 +2400,26 @@ impl Drop for AnulusHost {
         }
         {
             let state = self.state.lock().unwrap();
+            for hosted in state.hosted_remote_jobs.values() {
+                hosted.notify_change();
+            }
             for proxy in state.remote_sessions.values() {
-                proxy.relay_stop.store(true, Ordering::Release);
-                let (lock, cv) = &*proxy.wake;
-                *lock.lock().unwrap() = true;
-                cv.notify_all();
+                proxy.signal_stop();
+            }
+            for rm in state.remote_jobs.values() {
+                rm.signal_stop();
             }
         }
         if let Some(supervisor) = self.supervisor.take() {
             supervisor.thread().unpark();
             let _ = supervisor.join();
+        }
+        let bg_threads = {
+            let mut state = self.state.lock().unwrap();
+            std::mem::take(&mut state.background_threads)
+        };
+        for handle in bg_threads {
+            let _ = handle.join();
         }
         let (protocols, discarded) = {
             let mut state = self.state.lock().unwrap();
@@ -2292,7 +2449,7 @@ impl Drop for AnulusHost {
             let (_, _, receipts) = session.join_with_final_state();
             orphaned.extend(receipts);
         }
-        let (rollbacks, path_env) = {
+        let (rollbacks, verify_cleanups, path_env) = {
             let mut state = self.state.lock().unwrap();
             state.final_observed.extend(final_observed);
             if !orphaned.is_empty() {
@@ -2324,13 +2481,29 @@ impl Drop for AnulusHost {
                 state.persist_exit_history(&id, clean_exit, &history, &replay, true);
             }
             let _ = state.receipts.flush_now();
+            let mut verify_cleanups = std::mem::take(&mut state.pending_verify_worktree_cleanups);
+            for job in state.jobs.values_mut() {
+                if let Some(wt) = job.verify_worktree.take() {
+                    verify_cleanups.push(wt);
+                }
+            }
             (
                 std::mem::take(&mut state.checkout_rollbacks),
+                verify_cleanups,
                 state.options.path_env.clone(),
             )
         };
         for pending in rollbacks {
             git::rollback_isolated_worktree(path_env.as_deref(), &pending.created);
+        }
+        for wt in verify_cleanups {
+            git::cleanup_remote_worktree(
+                path_env.as_deref(),
+                &wt.repo_root,
+                &wt.worktree_dir,
+                wt.branch.as_deref(),
+                wt.incoming_ref.as_deref(),
+            );
         }
     }
 }
@@ -2390,6 +2563,13 @@ impl Phase {
     }
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct DeliveryMetadata {
+    pub delivery_host: String,
+    pub remote_branch: Option<String>,
+    pub delivery_commit: Option<String>,
+}
+
 #[derive(Clone)]
 struct Job {
     id: String,
@@ -2414,16 +2594,20 @@ struct Job {
     parent: Option<String>,
     auto_verify: bool,
     verify_profile: Option<String>,
+    verify_host: Option<String>,
     phase: Phase,
     started: Option<Instant>,
     summary: Option<String>,
     result: Option<JobResult>,
     gap_replies: u32,
+    block_epoch: u64,
     gap_notified_turn: Option<u64>,
     startup_retries: u8,
     handoff: Option<handoff::HandoffMeta>,
     created_worktree: Option<git::WorktreeCreation>,
+    verify_worktree: Option<git::RemoteWorktree>,
     worktree_branch: Option<String>,
+    delivery_meta: Option<DeliveryMetadata>,
     read_only_snapshot: Option<Arc<git::GitReadOnlySnapshot>>,
 }
 
@@ -2510,9 +2694,15 @@ struct State {
     jobs: BTreeMap<String, Job>,
     pending_open_sessions: BTreeMap<String, open_session::PendingOpenSession>,
     remote_job_store: Arc<crate::daemon::remote_jobs::RemoteJobStore>,
+    origin_remote_store: Arc<crate::daemon::remote_jobs::OriginRemoteJobStore>,
     hosted_remote_jobs: BTreeMap<String, remote_dispatch::HostedRemoteJob>,
     remote_jobs: BTreeMap<String, remote_dispatch::RemoteOriginJob>,
     remote_sessions: BTreeMap<String, remote_dispatch::RemoteProxySession>,
+    pending_remote_seals: Vec<remote_dispatch::HostedSealTask>,
+    pending_remote_auto_verifies: Vec<remote_dispatch::PendingRemoteAutoVerify>,
+    pending_remote_cancels: Vec<remote_dispatch::PendingRemoteCancel>,
+    pending_verify_worktree_cleanups: Vec<git::RemoteWorktree>,
+    background_threads: Vec<JoinHandle<()>>,
     completed_job_order: VecDeque<String>,
     batches: BTreeMap<(String, String), Batch>,
     completed_batch_order: VecDeque<(String, String)>,
@@ -2835,6 +3025,15 @@ impl State {
 
     fn tick(&mut self) {
         self.drain_orphaned_receipts();
+        for handle in self
+            .background_threads
+            .extract_if(.., |handle| handle.is_finished())
+        {
+            let _ = handle.join();
+        }
+        for hosted in self.hosted_remote_jobs.values_mut() {
+            hosted.drain_events();
+        }
         if let Err(error) = self.receipts.retry() {
             self.diagnostics
                 .insert("undelivered_receipts".into(), error.to_string());
@@ -3167,10 +3366,43 @@ impl State {
             .collect()
     }
 
+    pub(super) fn unpark_supervisor(&self) {
+        if let Some(thread) = self.supervisor_thread.lock().unwrap().as_ref() {
+            thread.unpark();
+        }
+    }
+
+    pub(super) fn register_batch_member(&mut self, job: &Job, mode: NotifyMode) {
+        // Only root jobs belong to batch.members; child auto-verify jobs update their parent's
+        // result instead of double-counting the batch total.
+        if job.parent.is_some() {
+            return;
+        }
+        if let Some(batch) = &job.batch {
+            let key = (job.caller_session.clone(), batch.clone());
+            let entry = self.batches.entry(key).or_insert_with(|| Batch {
+                task: job.task.clone(),
+                workspace: job.workspace.clone(),
+                version: job.version,
+                mode,
+                members: Vec::new(),
+                sealed: false,
+                notified: false,
+            });
+            if !entry.members.iter().any(|existing| existing == &job.id) {
+                entry.members.push(job.id.clone());
+            }
+        }
+    }
+
     fn has_pending_supervisor_work(&self) -> bool {
         !self.exit_retries.is_empty()
             || !self.discarded_protocols.is_empty()
             || !self.checkout_rollbacks.is_empty()
+            || !self.pending_verify_worktree_cleanups.is_empty()
+            || !self.pending_remote_seals.is_empty()
+            || !self.pending_remote_auto_verifies.is_empty()
+            || !self.pending_remote_cancels.is_empty()
             || !self.pending_outcomes.is_empty()
             || !self.pending_auto_verify.is_empty()
             || !self.pending_completions.is_empty()
@@ -3198,7 +3430,9 @@ impl State {
             || self.pending_outcomes.contains_key(job_id)
             || self.pending_auto_verify.contains_key(job_id)
             || self.pending_completions.contains_key(job_id)
+            || self.hosted_remote_jobs.contains_key(job_id)
             || self.protocols.contains_key(&job.session_id)
+            || self.remote_sessions.contains_key(&job.session_id)
             || self.sessions.contains_key(&job.session_id)
             || self.closing_rollbacks.contains_key(&job.session_id)
             || self.exited.contains_key(&job.session_id)
@@ -3276,6 +3510,7 @@ impl State {
                 }
                 if !protected_jobs.contains(&id) && prunable_jobs > MAX_COMPLETED_JOBS {
                     self.jobs.remove(&id);
+                    self.remote_jobs.remove(&id);
                     prunable_jobs -= 1;
                 } else {
                     retained.push_back(id);

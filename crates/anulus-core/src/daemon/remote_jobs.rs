@@ -34,7 +34,36 @@ pub const MAX_TEXT_ARTIFACT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_POLL_EVENTS: usize = 256;
 pub const MAX_RETAINED_EVENTS: usize = 4096;
 pub const REMOTE_JOB_TTL_SECS: u64 = 24 * 3600;
+pub const REMOTE_STAGING_TTL_SECS: u64 = 3600;
+pub const MAX_LONG_POLL_WAIT_MS: u64 = 15_000;
 const GC_MIN_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RemoteJobGcPolicy {
+    pub job_ttl_secs: u64,
+    pub staging_ttl_secs: u64,
+    pub gc_min_interval: Duration,
+}
+
+impl Default for RemoteJobGcPolicy {
+    fn default() -> Self {
+        Self {
+            job_ttl_secs: REMOTE_JOB_TTL_SECS,
+            staging_ttl_secs: REMOTE_STAGING_TTL_SECS,
+            gc_min_interval: GC_MIN_INTERVAL,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteBundleState {
+    #[default]
+    NoChanges,
+    Packaged,
+    DirtyWorktree,
+    Failed,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PeerSummary {
@@ -175,6 +204,10 @@ pub struct RemoteJobResult {
     pub result_bundle_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_bundle_sha256: Option<String>,
+    #[serde(default)]
+    pub bundle_state: RemoteBundleState,
+    #[serde(default)]
+    pub preserve_target_artifacts: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -184,11 +217,33 @@ pub struct RemoteJobPoll {
     pub remote_session_id: String,
     pub events: Vec<RemoteJobEvent>,
     pub next_seq: u64,
+    #[serde(default)]
+    pub has_more_events: bool,
+    #[serde(default)]
+    pub earliest_seq: u64,
+    #[serde(default)]
+    pub latest_seq: u64,
+    #[serde(default)]
+    pub block_epoch: u64,
     pub protocol: Option<ProtocolSessionOverview>,
     pub observed: Option<Observability>,
     pub pending_approvals: Vec<u64>,
     pub pending_user_inputs: Vec<UserInputRequest>,
     pub result: Option<RemoteJobResult>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PersistedStaging {
+    pub job_id: String,
+    pub repo_id: String,
+    pub repo_root: PathBuf,
+    pub total_chunks: u32,
+    pub next_chunk: u32,
+    pub total_bytes: u64,
+    pub total_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incoming_ref: Option<String>,
+    pub updated_at_epoch_sec: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -233,20 +288,26 @@ pub(crate) struct BundleChunkUpload<'a> {
 #[derive(Default)]
 struct ManagerInner {
     uploads: BTreeMap<String, BundleUploadState>,
+    staging: BTreeMap<String, PersistedStaging>,
     incoming_refs: BTreeMap<String, (PathBuf, String)>,
     persisted: BTreeMap<String, PersistedRemoteJob>,
     last_gc: Option<Instant>,
 }
 
 /// Manages target-side staging directories, chunked git bundle transfers,
-/// persisted remote job state (`state.json`), and TTL garbage collection.
+/// persisted remote job state (`state.json`), persisted inbound staging (`staging.json`),
+/// and TTL garbage collection.
 pub(crate) struct RemoteJobStore {
     root_dir: Option<PathBuf>,
+    policy: RemoteJobGcPolicy,
     inner: Mutex<ManagerInner>,
 }
 
 impl RemoteJobStore {
-    pub(crate) fn open(data_dir: Option<&Path>) -> Result<Self, HostError> {
+    pub(crate) fn open_with_policy(
+        data_dir: Option<&Path>,
+        policy: RemoteJobGcPolicy,
+    ) -> Result<Self, HostError> {
         let root_dir = data_dir.map(|dir| dir.join("daemon").join("remote-jobs"));
         let mut inner = ManagerInner::default();
         if let Some(root) = &root_dir {
@@ -291,16 +352,31 @@ impl RemoteJobStore {
                                 has_result_bundle: false,
                                 result_bundle_bytes: 0,
                                 result_bundle_sha256: None,
+                                bundle_state: RemoteBundleState::NoChanges,
+                                preserve_target_artifacts: false,
                             });
                             let _ = write_state_file(&entry.path(), &record);
                         }
+                        let _ = fs::remove_file(entry.path().join("staging.json"));
                         inner.persisted.insert(record.job_id.clone(), record);
+                        continue;
+                    }
+                    let staging_path = entry.path().join("staging.json");
+                    if let Ok(staged) = read_staging_file(&staging_path) {
+                        if let Some(ref incoming) = staged.incoming_ref {
+                            inner.incoming_refs.insert(
+                                staged.job_id.clone(),
+                                (staged.repo_root.clone(), incoming.clone()),
+                            );
+                        }
+                        inner.staging.insert(staged.job_id.clone(), staged);
                     }
                 }
             }
         }
         Ok(Self {
             root_dir,
+            policy,
             inner: Mutex::new(inner),
         })
     }
@@ -320,37 +396,79 @@ impl RemoteJobStore {
         Ok(dir)
     }
 
-    pub(crate) fn maybe_gc(&self, path_env: Option<&OsStr>, live_job_ids: &[String]) {
-        let expired: Vec<PersistedRemoteJob> = {
+    /// Garbage-collect expired completed/unacked jobs, expired inbound staging entries,
+    /// orphaned job directories, and orphaned `refs/anulus/incoming/*` Git refs.
+    ///
+    /// Returns the list of expired job IDs removed from persistence so the caller can evict
+    /// any matching completed `hosted_remote_jobs` / `exited` / `locks` entries.
+    pub(crate) fn maybe_gc(
+        &self,
+        path_env: Option<&OsStr>,
+        active_job_ids: &[String],
+        repo_roots: &[PathBuf],
+    ) -> Vec<String> {
+        let (expired_jobs, expired_staging, known_ids) = {
             let mut inner = self.inner.lock().unwrap();
             if inner
                 .last_gc
-                .is_some_and(|last| last.elapsed() < GC_MIN_INTERVAL)
+                .is_some_and(|last| last.elapsed() < self.policy.gc_min_interval)
             {
-                return;
+                return Vec::new();
             }
             inner.last_gc = Some(Instant::now());
             let now = now_epoch_sec();
-            let expired_ids: Vec<String> = inner
+
+            let expired_job_ids: Vec<String> = inner
                 .persisted
                 .iter()
                 .filter(|(id, record)| {
-                    !live_job_ids.iter().any(|live| live == *id)
-                        && now.saturating_sub(record.updated_at_epoch_sec) >= REMOTE_JOB_TTL_SECS
+                    !active_job_ids.iter().any(|live| live == *id)
+                        && now.saturating_sub(record.updated_at_epoch_sec)
+                            >= self.policy.job_ttl_secs
                 })
                 .map(|(id, _)| id.clone())
                 .collect();
-            let mut removed = Vec::with_capacity(expired_ids.len());
-            for id in expired_ids {
+            let mut removed_jobs = Vec::with_capacity(expired_job_ids.len());
+            for id in expired_job_ids {
                 if let Some(rec) = inner.persisted.remove(&id) {
                     inner.incoming_refs.remove(&id);
                     inner.uploads.remove(&id);
-                    removed.push(rec);
+                    inner.staging.remove(&id);
+                    removed_jobs.push(rec);
                 }
             }
-            removed
+
+            let expired_staging_ids: Vec<String> = inner
+                .staging
+                .iter()
+                .filter(|(id, staged)| {
+                    !active_job_ids.iter().any(|live| live == *id)
+                        && !inner.persisted.contains_key(*id)
+                        && now.saturating_sub(staged.updated_at_epoch_sec)
+                            >= self.policy.staging_ttl_secs
+                })
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut removed_staging = Vec::with_capacity(expired_staging_ids.len());
+            for id in expired_staging_ids {
+                if let Some(staged) = inner.staging.remove(&id) {
+                    inner.uploads.remove(&id);
+                    inner.incoming_refs.remove(&id);
+                    removed_staging.push(staged);
+                }
+            }
+
+            let mut known: std::collections::BTreeSet<String> =
+                active_job_ids.iter().cloned().collect();
+            known.extend(inner.persisted.keys().cloned());
+            known.extend(inner.staging.keys().cloned());
+            known.extend(inner.uploads.keys().cloned());
+            (removed_jobs, removed_staging, known)
         };
-        for record in expired {
+
+        let mut cleaned_ids = Vec::with_capacity(expired_jobs.len() + expired_staging.len());
+        for record in expired_jobs {
+            cleaned_ids.push(record.job_id.clone());
             if let Some(wt) = record.worktree_dir.as_deref() {
                 git::cleanup_remote_worktree(
                     path_env,
@@ -366,6 +484,69 @@ impl RemoteJobStore {
                 let _ = fs::remove_dir_all(dir);
             }
         }
+        for staged in expired_staging {
+            cleaned_ids.push(staged.job_id.clone());
+            if let Some(incoming) = staged.incoming_ref.as_deref() {
+                git::delete_incoming_ref(path_env, &staged.repo_root, incoming);
+            }
+            if let Ok(dir) = self.job_dir(&staged.job_id) {
+                let _ = fs::remove_dir_all(dir);
+            }
+        }
+
+        // Sweep orphaned job directories on disk that have neither active state nor valid staging.
+        if let Some(root) = &self.root_dir
+            && let Ok(entries) = fs::read_dir(root)
+        {
+            let now = now_epoch_sec();
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() || !ft.is_dir() {
+                    continue;
+                }
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if known_ids.contains(&name) {
+                    continue;
+                }
+                let path = entry.path();
+                if path.join("state.json").exists() || path.join("staging.json").exists() {
+                    continue;
+                }
+                let stale = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .is_none_or(|d| {
+                        now.saturating_sub(d.as_secs()) >= self.policy.staging_ttl_secs
+                    });
+                if stale {
+                    let _ = fs::remove_dir_all(&path);
+                    cleaned_ids.push(name);
+                }
+            }
+        }
+
+        // Sweep orphaned refs/anulus/incoming/<job_id> refs in configured target repos.
+        for repo_root in repo_roots {
+            if let Ok(refs) = git::list_incoming_refs(path_env, repo_root) {
+                for incoming_ref in refs {
+                    let Some(job_id) = incoming_ref.strip_prefix("refs/anulus/incoming/") else {
+                        continue;
+                    };
+                    if !known_ids.contains(job_id) {
+                        git::delete_incoming_ref(path_env, repo_root, &incoming_ref);
+                        cleaned_ids.push(job_id.to_owned());
+                    }
+                }
+            }
+        }
+
+        cleaned_ids
     }
 
     pub(crate) fn receive_bundle_chunk(
@@ -402,7 +583,32 @@ impl RemoteJobStore {
         let final_path = job_dir.join("incoming.bundle");
 
         let mut inner = self.inner.lock().unwrap();
+        // Idempotent retry: if the bundle was already fully imported for this job + digest, acknowledge immediately.
+        if let Some(staged) = inner.staging.get(job_id)
+            && staged.incoming_ref.is_some()
+            && staged.repo_id == repo_id
+            && staged.total_sha256 == total_sha256
+            && staged.total_chunks == total_chunks
+        {
+            return Ok(chunk_index + 1 == total_chunks);
+        }
+
         if chunk_index == 0 {
+            // Persist staging metadata BEFORE writing chunk 0 so interrupted uploads are tracked by GC.
+            let pre_staging = PersistedStaging {
+                job_id: job_id.to_owned(),
+                repo_id: repo_id.to_owned(),
+                repo_root: repo_root.to_path_buf(),
+                total_chunks,
+                next_chunk: 0,
+                total_bytes: 0,
+                total_sha256: total_sha256.to_owned(),
+                incoming_ref: None,
+                updated_at_epoch_sec: now_epoch_sec(),
+            };
+            write_staging_file(&job_dir, &pre_staging).map_err(HostError::operation)?;
+            inner.staging.insert(job_id.to_owned(), pre_staging);
+
             let mut file = OpenOptions::new()
                 .create(true)
                 .truncate(true)
@@ -413,6 +619,19 @@ impl RemoteJobStore {
                 .map_err(HostError::operation)?;
             file.write_all(&decoded).map_err(HostError::operation)?;
             file.sync_all().map_err(HostError::operation)?;
+            let staged = PersistedStaging {
+                job_id: job_id.to_owned(),
+                repo_id: repo_id.to_owned(),
+                repo_root: repo_root.to_path_buf(),
+                total_chunks,
+                next_chunk: 1,
+                total_bytes: decoded.len() as u64,
+                total_sha256: total_sha256.to_owned(),
+                incoming_ref: None,
+                updated_at_epoch_sec: now_epoch_sec(),
+            };
+            write_staging_file(&job_dir, &staged).map_err(HostError::operation)?;
+            inner.staging.insert(job_id.to_owned(), staged);
             inner.uploads.insert(
                 job_id.to_owned(),
                 BundleUploadState {
@@ -436,14 +655,18 @@ impl RemoteJobStore {
             {
                 let stale = state.part_path.clone();
                 inner.uploads.remove(job_id);
+                inner.staging.remove(job_id);
                 let _ = fs::remove_file(stale);
+                let _ = fs::remove_file(job_dir.join("staging.json"));
                 return Err(HostError::invalid("git bundle chunk metadata mismatch"));
             }
             let new_total = state.total_bytes.saturating_add(decoded.len() as u64);
             if new_total > MAX_BUNDLE_TOTAL_BYTES {
                 let stale = state.part_path.clone();
                 inner.uploads.remove(job_id);
+                inner.staging.remove(job_id);
                 let _ = fs::remove_file(stale);
+                let _ = fs::remove_file(job_dir.join("staging.json"));
                 return Err(HostError::invalid(
                     "git bundle exceeds 64 MiB total size limit",
                 ));
@@ -457,6 +680,13 @@ impl RemoteJobStore {
             file.sync_all().map_err(HostError::operation)?;
             state.total_bytes = new_total;
             state.next_chunk += 1;
+            let next_chunk = state.next_chunk;
+            if let Some(staged) = inner.staging.get_mut(job_id) {
+                staged.total_bytes = new_total;
+                staged.next_chunk = next_chunk;
+                staged.updated_at_epoch_sec = now_epoch_sec();
+                let _ = write_staging_file(&job_dir, staged);
+            }
         }
 
         if chunk_index + 1 < total_chunks {
@@ -472,6 +702,16 @@ impl RemoteJobStore {
                 return Err(HostError::invalid("uploaded git bundle SHA-256 mismatch"));
             }
             fs::rename(&upload.part_path, &final_path).map_err(HostError::operation)?;
+            // Persist intended incoming_ref name BEFORE fetch so even a crash mid-fetch is tracked.
+            let expected_ref = git::incoming_ref_name(job_id)?;
+            {
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(staged) = inner.staging.get_mut(job_id) {
+                    staged.incoming_ref = Some(expected_ref);
+                    staged.updated_at_epoch_sec = now_epoch_sec();
+                    let _ = write_staging_file(&job_dir, staged);
+                }
+            }
             let (_oid, incoming_ref) =
                 git::import_incoming_bundle(path_env, &upload.repo_root, &final_path, job_id)?;
             let _ = fs::remove_file(&final_path);
@@ -479,9 +719,13 @@ impl RemoteJobStore {
         })();
         match verify_and_import {
             Ok(incoming_ref) => {
-                self.inner
-                    .lock()
-                    .unwrap()
+                let mut inner = self.inner.lock().unwrap();
+                if let Some(staged) = inner.staging.get_mut(job_id) {
+                    staged.incoming_ref = Some(incoming_ref.clone());
+                    staged.updated_at_epoch_sec = now_epoch_sec();
+                    let _ = write_staging_file(&job_dir, staged);
+                }
+                inner
                     .incoming_refs
                     .insert(job_id.to_owned(), (upload.repo_root, incoming_ref));
                 Ok(true)
@@ -489,23 +733,35 @@ impl RemoteJobStore {
             Err(error) => {
                 let _ = fs::remove_file(&upload.part_path);
                 let _ = fs::remove_file(&final_path);
+                let _ = fs::remove_file(job_dir.join("staging.json"));
+                self.inner.lock().unwrap().staging.remove(job_id);
                 Err(error)
             }
         }
     }
 
     pub(crate) fn take_incoming_ref(&self, job_id: &str) -> Option<(PathBuf, String)> {
-        self.inner.lock().unwrap().incoming_refs.remove(job_id)
+        let mut inner = self.inner.lock().unwrap();
+        let taken = inner.incoming_refs.remove(job_id).or_else(|| {
+            inner.staging.get(job_id).and_then(|s| {
+                s.incoming_ref
+                    .as_ref()
+                    .map(|r| (s.repo_root.clone(), r.clone()))
+            })
+        });
+        inner.staging.remove(job_id);
+        taken
     }
 
     pub(crate) fn put_persisted(&self, record: PersistedRemoteJob) -> Result<(), HostError> {
         let dir = self.ensure_job_dir(&record.job_id)?;
         write_state_file(&dir, &record).map_err(HostError::operation)?;
-        self.inner
-            .lock()
-            .unwrap()
-            .persisted
-            .insert(record.job_id.clone(), record);
+        let _ = fs::remove_file(dir.join("staging.json"));
+        let mut inner = self.inner.lock().unwrap();
+        inner.staging.remove(&record.job_id);
+        inner.uploads.remove(&record.job_id);
+        inner.incoming_refs.remove(&record.job_id);
+        inner.persisted.insert(record.job_id.clone(), record);
         Ok(())
     }
 
@@ -516,12 +772,14 @@ impl RemoteJobStore {
     pub(crate) fn remove_persisted(&self, job_id: &str) -> Option<PersistedRemoteJob> {
         let mut inner = self.inner.lock().unwrap();
         inner.uploads.remove(job_id);
+        inner.staging.remove(job_id);
         inner.incoming_refs.remove(job_id);
         inner.persisted.remove(job_id)
     }
 
     pub(crate) fn has_unacked_jobs(&self) -> bool {
-        !self.inner.lock().unwrap().persisted.is_empty()
+        let inner = self.inner.lock().unwrap();
+        !inner.persisted.is_empty() || !inner.staging.is_empty() || !inner.uploads.is_empty()
     }
 
     pub(crate) fn read_result_bundle_chunk(
@@ -805,6 +1063,196 @@ fn read_state_file(path: &Path) -> io::Result<PersistedRemoteJob> {
         .open(path)?;
     let mut raw = Vec::new();
     file.take(MAX_BUNDLE_TOTAL_BYTES).read_to_end(&mut raw)?;
+    serde_json::from_slice(&raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_staging_file(dir: &Path, staged: &PersistedStaging) -> io::Result<()> {
+    let mut bytes = serde_json::to_vec(staged)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    bytes.push(b'\n');
+    write_private_file_atomic(&dir.join("staging.json"), &bytes)
+}
+
+fn read_staging_file(path: &Path) -> io::Result<PersistedStaging> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)?;
+    let mut raw = Vec::new();
+    file.take(MAX_TEXT_ARTIFACT_BYTES as u64)
+        .read_to_end(&mut raw)?;
+    serde_json::from_slice(&raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OriginRemoteStage {
+    Starting,
+    Running,
+    Disconnected,
+    Imported,
+    PendingCancel,
+    PreservedError,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct PersistedOriginRemoteJob {
+    pub job_id: String,
+    pub session_id: String,
+    pub caller_session: String,
+    pub workspace: String,
+    pub target: String,
+    pub role: Role,
+    pub task_id: String,
+    pub brief_version: String,
+    #[serde(with = "wire_tier")]
+    pub tier: Tier,
+    pub kind: DispatchKind,
+    pub access_mode: AccessMode,
+    pub cwd: PathBuf,
+    pub repo_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_subdir: Option<String>,
+    pub brief_path: PathBuf,
+    pub report_path: PathBuf,
+    pub verify_report_path: PathBuf,
+    pub evidence_dir: PathBuf,
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_job_id: Option<String>,
+    #[serde(default)]
+    pub auto_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub peer_id: String,
+    pub base_commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_session_id: Option<String>,
+    #[serde(default)]
+    pub after_seq: u64,
+    #[serde(default)]
+    pub block_epoch: u64,
+    pub stage: OriginRemoteStage,
+    pub created_at_epoch_sec: u64,
+    pub updated_at_epoch_sec: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+/// Durable origin-side index of in-flight, disconnected, imported-awaiting-ACK,
+/// and pending-cancel cross-host jobs for post-disconnect and post-restart reconciliation.
+pub(crate) struct OriginRemoteJobStore {
+    root_dir: Option<PathBuf>,
+    records: Mutex<BTreeMap<String, PersistedOriginRemoteJob>>,
+}
+
+impl OriginRemoteJobStore {
+    pub(crate) fn open(data_dir: Option<&Path>) -> Result<Self, HostError> {
+        let root_dir = data_dir.map(|dir| dir.join("daemon").join("origin-remote-jobs"));
+        let mut records = BTreeMap::new();
+        if let Some(root) = &root_dir {
+            ensure_private_dir(root).map_err(HostError::operation)?;
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() || !ft.is_file() {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if path.extension().and_then(OsStr::to_str) != Some("json") {
+                        continue;
+                    }
+                    if let Ok(record) = read_origin_state_file(&path) {
+                        records.insert(record.job_id.clone(), record);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            root_dir,
+            records: Mutex::new(records),
+        })
+    }
+
+    pub(crate) fn list(&self) -> Vec<PersistedOriginRemoteJob> {
+        self.records.lock().unwrap().values().cloned().collect()
+    }
+
+    pub(crate) fn put(&self, record: PersistedOriginRemoteJob) -> Result<(), HostError> {
+        validate_job_id(&record.job_id)?;
+        if let Some(root) = &self.root_dir {
+            let mut bytes = serde_json::to_vec(&record).map_err(HostError::operation)?;
+            bytes.push(b'\n');
+            write_private_file_atomic(&root.join(format!("{}.json", record.job_id)), &bytes)
+                .map_err(HostError::operation)?;
+        }
+        self.records
+            .lock()
+            .unwrap()
+            .insert(record.job_id.clone(), record);
+        Ok(())
+    }
+
+    pub(crate) fn update(
+        &self,
+        job_id: &str,
+        mutate: impl FnOnce(&mut PersistedOriginRemoteJob),
+    ) -> Result<(), HostError> {
+        let updated = {
+            let mut records = self.records.lock().unwrap();
+            let Some(rec) = records.get_mut(job_id) else {
+                return Ok(());
+            };
+            mutate(rec);
+            rec.updated_at_epoch_sec = now_epoch_sec();
+            rec.clone()
+        };
+        self.put(updated)
+    }
+
+    pub(crate) fn remove(&self, job_id: &str) {
+        self.records.lock().unwrap().remove(job_id);
+        if let Some(root) = &self.root_dir
+            && validate_job_id(job_id).is_ok()
+        {
+            let _ = fs::remove_file(root.join(format!("{job_id}.json")));
+        }
+    }
+
+    pub(crate) fn has_active_outbound(&self) -> bool {
+        self.records.lock().unwrap().values().any(|rec| {
+            matches!(
+                rec.stage,
+                OriginRemoteStage::Starting
+                    | OriginRemoteStage::Running
+                    | OriginRemoteStage::Disconnected
+                    | OriginRemoteStage::Imported
+                    | OriginRemoteStage::PendingCancel
+            )
+        })
+    }
+}
+
+fn read_origin_state_file(path: &Path) -> io::Result<PersistedOriginRemoteJob> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+        .open(path)?;
+    let mut raw = Vec::new();
+    file.take(MAX_TEXT_ARTIFACT_BYTES as u64)
+        .read_to_end(&mut raw)?;
     serde_json::from_slice(&raw).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 

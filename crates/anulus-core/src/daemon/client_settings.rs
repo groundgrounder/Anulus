@@ -153,10 +153,24 @@ impl DaemonClient {
         job_id: &str,
         after_seq: u64,
     ) -> Result<RemoteJobPoll, HostError> {
-        match self.call(RpcRequest::PeerPollRemoteJob {
-            job_id: job_id.to_owned(),
-            after_seq,
-        })? {
+        self.peer_poll_remote_job_wait(job_id, after_seq, 0)
+    }
+
+    pub fn peer_poll_remote_job_wait(
+        &self,
+        job_id: &str,
+        after_seq: u64,
+        wait_ms: u64,
+    ) -> Result<RemoteJobPoll, HostError> {
+        let timeout = super::protocol::RPC_TIMEOUT.saturating_add(Duration::from_millis(wait_ms));
+        match self.call_with_timeout(
+            RpcRequest::PeerPollRemoteJob {
+                job_id: job_id.to_owned(),
+                after_seq,
+                wait_ms,
+            },
+            timeout,
+        )? {
             RpcResponse::RemoteJobPoll { value } => Ok(value),
             other => Err(unexpected("remote job poll", other)),
         }
@@ -195,11 +209,32 @@ impl DaemonClient {
         message: &str,
         whitelist_additions: Vec<String>,
     ) -> Result<Value, HostError> {
+        self.peer_remote_job_reply_with_epoch(
+            job_id,
+            action,
+            message,
+            whitelist_additions,
+            None,
+            None,
+        )
+    }
+
+    pub fn peer_remote_job_reply_with_epoch(
+        &self,
+        job_id: &str,
+        action: &str,
+        message: &str,
+        whitelist_additions: Vec<String>,
+        block_epoch: Option<u64>,
+        reply_id: Option<String>,
+    ) -> Result<Value, HostError> {
         match self.call(RpcRequest::PeerRemoteJobReply {
             job_id: job_id.to_owned(),
             action: action.to_owned(),
             message: message.to_owned(),
             whitelist_additions,
+            block_epoch,
+            reply_id,
         })? {
             RpcResponse::Json { value } => Ok(value),
             other => Err(unexpected("remote job reply", other)),

@@ -27,8 +27,9 @@ pub use remote_fs::{
 };
 pub use remote_jobs::{
     MAX_BUNDLE_CHUNK_BYTES, MAX_BUNDLE_TOTAL_BYTES, MAX_EVIDENCE_TOTAL_BYTES, PeerGitCheck,
-    PeerSummary, REMOTE_JOB_TTL_SECS, RemoteBundleChunk, RemoteEvidenceFile, RemoteJobEvent,
-    RemoteJobPhase, RemoteJobPoll, RemoteJobResult, RemoteJobSpec, RemoteJobStarted,
+    PeerSummary, REMOTE_JOB_TTL_SECS, RemoteBundleChunk, RemoteBundleState, RemoteEvidenceFile,
+    RemoteJobEvent, RemoteJobPhase, RemoteJobPoll, RemoteJobResult, RemoteJobSpec,
+    RemoteJobStarted,
 };
 pub use server::{DaemonServeOptions, serve_daemon};
 pub use transport::DaemonTransport;

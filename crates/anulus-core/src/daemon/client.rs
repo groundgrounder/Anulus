@@ -83,7 +83,7 @@ struct ActiveLease {
 
 struct PersistentRpcConn {
     reader: BufReader<DaemonStream>,
-    canceler: StreamCanceler,
+    canceler: Arc<StreamCanceler>,
 }
 
 impl Drop for PersistentRpcConn {
@@ -100,6 +100,8 @@ pub struct DaemonClient {
     client_id: String,
     pub(super) home_dir: PathBuf,
     rpc_conn: Mutex<Option<PersistentRpcConn>>,
+    inflight_rpc_cancelers: Mutex<BTreeMap<u64, Arc<StreamCanceler>>>,
+    next_rpc_call_id: std::sync::atomic::AtomicU64,
     capabilities: Mutex<Option<BTreeSet<String>>>,
     lease: Mutex<Option<ActiveLease>>,
     subscriptions: Arc<Mutex<Vec<ActiveSubscription>>>,
@@ -315,6 +317,8 @@ impl DaemonClient {
             client_id,
             home_dir,
             rpc_conn: Mutex::new(None),
+            inflight_rpc_cancelers: Mutex::new(BTreeMap::new()),
+            next_rpc_call_id: std::sync::atomic::AtomicU64::new(1),
             capabilities: Mutex::new(None),
             lease: Mutex::new(Some(lease)),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
@@ -383,6 +387,8 @@ impl DaemonClient {
             client_id,
             home_dir,
             rpc_conn: Mutex::new(None),
+            inflight_rpc_cancelers: Mutex::new(BTreeMap::new()),
+            next_rpc_call_id: std::sync::atomic::AtomicU64::new(1),
             capabilities: Mutex::new(None),
             lease: Mutex::new(None),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
@@ -464,6 +470,8 @@ impl DaemonClient {
             client_id,
             home_dir,
             rpc_conn: Mutex::new(None),
+            inflight_rpc_cancelers: Mutex::new(BTreeMap::new()),
+            next_rpc_call_id: std::sync::atomic::AtomicU64::new(1),
             capabilities: Mutex::new(None),
             lease: Mutex::new(lease),
             subscriptions: Arc::new(Mutex::new(Vec::new())),
@@ -532,6 +540,13 @@ impl DaemonClient {
         self.stopping.store(true, Ordering::Release);
         self.shutdown_requested.store(true, Ordering::Release);
         drop(self.rpc_conn.lock().unwrap().take());
+        let inflight: Vec<_> = {
+            let mut guard = self.inflight_rpc_cancelers.lock().unwrap();
+            std::mem::take(&mut *guard).into_values().collect()
+        };
+        for canceler in inflight {
+            canceler.cancel();
+        }
         let subs: Vec<ActiveSubscription> = {
             let mut guard = self.subscriptions.lock().unwrap();
             std::mem::take(&mut *guard)
@@ -602,10 +617,18 @@ impl DaemonClient {
                         self.transport.connect().map_err(HostError::operation)?;
                     PersistentRpcConn {
                         reader: BufReader::new(stream),
-                        canceler,
+                        canceler: Arc::new(canceler),
                     }
                 }
             };
+            let call_id = self.next_rpc_call_id.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut guard = self.inflight_rpc_cancelers.lock().unwrap();
+                if self.detached.load(Ordering::Acquire) {
+                    return Err(HostError::operation("daemon client detached"));
+                }
+                guard.insert(call_id, conn.canceler.clone());
+            }
             let rpc_res = (|| -> io::Result<RpcResponse> {
                 write_encoded_frame(conn.reader.get_mut(), &frame, timeout)?;
                 read_frame_buffered::<RpcResponse>(
@@ -620,6 +643,7 @@ impl DaemonClient {
                     )
                 })
             })();
+            self.inflight_rpc_cancelers.lock().unwrap().remove(&call_id);
             match rpc_res {
                 Ok(response) => {
                     let keep_conn = !is_shutdown

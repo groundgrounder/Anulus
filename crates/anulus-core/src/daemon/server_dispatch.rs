@@ -119,8 +119,12 @@ pub(super) fn dispatch_request(
         RpcRequest::PeerStartRemoteJob { spec } => host
             .peer_start_remote_job(spec)
             .map(|value| RpcResponse::RemoteJobStarted { value }),
-        RpcRequest::PeerPollRemoteJob { job_id, after_seq } => host
-            .peer_poll_remote_job(&job_id, after_seq)
+        RpcRequest::PeerPollRemoteJob {
+            job_id,
+            after_seq,
+            wait_ms,
+        } => host
+            .peer_poll_remote_job(&job_id, after_seq, wait_ms)
             .map(|value| RpcResponse::RemoteJobPoll { value }),
         RpcRequest::PeerRemoteJobApproval {
             job_id,
@@ -141,8 +145,17 @@ pub(super) fn dispatch_request(
             action,
             message,
             whitelist_additions,
+            block_epoch,
+            reply_id,
         } => host
-            .peer_remote_job_reply(&job_id, &action, &message, &whitelist_additions)
+            .peer_remote_job_reply(
+                &job_id,
+                &action,
+                &message,
+                &whitelist_additions,
+                block_epoch,
+                reply_id.as_deref(),
+            )
             .map(|value| RpcResponse::Json { value }),
         RpcRequest::PeerCancelRemoteJob { job_id, abort } => host
             .peer_cancel_remote_job(&job_id, abort)

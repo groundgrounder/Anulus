@@ -403,6 +403,32 @@ impl State {
             engine: parent.engine.clone(),
             family: parent.model_family.clone(),
         });
+        let local_host_id = self.config.effective_host_id(&self.options.host).to_owned();
+        let verify_host = request
+            .verify_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Some(vh) = verify_host.as_deref()
+            && vh != local_host_id
+            && !self.config.peers.contains_key(vh)
+        {
+            return Err(HostError::invalid(format!(
+                "unknown verify_host peer: {vh}"
+            )));
+        }
+        let auto_verify =
+            request.role == Role::L3 && request.auto_verify.unwrap_or(access == AccessMode::Write);
+        if auto_verify
+            && let Some(vh) = verify_host.as_deref()
+            && vh != local_host_id
+            && git::worktree_toplevel(self.options.path_env.as_deref(), &execution)?.is_none()
+        {
+            return Err(HostError::invalid(
+                "remote verify_host requires execution_cwd to be inside a Git repository",
+            ));
+        }
         let job = Job {
             id: new_id("job")?,
             session_id: new_id("sess")?,
@@ -424,19 +450,22 @@ impl State {
             proxy: request.proxy_override,
             batch: request.batch_id,
             parent: verify_parent.and_then(|parent| parent.job_id.clone()),
-            auto_verify: request.role == Role::L3
-                && request.auto_verify.unwrap_or(access == AccessMode::Write),
+            auto_verify,
             verify_profile: request.verify_profile,
+            verify_host,
             phase: Phase::AwaitingApproval,
             started: None,
             summary: request.summary,
             result: None,
             gap_replies: 0,
+            block_epoch: 0,
             gap_notified_turn: None,
             startup_retries: 0,
             handoff: None,
             worktree_branch: None,
             created_worktree: None,
+            verify_worktree: None,
+            delivery_meta: None,
             read_only_snapshot: None,
         };
         Ok((job, target_root, verify_parent_info))
@@ -451,22 +480,7 @@ impl State {
         if !pending {
             self.start_job(&mut job)?;
         }
-        if let Some(batch) = &job.batch {
-            let key = (job.caller_session.clone(), batch.clone());
-            self.batches
-                .entry(key)
-                .or_insert_with(|| Batch {
-                    task: job.task.clone(),
-                    workspace: job.workspace.clone(),
-                    version: job.version,
-                    mode,
-                    members: Vec::new(),
-                    sealed: false,
-                    notified: false,
-                })
-                .members
-                .push(job.id.clone());
-        }
+        self.register_batch_member(&job, mode);
         let response = self.dispatch_receipt(&job);
         self.jobs.insert(job.id.clone(), job);
         Ok(response)
@@ -864,17 +878,46 @@ pub(super) fn dispatch(
     }
     let deadline = Instant::now() + crate::bus::DISPATCH_TIMEOUT - Duration::from_secs(5);
     let mode = request.notify_mode;
-    let (job, root, pending, path_env) = {
+    let (job, root, pending, path_env, verify_commit_target) = {
         let state = state.lock().unwrap();
         let (job, root) = state.prepare_dispatch(identity, request.clone())?;
+        let verify_commit_target = if job.role == Role::Verify
+            && let Some(parent_id) = job.parent.as_deref()
+        {
+            state.remote_jobs.get(parent_id).and_then(|meta| {
+                meta.result_head_commit.as_ref().map(|sha| {
+                    (
+                        meta.repo_root.clone(),
+                        meta.repo_subdir.clone(),
+                        sha.clone(),
+                        state.data_dir.clone(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
         (
             job,
             root,
             state.config.confirm_before_dispatch,
             state.options.path_env.clone(),
+            verify_commit_target,
         )
     };
-    let prepared = prepare_checkout(&job, &root, identity.role, path_env.as_deref(), !pending)?;
+    let mut prepared = prepare_checkout(&job, &root, identity.role, path_env.as_deref(), !pending)?;
+    if !pending && let Some((repo_root, repo_subdir, commit_sha, data_dir)) = verify_commit_target {
+        let wt = remote_dispatch::create_local_verify_worktree(
+            path_env.as_deref(),
+            data_dir.as_deref(),
+            &repo_root,
+            repo_subdir.as_deref(),
+            &job.task,
+            &job.id,
+            &commit_sha,
+        )?;
+        prepared.verify_worktree = Some(wt);
+    }
     let result = (|| {
         let mut state = state.lock().unwrap();
         let (mut current, current_root) = state.prepare_dispatch(identity, request)?;
@@ -914,7 +957,7 @@ pub(super) fn confirm_dispatch(
             return remote_dispatch::confirm_remote_dispatch(state, job_id, allow);
         }
     }
-    let (job, caller, root, path_env) = {
+    let (job, caller, root, path_env, verify_commit_target) = {
         let mut state = state.lock().unwrap();
         let job = state.pending_job(job_id)?.clone();
         if !allow {
@@ -934,9 +977,43 @@ pub(super) fn confirm_dispatch(
             .workspace
             .path
             .clone();
-        (job, caller, root, state.options.path_env.clone())
+        let verify_commit_target = if job.role == Role::Verify
+            && let Some(parent_id) = job.parent.as_deref()
+        {
+            state.remote_jobs.get(parent_id).and_then(|meta| {
+                meta.result_head_commit.as_ref().map(|sha| {
+                    (
+                        meta.repo_root.clone(),
+                        meta.repo_subdir.clone(),
+                        sha.clone(),
+                        state.data_dir.clone(),
+                    )
+                })
+            })
+        } else {
+            None
+        };
+        (
+            job,
+            caller,
+            root,
+            state.options.path_env.clone(),
+            verify_commit_target,
+        )
     };
-    let prepared = prepare_checkout(&job, &root, caller, path_env.as_deref(), true)?;
+    let mut prepared = prepare_checkout(&job, &root, caller, path_env.as_deref(), true)?;
+    if let Some((repo_root, repo_subdir, commit_sha, data_dir)) = verify_commit_target {
+        let wt = remote_dispatch::create_local_verify_worktree(
+            path_env.as_deref(),
+            data_dir.as_deref(),
+            &repo_root,
+            repo_subdir.as_deref(),
+            &job.task,
+            &job.id,
+            &commit_sha,
+        )?;
+        prepared.verify_worktree = Some(wt);
+    }
     let result = (|| {
         let mut state = state.lock().unwrap();
         let mut current = state.pending_job(job_id)?.clone();
@@ -964,6 +1041,7 @@ pub(super) fn confirm_dispatch(
 struct PreparedCheckout {
     branch: Option<String>,
     created: Option<git::WorktreeCreation>,
+    verify_worktree: Option<git::RemoteWorktree>,
     lock_path: Option<PathBuf>,
 }
 
@@ -975,7 +1053,11 @@ impl PreparedCheckout {
             job.worktree_branch = Some(created.branch.clone());
             job.created_worktree = Some(created.clone());
         }
-        if let Some(lock_path) = &self.lock_path {
+        if let Some(wt) = &self.verify_worktree {
+            job.cwd.clone_from(&wt.execution_cwd);
+            job.lock_path.clone_from(&wt.worktree_dir);
+            job.verify_worktree = Some(wt.clone());
+        } else if let Some(lock_path) = &self.lock_path {
             job.lock_path.clone_from(lock_path);
         }
     }
@@ -983,6 +1065,15 @@ impl PreparedCheckout {
     fn rollback(&self, path_env: Option<&std::ffi::OsStr>) {
         if let Some(created) = &self.created {
             git::rollback_isolated_worktree(path_env, created);
+        }
+        if let Some(wt) = &self.verify_worktree {
+            git::cleanup_remote_worktree(
+                path_env,
+                &wt.repo_root,
+                &wt.worktree_dir,
+                wt.branch.as_deref(),
+                wt.incoming_ref.as_deref(),
+            );
         }
     }
 }
@@ -997,6 +1088,7 @@ fn prepare_checkout(
     let mut prepared = PreparedCheckout {
         branch: None,
         created: None,
+        verify_worktree: None,
         lock_path: None,
     };
     if job.access == AccessMode::ReadOnly {
