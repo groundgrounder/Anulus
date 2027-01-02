@@ -112,13 +112,21 @@ pub fn ensure_light_header(path: &Path, header: LightHeader<'_>) -> io::Result<b
         {
             return Ok(false);
         }
-        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        let body = if let Some(text) = text.strip_prefix('\u{feff}') {
-            temporary.write_all("\u{feff}".as_bytes())?;
-            text.as_bytes()
+        let (bom, body) = if let Some(text) = text.strip_prefix('\u{feff}') {
+            ("\u{feff}".as_bytes(), text.as_bytes())
         } else {
-            &body
+            (&[][..], body.as_slice())
         };
+        let final_len = (bom.len() as u64)
+            .saturating_add(line.len() as u64)
+            .saturating_add(body.len() as u64);
+        if final_len > MAX_LIGHT_HEADER_BYTES {
+            return Err(invalid("light header document exceeds 4 MiB limit"));
+        }
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        if !bom.is_empty() {
+            temporary.write_all(bom)?;
+        }
         temporary.write_all(line.as_bytes())?;
         temporary.write_all(body)?;
         temporary
@@ -155,7 +163,10 @@ fn has_header(line: &str, kind: HeaderKind<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{HeaderKind, has_header};
+    use super::{HeaderKind, LightHeader, MAX_LIGHT_HEADER_BYTES, ensure_light_header, has_header};
+    use crate::guardrails::BriefVersion;
+    use chrono::NaiveDate;
+    use std::fs;
 
     #[test]
     fn recognizes_real_headers_without_treating_arbitrary_quotes_as_metadata() {
@@ -186,5 +197,28 @@ mod tests {
             "> A quotation · with · several · separators",
             brief
         ));
+    }
+
+    #[test]
+    fn rejects_document_that_exceeds_limit_after_prepending_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.md");
+        let original = "a".repeat(MAX_LIGHT_HEADER_BYTES as usize);
+        fs::write(&path, &original).unwrap();
+        let err = ensure_light_header(
+            &path,
+            LightHeader {
+                task_id: "TASK-1",
+                brief_version: BriefVersion::FIRST,
+                date: NaiveDate::from_ymd_opt(2027, 1, 2).unwrap(),
+                kind: HeaderKind::Report {
+                    artifact_version: "abc1234",
+                    status: "delivered",
+                },
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_to_string(&path).unwrap().len(), original.len());
     }
 }

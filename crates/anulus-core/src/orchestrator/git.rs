@@ -38,6 +38,12 @@ pub(super) struct GitReadOnlySnapshot {
     entries: BTreeMap<PathBuf, GitStatusEntry>,
 }
 
+impl GitReadOnlySnapshot {
+    pub(super) fn head_commit(&self) -> Option<&str> {
+        self.head.as_deref()
+    }
+}
+
 #[derive(Eq, PartialEq)]
 enum GitWorktreeFile {
     Blob { id: String, executable: bool },
@@ -445,6 +451,38 @@ pub(super) fn ensure_clean_git_tree(path_env: Option<&OsStr>, cwd: &Path) -> Res
         )));
     }
     Ok(())
+}
+
+/// Inspect a Git working tree for any staged, tracked, untracked, or submodule modifications and
+/// return up to 32 porcelain status lines describing uncommitted changes.
+pub(crate) fn uncommitted_status_entries(
+    path_env: Option<&OsStr>,
+    cwd: &Path,
+) -> Result<Vec<String>> {
+    let status = run_git(
+        path_env,
+        cwd,
+        &[
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    if !status.status.success() {
+        return Err(dirty(format!(
+            "cannot verify git working tree cleanliness at {}: {}",
+            cwd.display(),
+            git_stderr(&status)
+        )));
+    }
+    let entries = String::from_utf8_lossy(&status.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .take(32)
+        .map(str::to_owned)
+        .collect();
+    Ok(entries)
 }
 
 /// For any write dispatch: if `cwd` lies inside a Git working tree, reject dirty trees and return
@@ -1030,6 +1068,24 @@ pub(crate) fn create_bundle(
     target_ref: &str,
     bundle_path: &Path,
 ) -> Result<()> {
+    create_bundle_with_timeout(
+        path_env,
+        repo_root,
+        from_common,
+        target_ref,
+        bundle_path,
+        std::time::Duration::from_secs(120),
+    )
+}
+
+pub(crate) fn create_bundle_with_timeout(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    from_common: Option<&str>,
+    target_ref: &str,
+    bundle_path: &Path,
+    timeout: std::time::Duration,
+) -> Result<()> {
     if !is_safe_bundle_ref(target_ref) {
         return Err(HostError::invalid("invalid git bundle target ref"));
     }
@@ -1047,14 +1103,134 @@ pub(crate) fn create_bundle(
         exclude = format!("^{common}");
         args.push(&exclude);
     }
-    let output = run_git(path_env, repo_root, &args)?;
-    if !output.status.success() {
+    let mut child = git_command(path_env, repo_root)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|error| HostError::operation(format!("failed to invoke git: {error}")))?;
+    let mut stderr_pipe = child.stderr.take();
+    let stderr_reader = std::thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stderr_reader.join();
+                    let _ = fs::remove_file(bundle_path);
+                    return Err(HostError::operation(format!(
+                        "git bundle create timed out after {}s",
+                        timeout.as_secs()
+                    )));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_reader.join();
+                let _ = fs::remove_file(bundle_path);
+                return Err(HostError::operation(format!(
+                    "failed waiting for git bundle create: {error}"
+                )));
+            }
+        }
+    };
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let _ = fs::remove_file(bundle_path);
         return Err(HostError::operation(format!(
             "git bundle create failed: {}",
-            git_stderr(&output)
+            String::from_utf8_lossy(&stderr_bytes).trim()
         )));
     }
     Ok(())
+}
+
+pub(crate) fn create_outbound_ref(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    job_id: &str,
+    commit: &str,
+) -> Result<String> {
+    if !crate::paths::identifier(job_id) {
+        return Err(HostError::invalid("invalid job_id for outbound git ref"));
+    }
+    if !is_valid_git_oid(commit) {
+        return Err(HostError::invalid(
+            "invalid commit OID for outbound git ref",
+        ));
+    }
+    let ref_name = format!("refs/anulus/outbound/{job_id}");
+    let out = run_git(path_env, repo_root, &["update-ref", &ref_name, commit])?;
+    if !out.status.success() {
+        return Err(HostError::operation(format!(
+            "failed to pin outbound git ref {ref_name}: {}",
+            git_stderr(&out)
+        )));
+    }
+    Ok(ref_name)
+}
+
+pub(crate) fn delete_outbound_ref(path_env: Option<&OsStr>, repo_root: &Path, ref_name: &str) {
+    if ref_name.starts_with("refs/anulus/outbound/") && !ref_name.contains("..") {
+        let _ = run_git(path_env, repo_root, &["update-ref", "-d", ref_name]);
+    }
+}
+
+pub(crate) fn list_incoming_refs(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+) -> Result<Vec<String>> {
+    let output = run_git(
+        path_env,
+        repo_root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/anulus/incoming",
+        ],
+    )?;
+    if !output.status.success() {
+        return Err(HostError::operation(format!(
+            "git for-each-ref failed: {}",
+            git_stderr(&output)
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("refs/anulus/incoming/"))
+        .map(str::to_owned)
+        .collect())
+}
+
+pub(crate) fn verify_branch_resolves_to(
+    path_env: Option<&OsStr>,
+    repo_root: &Path,
+    branch: &str,
+    expected_oid: &str,
+) -> Result<bool> {
+    if !is_valid_git_oid(expected_oid) {
+        return Err(HostError::invalid("invalid expected OID"));
+    }
+    let full_ref = format!("refs/heads/{branch}");
+    let out = run_git(path_env, repo_root, &["rev-parse", "--verify", &full_ref])?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    Ok(git_stdout(&out) == expected_oid && commit_exists(path_env, repo_root, expected_oid)?)
 }
 
 fn read_bundle_head(
