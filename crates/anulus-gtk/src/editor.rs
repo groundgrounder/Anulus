@@ -196,6 +196,7 @@ pub struct Editor {
     source_scroll: gtk4::ScrolledWindow,
     banner: gtk4::Box,
     remote_truncated_banner: adw::Banner,
+    remote_mode: Cell<bool>,
     remote_peer_id: RefCell<Option<String>>,
     remote_context: RefCell<Option<RemoteSessionContext>>,
     remote_rel_path: RefCell<Option<String>>,
@@ -383,6 +384,7 @@ impl Editor {
             source_scroll,
             banner,
             remote_truncated_banner,
+            remote_mode: Cell::new(false),
             remote_peer_id: RefCell::new(None),
             remote_context: RefCell::new(None),
             remote_rel_path: RefCell::new(None),
@@ -720,10 +722,15 @@ impl Editor {
     }
 
     pub fn is_remote_mode(&self) -> bool {
-        self.remote_peer_id.borrow().is_some() || self.remote_context.borrow().is_some()
+        self.remote_mode.get()
+            || self.remote_peer_id.borrow().is_some()
+            || self.remote_context.borrow().is_some()
     }
 
-    pub fn set_remote_peer_mode(&self, peer_id: Option<String>) {
+    pub fn set_remote_peer_mode(&self, enabled: bool) {
+        if !enabled && !self.is_remote_mode() {
+            return;
+        }
         self.dismiss_context_popover();
         self.clear_file_monitor();
         self.bump();
@@ -751,13 +758,13 @@ impl Editor {
         self.applying.set(true);
         self.buffer.set_text("");
         self.buffer.set_modified(false);
-        self.view.set_editable(peer_id.is_none());
+        self.view.set_editable(!enabled);
         self.view.set_wrap_mode(gtk4::WrapMode::WordChar);
         self.applying.set(false);
-        let is_remote = peer_id.is_some();
-        *self.remote_peer_id.borrow_mut() = peer_id;
+        self.remote_mode.set(enabled);
+        *self.remote_peer_id.borrow_mut() = None;
         super::window::clear(&self.listing);
-        self.listing.append(&centered_message(if is_remote {
+        self.listing.append(&centered_message(if enabled {
             Key::RemoteNoSessionEmpty
         } else {
             Key::SelectFile
@@ -766,6 +773,24 @@ impl Editor {
         self.stack.set_visible_child_name("tree");
         self.update_root_path_hint();
         self.update_header();
+    }
+
+    pub fn enter_remote_session(
+        self: &Rc<Self>,
+        peer_id: String,
+        session_id: String,
+        cwd: PathBuf,
+        then: impl FnOnce() + 'static,
+    ) {
+        if !self.is_remote_mode() && self.buffer.is_modified() {
+            self.confirm_discard(move |this| {
+                this.set_remote_session(peer_id, session_id, cwd);
+                then();
+            });
+        } else {
+            self.set_remote_session(peer_id, session_id, cwd);
+            then();
+        }
     }
 
     pub fn set_remote_session(self: &Rc<Self>, peer_id: String, session_id: String, cwd: PathBuf) {
@@ -777,6 +802,7 @@ impl Editor {
         if self.remote_context.borrow().as_ref() == Some(&next) {
             return;
         }
+        self.remote_mode.set(true);
         *self.remote_peer_id.borrow_mut() = Some(peer_id);
         *self.remote_context.borrow_mut() = Some(next.clone());
         self.root.borrow_mut().take();
@@ -792,7 +818,10 @@ impl Editor {
         );
     }
 
-    pub fn show_remote_no_session(&self) {
+    pub fn show_remote_no_session(&self, peer_id: Option<String>) {
+        self.remote_mode.set(true);
+        *self.remote_peer_id.borrow_mut() = peer_id;
+        self.root.borrow_mut().take();
         self.remote_context.borrow_mut().take();
         self.remote_rel_path.borrow_mut().take();
         self.show_tree();

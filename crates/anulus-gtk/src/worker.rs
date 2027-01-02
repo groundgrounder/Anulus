@@ -1,12 +1,12 @@
 use anulus_core::{
-    AnulusHost, Config, EngineCatalogEntry, HostOverview, HostOverviewUpdate, PeerTransport,
-    StatsFilter, StatsReport,
+    AnulusHost, Config, EngineCatalogEntry, FederationOverview, HostOverview, StatsFilter,
+    StatsReport,
     agent::{ReplayedEntry, SessionControls, SubagentInfo},
     daemon::{
         PairedClientInfo, PairingBundle, RemoteDirListing, RemoteFileContent, list_paired_clients,
         pair_client, revoke_paired_client,
     },
-    orchestrator::{HostOptions, RuntimeOutputFilter},
+    orchestrator::{HostOptions, RuntimeOutputFilter, SessionRequest},
 };
 use std::{
     any::Any,
@@ -135,13 +135,6 @@ impl LaunchEnv {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PeerEntry {
-    pub peer_id: String,
-    pub transport: String,
-    pub target: String,
-}
-
 #[derive(Clone, Eq, PartialEq)]
 pub struct PairingBundleView {
     pub host_id: String,
@@ -179,24 +172,11 @@ impl From<PairingBundle> for PairingBundleView {
     }
 }
 
-pub fn extract_configured_peers(config: &Config) -> Vec<PeerEntry> {
-    let mut peers: Vec<PeerEntry> = config
-        .peers
-        .iter()
-        .map(|(peer_id, peer)| {
-            let (transport, target) = match peer.transport {
-                PeerTransport::Ssh => ("ssh", peer.ssh_target.clone().unwrap_or_default()),
-                PeerTransport::Tls => ("tls", peer.address.clone().unwrap_or_default()),
-            };
-            PeerEntry {
-                peer_id: peer_id.clone(),
-                transport: transport.to_owned(),
-                target,
-            }
-        })
-        .collect();
-    peers.sort_by(|a, b| a.peer_id.cmp(&b.peer_id));
-    peers
+#[derive(Clone, Debug)]
+pub struct OverviewPollUpdate {
+    pub revision: u64,
+    pub overview: Option<HostOverview>,
+    pub federation: FederationOverview,
 }
 
 pub struct Backend {
@@ -207,7 +187,6 @@ pub struct Backend {
     home: PathBuf,
     data_dir: Option<PathBuf>,
     host_id: String,
-    configured_peers: Vec<PeerEntry>,
     xdg_config_home: Option<OsString>,
     resolved_path_env: Option<OsString>,
     login_proxy_env: BTreeMap<String, String>,
@@ -217,9 +196,6 @@ pub struct Backend {
 pub struct Choices {
     pub profiles: Vec<String>,
     pub engines: Vec<String>,
-    pub configured_peers: Vec<PeerEntry>,
-    pub is_remote_peer: bool,
-    pub remote_peer_id: Option<String>,
 }
 
 pub enum StartupOutcome {
@@ -247,7 +223,6 @@ impl Backend {
             home: PathBuf::new(),
             data_dir: None,
             host_id: String::new(),
-            configured_peers: Vec::new(),
             xdg_config_home: None,
             resolved_path_env: None,
             login_proxy_env: BTreeMap::new(),
@@ -272,12 +247,10 @@ impl Backend {
         home: PathBuf,
         data_dir: Option<PathBuf>,
         host_id: String,
-        configured_peers: Vec<PeerEntry>,
     ) {
         self.home = home;
         self.data_dir = data_dir;
         self.host_id = host_id;
-        self.configured_peers = configured_peers;
     }
 
     fn effective_home(&self) -> PathBuf {
@@ -288,32 +261,6 @@ impl Backend {
         } else {
             self.home.clone()
         }
-    }
-
-    pub fn is_remote_peer(&self) -> bool {
-        self.host.as_deref().is_some_and(AnulusHost::is_remote_peer)
-    }
-
-    pub fn remote_peer_id(&self) -> Option<String> {
-        self.host
-            .as_deref()
-            .and_then(AnulusHost::remote_peer_id)
-            .map(str::to_owned)
-    }
-
-    pub fn configured_peers(&self) -> Vec<PeerEntry> {
-        self.configured_peers.clone()
-    }
-
-    pub fn current_choices(&self) -> Outcome<Choices> {
-        let host = self.host()?;
-        Ok(Choices {
-            profiles: host.configured_profiles().keys().cloned().collect(),
-            engines: host.configured_engines().keys().cloned().collect(),
-            configured_peers: self.configured_peers.clone(),
-            is_remote_peer: host.is_remote_peer(),
-            remote_peer_id: host.remote_peer_id().map(str::to_owned),
-        })
     }
 
     pub fn start_or_detect_missing(&mut self, config_path: PathBuf, home: &Path) -> StartupOutcome {
@@ -364,7 +311,6 @@ impl Backend {
             sanitize_config_error(redact_literal_secrets(error.to_string(), &raw_secrets))
         })?;
         let config_secrets = collect_config_secrets(&config);
-        let configured_peers = extract_configured_peers(&config);
         let mut launch_env = LaunchEnv::from_system(home)?;
         let login_env = crate::sys_env::cached_login_env(launch_env.is_isolated_test());
         #[cfg(any(test, feature = "automation"))]
@@ -430,14 +376,10 @@ impl Backend {
         let choices = Choices {
             profiles: host.configured_profiles().keys().cloned().collect(),
             engines: host.configured_engines().keys().cloned().collect(),
-            configured_peers: configured_peers.clone(),
-            is_remote_peer: host.is_remote_peer(),
-            remote_peer_id: host.remote_peer_id().map(str::to_owned),
         };
         self.home = home.to_path_buf();
         self.data_dir = data_dir;
         self.host_id = host_id;
-        self.configured_peers = configured_peers;
         self.config_fingerprint = fingerprint;
         self.xdg_config_home = launch_env.xdg_config_home;
         self.resolved_path_env = merged_path;
@@ -446,80 +388,13 @@ impl Backend {
         Ok(choices)
     }
 
-    pub fn switch_host(&mut self, peer_id: Option<String>) -> Outcome<Choices> {
-        if self.config_path.as_os_str().is_empty() {
-            return Err("configuration path unavailable".to_owned());
-        }
-        let config_path = self.config_path.clone();
-        let home = self.effective_home();
-        self.clear_host();
-        match peer_id {
-            None => self.start(config_path, &home),
-            Some(peer_id) => {
-                let target_peer = peer_id.trim().to_owned();
-                if target_peer.is_empty() {
-                    return Err("peer_id must be non-empty".to_owned());
-                }
-                let fingerprint = crate::settings::model::read_config_fingerprint(&config_path);
-                let config = Config::load(&config_path, &home).map_err(|error| {
-                    let raw_secrets = collect_raw_config_secrets(&config_path);
-                    sanitize_config_error(redact_literal_secrets(error.to_string(), &raw_secrets))
-                })?;
-                let config_secrets = collect_config_secrets(&config);
-                let configured_peers = extract_configured_peers(&config);
-                let data_dir = if let Some(dir) = self.data_dir.clone() {
-                    Some(dir)
-                } else {
-                    LaunchEnv::from_system(&home)
-                        .ok()
-                        .and_then(|env| resolve_data_dir(&env, cfg!(test)).ok().flatten())
-                };
-                let host = AnulusHost::attach_peer(&target_peer, &config, data_dir.as_deref())
-                    .map_err(|error| {
-                        let raw_secrets = collect_raw_config_secrets(&config_path);
-                        let redacted = redact_literal_secrets(error.to_string(), &config_secrets);
-                        let redacted = redact_literal_secrets(redacted, &raw_secrets);
-                        sanitize_credentials_in_error(redacted)
-                    })?;
-                let host = Arc::new(host);
-                self.home = home;
-                self.data_dir = data_dir;
-                self.configured_peers = configured_peers.clone();
-                self.config_fingerprint = Some(fingerprint);
-                let choices = Choices {
-                    profiles: host.configured_profiles().keys().cloned().collect(),
-                    engines: host.configured_engines().keys().cloned().collect(),
-                    configured_peers,
-                    is_remote_peer: host.is_remote_peer(),
-                    remote_peer_id: host.remote_peer_id().map(str::to_owned),
-                };
-                self.host = Some(host);
-                Ok(choices)
-            }
-        }
-    }
-
     pub fn reload_config(&mut self) -> Outcome<Choices> {
         if self.config_path.as_os_str().is_empty() {
             return Err("configuration path unavailable".to_owned());
         }
-        let home = self.effective_home();
-        if self.is_remote_peer() {
-            let fingerprint = crate::settings::model::read_config_fingerprint(&self.config_path);
-            let local_config = Config::load(&self.config_path, &home).map_err(|error| {
-                let raw_secrets = collect_raw_config_secrets(&self.config_path);
-                sanitize_config_error(redact_literal_secrets(error.to_string(), &raw_secrets))
-            })?;
-            self.configured_peers = extract_configured_peers(&local_config);
-            self.config_fingerprint = Some(fingerprint);
-            return self.current_choices();
-        }
         self.refresh_inherited_proxy_env()?;
         let fingerprint = crate::settings::model::read_config_fingerprint(&self.config_path);
-        let refreshed_peers = Config::load(&self.config_path, &home)
-            .ok()
-            .map(|cfg| extract_configured_peers(&cfg));
-        let (profiles, engines, is_remote_peer, remote_peer_id) = {
+        let (profiles, engines) = {
             let host = self.host()?;
             host.reload_config(&self.config_path).map_err(|error| {
                 let raw_secrets = collect_raw_config_secrets(&self.config_path);
@@ -528,22 +403,30 @@ impl Backend {
             (
                 host.configured_profiles().keys().cloned().collect(),
                 host.configured_engines().keys().cloned().collect(),
-                host.is_remote_peer(),
-                host.remote_peer_id().map(str::to_owned),
             )
         };
-        if let Some(peers) = refreshed_peers {
-            self.configured_peers = peers;
-        }
-        let choices = Choices {
-            profiles,
-            engines,
-            configured_peers: self.configured_peers.clone(),
-            is_remote_peer,
-            remote_peer_id,
-        };
+        let choices = Choices { profiles, engines };
         self.config_fingerprint = Some(fingerprint);
         Ok(choices)
+    }
+
+    pub fn federation_overview(&self) -> Outcome<FederationOverview> {
+        let host = self.host()?;
+        let mut federation = host
+            .federation_overview()
+            .map_err(|error| self.error(error))?;
+        for peer in &mut federation.peers {
+            if let Some(error) = peer.last_error.take() {
+                peer.last_error = Some(sanitize_credentials_in_error(self.redact_text(error)));
+            }
+        }
+        Ok(federation)
+    }
+
+    pub fn open_session_on_peer(&self, peer_id: &str, request: SessionRequest) -> Outcome<String> {
+        let host = self.host()?;
+        host.open_session_on_peer(peer_id, request)
+            .map_err(|error| self.error(error))
     }
 
     pub fn list_session_dir(
@@ -575,10 +458,7 @@ impl Backend {
     }
 
     pub fn list_paired_clients(&self) -> Outcome<Vec<PairedClientInfo>> {
-        let host = self.host()?;
-        if host.is_remote_peer() {
-            return Err("paired client listing is only available on the local host".to_owned());
-        }
+        let _ = self.host()?;
         let data_dir = self
             .data_dir
             .as_deref()
@@ -588,10 +468,7 @@ impl Backend {
     }
 
     pub fn pair_remote_client(&self, label: &str) -> Outcome<PairingBundleView> {
-        let host = self.host()?;
-        if host.is_remote_peer() {
-            return Err("client pairing is only available on the local host".to_owned());
-        }
+        let _ = self.host()?;
         let data_dir = self
             .data_dir
             .as_deref()
@@ -621,10 +498,7 @@ impl Backend {
     }
 
     pub fn revoke_paired_client(&self, client_id: &str) -> Outcome<bool> {
-        let host = self.host()?;
-        if host.is_remote_peer() {
-            return Err("paired client revocation is only available on the local host".to_owned());
-        }
+        let _ = self.host()?;
         let data_dir = self
             .data_dir
             .as_deref()
@@ -698,7 +572,7 @@ impl Backend {
     pub fn overview_status_if_changed(
         &self,
         since_revision: Option<u64>,
-    ) -> Outcome<HostOverviewUpdate> {
+    ) -> Outcome<OverviewPollUpdate> {
         let host = self
             .host
             .as_ref()
@@ -713,12 +587,17 @@ impl Backend {
         let mut update = host
             .overview_if_changed(effective_since)
             .map_err(|error| self.error(error))?;
+        let federation = self.federation_overview()?;
         *self.last_overview_host.borrow_mut() = Some(Arc::downgrade(host));
         if let Some(overview) = update.overview.as_mut() {
             let filter = host.runtime_output_filter();
             scrub_overview(overview, &filter);
         }
-        Ok(update)
+        Ok(OverviewPollUpdate {
+            revision: update.revision,
+            overview: update.overview,
+            federation,
+        })
     }
 
     pub fn dismiss_exited_session(&self, session_id: &str) -> Outcome<()> {

@@ -499,17 +499,6 @@ impl SessionStage {
         }
     }
 
-    pub fn clear_all_session_views(&self) {
-        let views: Vec<Rc<ChatSessionView>> = std::mem::take(&mut *self.sessions.borrow_mut())
-            .into_values()
-            .collect();
-        for view in views {
-            view.teardown_resources();
-            self.stack.remove(&view.widget);
-        }
-        self.stack.set_visible_child_name("welcome");
-    }
-
     #[cfg(test)]
     pub fn test_session_view(&self, id: &str) -> Option<Rc<ChatSessionView>> {
         self.sessions.borrow().get(id).cloned()

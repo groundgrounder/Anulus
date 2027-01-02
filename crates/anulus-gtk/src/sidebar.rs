@@ -14,6 +14,7 @@ use std::{collections::BTreeSet, rc::Rc};
 pub fn render(window: &Rc<Window>, overview: &HostOverview) {
     window.dismiss_history_popover();
     window.dismiss_session_context_popover();
+    window.dismiss_workspace_context_popover();
     clear(&window.tree);
 
     if !overview.undelivered_receipts.is_empty() || !overview.pending_dispatches.is_empty() {
@@ -254,6 +255,7 @@ fn workspace_rows(
         head.append(&disclosure);
     }
 
+    let remote_only_peer = window.remote_only_workspace_peer(&workspace.id);
     let row = gtk4::Button::new();
     row.add_css_class("flat");
     row.add_css_class("workspace-root");
@@ -266,8 +268,20 @@ fn workspace_rows(
     let name = label(&workspace.id);
     name.add_css_class("workspace-name");
     content.append(&name);
+    if let Some(peer_id) = remote_only_peer.as_deref() {
+        let tag = gtk4::Label::new(Some(&format!("@{peer_id}")));
+        tag.add_css_class("peer-tag");
+        tag.add_css_class("dim-label");
+        tag.set_valign(gtk4::Align::Center);
+        tag.set_hexpand(false);
+        content.append(&tag);
+    }
     row.set_child(Some(&content));
-    row.set_tooltip_text(Some(&workspace.id));
+    let row_tooltip = match remote_only_peer.as_deref() {
+        Some(peer_id) => format!("{} · @{peer_id}", workspace.id),
+        None => workspace.id.clone(),
+    };
+    row.set_tooltip_text(Some(&row_tooltip));
     row.connect_clicked(glib::clone!(
         #[weak]
         window,
@@ -278,6 +292,22 @@ fn workspace_rows(
         }
     ));
     head.append(&row);
+
+    let right_click = gtk4::GestureClick::builder().button(3).build();
+    right_click.set_propagation_phase(gtk4::PropagationPhase::Bubble);
+    let anchor = head.upcast_ref::<gtk4::Widget>().downgrade();
+    let ws_for_menu = workspace.clone();
+    right_click.connect_pressed(glib::clone!(
+        #[weak]
+        window,
+        move |gesture, _, x, y| {
+            gesture.set_state(gtk4::EventSequenceState::Claimed);
+            if let Some(anchor) = anchor.upgrade() {
+                window.show_workspace_context_menu(&anchor, ws_for_menu.clone(), x, y);
+            }
+        }
+    ));
+    head.add_controller(right_click);
 
     let history = icon_button("document-open-recent-symbolic", Key::HistoryBtn);
     if let Some(icon) = history.child().and_downcast::<gtk4::Image>() {
@@ -595,7 +625,21 @@ fn session_row(
         content.append(&inbox);
     }
 
+    let peer_id = window.session_peer_id(&session.session_id);
+    if let Some(peer_id) = peer_id.as_deref() {
+        let tag = gtk4::Label::new(Some(&format!("@{peer_id}")));
+        tag.add_css_class("peer-tag");
+        tag.add_css_class("dim-label");
+        tag.set_valign(gtk4::Align::Center);
+        tag.set_hexpand(false);
+        content.append(&tag);
+    }
+
     let mut tooltip = session_tooltip(session, &name, state);
+    if let Some(peer_id) = peer_id.as_deref() {
+        tooltip.push_str(" · @");
+        tooltip.push_str(peer_id);
+    }
     if let Some(summary) = children_summary.as_deref() {
         tooltip.push_str(" · ");
         tooltip.push_str(summary);

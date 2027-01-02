@@ -39,10 +39,14 @@
 .chat-user-input-card, .chat-user-bubble, .chat-composer-card, .chat-queued-list,
 .chat-exited-bar, .chat-tool-scroll, .chat-user-input-form-error,
 .file-image-frame, .file-info-card,
-.host-switcher-bar, .pairing-bundle-card,
+.peer-offline-strip, .pairing-bundle-card,
 .settings-env-scroll, .stats-kpi-item + .stats-kpi-item,
 popover.history-popover > contents, popover.chat-control-popover > contents {
   border-color: @borders;
+}
+
+.peer-tag {
+  opacity: 0.92;
 }
 
 .chat-composer-card:focus-within { border-color: @accent_color; }

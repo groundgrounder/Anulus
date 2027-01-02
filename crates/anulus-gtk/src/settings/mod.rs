@@ -11,8 +11,8 @@ use crate::{
     },
 };
 use anulus_core::{
-    DiscoveredProtocolAgent, EngineCatalogEntry, ProtocolAgentPreset, ProtocolKind,
-    RuntimeSettings, WorkspacesConfig,
+    DiscoveredProtocolAgent, EngineCatalogEntry, PeerConnectionStatus, PeerTransport,
+    ProtocolAgentPreset, ProtocolKind, RuntimeSettings, WorkspacesConfig,
     agent::{ModelOption, ThoughtLevelOption},
     config::EngineConfig,
     daemon::PairedClientInfo,
@@ -57,7 +57,7 @@ struct SettingsSnapshot {
     fingerprint: Option<ConfigFingerprint>,
     reloaded_choices: Option<Choices>,
     reload_error: Option<String>,
-    is_remote_peer: bool,
+    federation_peers: Vec<PeerConnectionStatus>,
     paired_clients: Vec<PairedClientInfo>,
 }
 
@@ -85,18 +85,13 @@ pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
     let home = window.home_dir().to_path_buf();
     window.worker.call::<Outcome<SettingsSnapshot>>(
         |state| {
-            let is_remote_peer = state.is_remote_peer();
             let config_path = state.config_path.clone();
             let mut reloaded_choices = None;
             let mut reload_error = None;
-            let current_fp = if is_remote_peer || config_path.as_os_str().is_empty() {
-                None
-            } else {
-                Some(read_config_fingerprint(&config_path))
-            };
-            if !is_remote_peer
-                && let (Some(prev), Some(curr)) =
-                    (state.config_fingerprint.as_ref(), current_fp.as_ref())
+            let current_fp = (!config_path.as_os_str().is_empty())
+                .then(|| read_config_fingerprint(&config_path));
+            if let (Some(prev), Some(curr)) =
+                (state.config_fingerprint.as_ref(), current_fp.as_ref())
                 && prev != curr
             {
                 match state.reload_config() {
@@ -109,19 +104,15 @@ pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
                 }
             }
             let host = state.host()?;
-            let fingerprint = if is_remote_peer {
-                None
-            } else {
-                state
-                    .config_fingerprint
-                    .clone()
-                    .or_else(|| current_fp.filter(|_| reload_error.is_none()))
-            };
-            let paired_clients = if is_remote_peer {
-                Vec::new()
-            } else {
-                state.list_paired_clients().unwrap_or_default()
-            };
+            let fingerprint = state
+                .config_fingerprint
+                .clone()
+                .or_else(|| current_fp.filter(|_| reload_error.is_none()));
+            let federation_peers = state
+                .federation_overview()
+                .map(|overview| overview.peers)
+                .unwrap_or_default();
+            let paired_clients = state.list_paired_clients().unwrap_or_default();
             Ok(SettingsSnapshot {
                 runtime: host.runtime_settings(),
                 workspaces: host.configured_workspaces(),
@@ -133,7 +124,7 @@ pub fn open_tab(window: &Rc<Window>, initial_tab: SettingsTab) {
                 fingerprint,
                 reloaded_choices,
                 reload_error,
-                is_remote_peer,
+                federation_peers,
                 paired_clients,
             })
         },
@@ -231,7 +222,9 @@ pub(crate) struct SettingsController {
     direct: adw::SwitchRow,
     proxy: gtk4::TextBuffer,
     external: adw::EntryRow,
-    is_remote_peer: bool,
+    remote_peers_group: adw::PreferencesGroup,
+    remote_peers_list: gtk4::ListBox,
+    remote_peers: RefCell<Vec<PeerConnectionStatus>>,
     #[cfg(test)]
     pairing_group: adw::PreferencesGroup,
     pairing_label_entry: adw::EntryRow,
@@ -471,9 +464,18 @@ fn present_dialog(
     files_group.add(&external);
     general_page.add(&files_group);
 
+    let remote_peers_group = adw::PreferencesGroup::builder()
+        .title(text(Key::SettingsRemotePeersGroupTitle))
+        .visible(!snapshot.federation_peers.is_empty())
+        .build();
+    let remote_peers_list = gtk4::ListBox::new();
+    remote_peers_list.set_selection_mode(gtk4::SelectionMode::None);
+    remote_peers_list.add_css_class("boxed-list");
+    remote_peers_group.add(&remote_peers_list);
+    general_page.add(&remote_peers_group);
+
     let pairing_group = adw::PreferencesGroup::builder()
         .title(text(Key::PairingGroupTitle))
-        .visible(!snapshot.is_remote_peer)
         .build();
     let pairing_label_entry = adw::EntryRow::builder()
         .title(text(Key::PairingLabelPlaceholder))
@@ -890,9 +892,9 @@ fn present_dialog(
     );
     let initial_selected_profile = initial_profiles.first().map(|p| p.key);
 
-    let initial_stamp = (!snapshot.is_remote_peer && !snapshot.config_path.as_os_str().is_empty())
+    let initial_stamp = (!snapshot.config_path.as_os_str().is_empty())
         .then(|| crate::settings::model::read_file_meta_stamp(&snapshot.config_path));
-    let initial_is_remote_peer = snapshot.is_remote_peer;
+    let initial_remote_peers = snapshot.federation_peers;
     let initial_paired_clients = snapshot.paired_clients;
     let controller = Rc::new(SettingsController {
         dialog: dialog.downgrade(),
@@ -908,7 +910,9 @@ fn present_dialog(
         direct,
         proxy,
         external,
-        is_remote_peer: initial_is_remote_peer,
+        remote_peers_group,
+        remote_peers_list,
+        remote_peers: RefCell::new(initial_remote_peers),
         #[cfg(test)]
         pairing_group,
         pairing_label_entry,
@@ -1035,6 +1039,7 @@ fn present_dialog(
         &add_verify_btn,
     );
     controller.switch_to_tab(initial_tab);
+    controller.rebuild_remote_peers_list();
     controller.rebuild_pairing_clients_list();
     controller.populate_workspaces_ui();
     controller.rebuild_configured_list();
@@ -1081,7 +1086,7 @@ fn present_dialog(
     let mut poll_source = None;
     let mut config_monitor: Option<(gio::FileMonitor, glib::SignalHandlerId)> = None;
     let mut parent_active_sig: Option<(glib::WeakRef<gtk4::Window>, glib::SignalHandlerId)> = None;
-    if !controller.is_remote_peer && !controller.config_path.as_os_str().is_empty() {
+    if !controller.config_path.as_os_str().is_empty() {
         let gfile = gio::File::for_path(&controller.config_path);
         if let Ok(monitor) = gfile.monitor_file(gio::FileMonitorFlags::NONE, gio::Cancellable::NONE)
         {
@@ -1609,7 +1614,7 @@ impl SettingsController {
     }
 
     fn create_paired_client(self: &Rc<Self>) {
-        if self.is_remote_peer || self.closed.get() || self.pairing_busy.get() {
+        if self.closed.get() || self.pairing_busy.get() {
             return;
         }
         let label = self.pairing_label_entry.text().trim().to_owned();
@@ -1656,7 +1661,7 @@ impl SettingsController {
     }
 
     fn revoke_paired_client(self: &Rc<Self>, client_id: String) {
-        if self.is_remote_peer || self.closed.get() || self.pairing_busy.get() {
+        if self.closed.get() || self.pairing_busy.get() {
             return;
         }
         self.pairing_error_label.set_visible(false);
@@ -1763,6 +1768,56 @@ impl SettingsController {
         self.pairing_bundle_box.set_visible(true);
     }
 
+    fn rebuild_remote_peers_list(&self) {
+        ui::clear_list_box(&self.remote_peers_list);
+        let peers = self.remote_peers.borrow().clone();
+        if peers.is_empty() {
+            self.remote_peers_group.set_visible(false);
+            return;
+        }
+        self.remote_peers_group.set_visible(true);
+        for peer in peers {
+            let transport = match peer.transport {
+                PeerTransport::Ssh => "ssh",
+                PeerTransport::Tls => "tls",
+            };
+            let subtitle = if peer.target.trim().is_empty() {
+                transport.to_owned()
+            } else {
+                format!("{transport} · {}", peer.target)
+            };
+            let row = adw::ActionRow::builder()
+                .title(&peer.peer_id)
+                .subtitle(&subtitle)
+                .build();
+            let status_box = ui::hbox(6, &["peer-status-badge"]);
+            status_box.set_valign(gtk4::Align::Center);
+            let dot = ui::hbox(
+                0,
+                &[
+                    "peer-status-dot",
+                    if peer.online { "online" } else { "offline" },
+                ],
+            );
+            dot.set_valign(gtk4::Align::Center);
+            let status_text = if peer.online {
+                text(Key::PeerStatusOnline)
+            } else {
+                text(Key::PeerStatusOffline)
+            };
+            let status_label = ui::label(Some(status_text), &["dim-label"], 0.0);
+            status_box.append(&dot);
+            status_box.append(&status_label);
+            row.add_suffix(&status_box);
+            if !peer.online
+                && let Some(err) = peer.last_error.as_deref().filter(|s| !s.trim().is_empty())
+            {
+                row.set_tooltip_text(Some(err));
+            }
+            self.remote_peers_list.append(&row);
+        }
+    }
+
     fn rebuild_pairing_clients_list(self: &Rc<Self>) {
         ui::clear_list_box(&self.pairing_clients_list);
         let clients = self.pairing_clients.borrow().clone();
@@ -1810,7 +1865,7 @@ impl SettingsController {
     // ===== External config.toml change detection & reload =====
 
     pub(crate) fn check_external_change(self: &Rc<Self>) {
-        if self.is_remote_peer || self.config_path.as_os_str().is_empty() || self.saving.get() {
+        if self.config_path.as_os_str().is_empty() || self.saving.get() {
             return;
         }
         let expected = self.loaded_fingerprint.borrow().clone();
@@ -1855,11 +1910,7 @@ impl SettingsController {
     }
 
     pub(crate) fn reload_from_disk(self: &Rc<Self>) {
-        if self.is_remote_peer
-            || self.closed.get()
-            || self.config_path.as_os_str().is_empty()
-            || self.saving.get()
-        {
+        if self.closed.get() || self.config_path.as_os_str().is_empty() || self.saving.get() {
             return;
         }
         let generation = self.reload_generation.get().wrapping_add(1);
@@ -1887,7 +1938,10 @@ impl SettingsController {
                         fingerprint,
                         reloaded_choices: None,
                         reload_error: None,
-                        is_remote_peer: false,
+                        federation_peers: state
+                            .federation_overview()
+                            .map(|overview| overview.peers)
+                            .unwrap_or_default(),
                         paired_clients: state.list_paired_clients().unwrap_or_default(),
                     },
                     choices,
@@ -1996,6 +2050,10 @@ impl SettingsController {
             .set(profiles.first().map(|p| p.key));
         *self.profiles.borrow_mut() = profiles;
 
+        *self.remote_peers.borrow_mut() = snapshot.federation_peers;
+        *self.pairing_clients.borrow_mut() = snapshot.paired_clients;
+        self.rebuild_remote_peers_list();
+        self.rebuild_pairing_clients_list();
         self.populate_workspaces_ui();
         self.rebuild_configured_list();
         self.refresh_discovered_list();
@@ -4586,9 +4644,6 @@ pub(crate) fn save_settings_submission(
     let choices = Choices {
         profiles: validated.profiles.keys().cloned().collect(),
         engines: validated.engines.keys().cloned().collect(),
-        configured_peers: state.configured_peers(),
-        is_remote_peer: state.is_remote_peer(),
-        remote_peer_id: state.remote_peer_id(),
     };
     state
         .host()
@@ -4683,7 +4738,7 @@ impl SettingsTestHandle {
             fingerprint,
             reloaded_choices: None,
             reload_error: None,
-            is_remote_peer: false,
+            federation_peers: Vec::new(),
             paired_clients: Vec::new(),
         };
         let (controller, dialog) = present_dialog(
@@ -4733,6 +4788,18 @@ impl SettingsController {
 
     pub(crate) fn skip_auto_verify_active(&self) -> bool {
         self.skip_auto_verify.is_active()
+    }
+
+    pub(crate) fn remote_peers_group_visible(&self) -> bool {
+        self.remote_peers_group.is_visible()
+    }
+
+    pub(crate) fn remote_peers_list(&self) -> &gtk4::ListBox {
+        &self.remote_peers_list
+    }
+
+    pub(crate) fn remote_peers_snapshot(&self) -> Vec<PeerConnectionStatus> {
+        self.remote_peers.borrow().clone()
     }
 
     pub(crate) fn pairing_group_visible(&self) -> bool {
