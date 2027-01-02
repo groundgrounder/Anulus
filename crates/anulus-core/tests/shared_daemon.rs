@@ -1157,3 +1157,123 @@ fn shared_daemon_stats_report_drains_large_multichunk_response() {
     );
     handle.join().unwrap();
 }
+
+#[test]
+fn leaseless_subscription_reclaims_active_streams_on_eof_and_writes_zero_bytes_when_idle() {
+    use std::io::Read;
+
+    let fixture = DaemonFixture::new(false);
+    let (_stop, handle) = fixture.start_daemon(Duration::from_secs(10));
+
+    let ep = read_endpoint_json(&endpoint_file(&fixture));
+    let socket_path = PathBuf::from(ep["socket_path"].as_str().unwrap());
+    let token = ep["token"].as_str().unwrap().to_owned();
+
+    // Open one idle session via an attached client.
+    let controller = AnulusHost::attach_or_spawn(
+        &fixture.config_path,
+        &fixture.root,
+        fixture.load_config(),
+        fixture.options(),
+    )
+    .unwrap();
+    let session = controller
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            WORKSPACE,
+            "general",
+        ))
+        .unwrap();
+    wait_until("session ready", Duration::from_secs(5), || {
+        controller
+            .session_protocol(&session)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    let open_leaseless_sub = |sock: &Path, tok: &str, sid: &str| -> BufReader<UnixStream> {
+        let mut stream = UnixStream::connect(sock).unwrap();
+        let req = json!({
+            "token": tok,
+            "request": {
+                "op": "subscribe_session_events",
+                "session_id": sid,
+                "client_id": null
+            }
+        });
+        let mut payload = serde_json::to_vec(&req).unwrap();
+        payload.push(b'\n');
+        stream.write_all(&payload).unwrap();
+        stream.flush().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let frame: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(frame["type"], "initial", "{frame}");
+        reader
+    };
+
+    let mut sub_alive = open_leaseless_sub(&socket_path, &token, &session);
+    let sub_abrupt = open_leaseless_sub(&socket_path, &token, &session);
+    wait_until("2 active streams", Duration::from_secs(5), || {
+        query_status(&fixture.config_path, &fixture.data_dir).is_ok_and(|st| st.active_streams == 2)
+    });
+
+    // Wait several idle peer-check intervals (>250ms) and verify 0 bytes were written to sub_alive.
+    thread::sleep(Duration::from_millis(250));
+    sub_alive.get_mut().set_nonblocking(true).unwrap();
+    let mut probe = [0u8; 16];
+    let err = sub_alive.read(&mut probe).unwrap_err();
+    assert_eq!(
+        err.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "server must write 0 bytes to an idle live subscription"
+    );
+
+    // Abruptly close sub_abrupt socket without Lease or Unsubscribe RPC.
+    drop(sub_abrupt);
+    let reclaim_start = Instant::now();
+    wait_until(
+        "abruptly closed lease-less stream reclaimed",
+        Duration::from_secs(3),
+        || {
+            query_status(&fixture.config_path, &fixture.data_dir)
+                .is_ok_and(|st| st.active_streams == 1)
+        },
+    );
+    assert!(
+        reclaim_start.elapsed() < Duration::from_secs(2),
+        "abruptly closed lease-less subscription must be reclaimed promptly"
+    );
+
+    // Verify sub_alive STILL received 0 bytes while idle.
+    let err2 = sub_alive.read(&mut probe).unwrap_err();
+    assert_eq!(
+        err2.kind(),
+        std::io::ErrorKind::WouldBlock,
+        "server must still write 0 bytes to live idle subscription"
+    );
+
+    // Abruptly close the last lease-less subscription and confirm active_streams drops to 0.
+    drop(sub_alive);
+    wait_until(
+        "all lease-less streams reclaimed",
+        Duration::from_secs(3),
+        || {
+            query_status(&fixture.config_path, &fixture.data_dir)
+                .is_ok_and(|st| st.active_streams == 0)
+        },
+    );
+
+    controller.kill_session(&session).unwrap();
+    controller.request_session_shutdown();
+    drop(controller);
+    assert!(
+        stop_daemon(
+            &fixture.config_path,
+            &fixture.data_dir,
+            Duration::from_secs(5)
+        )
+        .unwrap()
+    );
+    handle.join().unwrap();
+}

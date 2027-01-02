@@ -55,6 +55,8 @@ pub struct DaemonStatus {
     pub active_sessions: usize,
     pub running_work: bool,
     pub connected_clients: usize,
+    #[serde(default)]
+    pub active_streams: usize,
     pub socket_path: Option<PathBuf>,
     pub config_path: PathBuf,
     pub data_dir: PathBuf,

@@ -69,11 +69,72 @@ impl SpawnedDaemon {
     }
 }
 
+/// Callback that explicitly closes a single session event subscription stream.
+pub type SubscriptionCloser = Arc<dyn Fn() + Send + Sync>;
+
+/// Handle for a live session event subscription that supports explicit single-stream closure
+/// (shutting down the underlying socket and waking/stopping any background reader thread).
+pub struct SessionEventSubscription {
+    pub initial: Vec<HostSessionEvent>,
+    pub receiver: mpsc::Receiver<HostSessionEvent>,
+    closer: Option<SubscriptionCloser>,
+}
+
+impl SessionEventSubscription {
+    pub(crate) fn new(
+        initial: Vec<HostSessionEvent>,
+        receiver: mpsc::Receiver<HostSessionEvent>,
+        closer: Option<SubscriptionCloser>,
+    ) -> Self {
+        Self {
+            initial,
+            receiver,
+            closer,
+        }
+    }
+
+    /// Explicitly close this subscription stream, shutting down any underlying transport
+    /// connection so the reader thread terminates immediately.
+    pub fn close(&self) {
+        if let Some(closer) = &self.closer {
+            closer();
+        }
+    }
+
+    pub fn into_parts(
+        self,
+    ) -> (
+        Vec<HostSessionEvent>,
+        mpsc::Receiver<HostSessionEvent>,
+        Option<SubscriptionCloser>,
+    ) {
+        (self.initial, self.receiver, self.closer)
+    }
+}
+
 struct ActiveSubscription {
     sub_id: u64,
-    canceler: StreamCanceler,
+    canceler: Arc<StreamCanceler>,
     closed: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
+}
+
+struct SubscriptionRegistry {
+    detached: bool,
+    next_inflight_id: u64,
+    inflight: BTreeMap<u64, Arc<StreamCanceler>>,
+    active: BTreeMap<u64, ActiveSubscription>,
+}
+
+impl SubscriptionRegistry {
+    fn new() -> Self {
+        Self {
+            detached: false,
+            next_inflight_id: 1,
+            inflight: BTreeMap::new(),
+            active: BTreeMap::new(),
+        }
+    }
 }
 
 struct ActiveLease {
@@ -104,7 +165,9 @@ pub struct DaemonClient {
     next_rpc_call_id: std::sync::atomic::AtomicU64,
     capabilities: Mutex<Option<BTreeSet<String>>>,
     lease: Mutex<Option<ActiveLease>>,
-    subscriptions: Arc<Mutex<Vec<ActiveSubscription>>>,
+    subscriptions: Arc<Mutex<SubscriptionRegistry>>,
+    #[cfg(test)]
+    subscribe_handshake_hook: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     pub(super) auto_stop_on_close: AtomicBool,
     detached: AtomicBool,
     cached_bus_address: Mutex<String>,
@@ -321,7 +384,9 @@ impl DaemonClient {
             next_rpc_call_id: std::sync::atomic::AtomicU64::new(1),
             capabilities: Mutex::new(None),
             lease: Mutex::new(Some(lease)),
-            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            subscriptions: Arc::new(Mutex::new(SubscriptionRegistry::new())),
+            #[cfg(test)]
+            subscribe_handshake_hook: Mutex::new(None),
             auto_stop_on_close: AtomicBool::new(auto_stop_on_close),
             detached: AtomicBool::new(false),
             cached_bus_address: Mutex::new(String::new()),
@@ -391,7 +456,9 @@ impl DaemonClient {
             next_rpc_call_id: std::sync::atomic::AtomicU64::new(1),
             capabilities: Mutex::new(None),
             lease: Mutex::new(None),
-            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            subscriptions: Arc::new(Mutex::new(SubscriptionRegistry::new())),
+            #[cfg(test)]
+            subscribe_handshake_hook: Mutex::new(None),
             auto_stop_on_close: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             cached_bus_address: Mutex::new(String::new()),
@@ -474,7 +541,9 @@ impl DaemonClient {
             next_rpc_call_id: std::sync::atomic::AtomicU64::new(1),
             capabilities: Mutex::new(None),
             lease: Mutex::new(lease),
-            subscriptions: Arc::new(Mutex::new(Vec::new())),
+            subscriptions: Arc::new(Mutex::new(SubscriptionRegistry::new())),
+            #[cfg(test)]
+            subscribe_handshake_hook: Mutex::new(None),
             auto_stop_on_close: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             cached_bus_address: Mutex::new(String::new()),
@@ -547,10 +616,18 @@ impl DaemonClient {
         for canceler in inflight {
             canceler.cancel();
         }
-        let subs: Vec<ActiveSubscription> = {
+        let (inflight_subs, subs): (Vec<Arc<StreamCanceler>>, Vec<ActiveSubscription>) = {
             let mut guard = self.subscriptions.lock().unwrap();
-            std::mem::take(&mut *guard)
+            guard.detached = true;
+            (
+                std::mem::take(&mut guard.inflight).into_values().collect(),
+                std::mem::take(&mut guard.active).into_values().collect(),
+            )
         };
+        for canceler in inflight_subs {
+            canceler.cancel();
+        }
+        let current_tid = thread::current().id();
         for mut sub in subs {
             sub.closed.store(true, Ordering::Release);
             sub.canceler.cancel();
@@ -559,7 +636,9 @@ impl DaemonClient {
                 RpcRequest::Unsubscribe { sub_id: sub.sub_id },
                 Duration::from_secs(2),
             );
-            if let Some(reader) = sub.reader.take() {
+            if let Some(reader) = sub.reader.take()
+                && reader.thread().id() != current_tid
+            {
                 let _ = reader.join();
             }
         }
@@ -1000,88 +1079,183 @@ impl DaemonClient {
         session_id: &str,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Option<(Vec<HostSessionEvent>, mpsc::Receiver<HostSessionEvent>)> {
-        if self.detached.load(Ordering::Acquire) {
-            return None;
-        }
-        let (mut stream, canceler) = self.transport.connect().ok()?;
-        let envelope = AuthEnvelope {
-            token: self.transport.token().to_owned(),
-            request: RpcRequest::SubscribeSessionEvents {
-                session_id: session_id.to_owned(),
-                client_id: Some(self.client_id.clone()),
-            },
-        };
-        write_frame(&mut stream, &envelope, MAX_RPC_FRAME_BYTES, RPC_TIMEOUT).ok()?;
-        let mut reader = BufReader::new(stream);
-        let first = read_frame_buffered::<SubscribeFrame>(
-            &mut reader,
-            MAX_STREAM_FRAME_BYTES,
-            Some(RPC_TIMEOUT),
-        )
-        .ok()??;
-        let (sub_id, initial) = match first {
-            SubscribeFrame::Initial { sub_id, events } => (sub_id, events),
-            SubscribeFrame::NotFound | SubscribeFrame::Unauthorized | SubscribeFrame::Ended => {
+        let sub = self.subscribe_session_events_handle(session_id, wake)?;
+        Some((sub.initial, sub.receiver))
+    }
+
+    pub fn subscribe_session_events_handle(
+        &self,
+        session_id: &str,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Option<SessionEventSubscription> {
+        {
+            let guard = self.subscriptions.lock().unwrap();
+            if guard.detached || self.detached.load(Ordering::Acquire) {
                 return None;
             }
-            SubscribeFrame::Event { .. } => return None,
+        }
+        let (mut stream, canceler) = self.transport.connect().ok()?;
+        let canceler = Arc::new(canceler);
+        let inflight_id = {
+            let mut guard = self.subscriptions.lock().unwrap();
+            if guard.detached || self.detached.load(Ordering::Acquire) {
+                drop(guard);
+                canceler.cancel();
+                return None;
+            }
+            let id = guard.next_inflight_id;
+            guard.next_inflight_id = guard.next_inflight_id.saturating_add(1);
+            guard.inflight.insert(id, canceler.clone());
+            id
         };
+        let handshake = (|| -> Option<(BufReader<DaemonStream>, u64, Vec<HostSessionEvent>)> {
+            let envelope = AuthEnvelope {
+                token: self.transport.token().to_owned(),
+                request: RpcRequest::SubscribeSessionEvents {
+                    session_id: session_id.to_owned(),
+                    client_id: Some(self.client_id.clone()),
+                },
+            };
+            write_frame(&mut stream, &envelope, MAX_RPC_FRAME_BYTES, RPC_TIMEOUT).ok()?;
+            let mut reader = BufReader::new(stream);
+            let first = read_frame_buffered::<SubscribeFrame>(
+                &mut reader,
+                MAX_STREAM_FRAME_BYTES,
+                Some(RPC_TIMEOUT),
+            )
+            .ok()??;
+            match first {
+                SubscribeFrame::Initial { sub_id, events } => Some((reader, sub_id, events)),
+                SubscribeFrame::NotFound
+                | SubscribeFrame::Unauthorized
+                | SubscribeFrame::Ended
+                | SubscribeFrame::Event { .. } => None,
+            }
+        })();
+        let Some((mut reader, sub_id, initial)) = handshake else {
+            self.subscriptions
+                .lock()
+                .unwrap()
+                .inflight
+                .remove(&inflight_id);
+            canceler.cancel();
+            return None;
+        };
+        #[cfg(test)]
+        if let Some(hook) = self.subscribe_handshake_hook.lock().unwrap().clone() {
+            hook();
+        }
         let closed = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let thread_closed = closed.clone();
         let transport = self.transport.clone();
         let registry = self.subscriptions.clone();
-        let reader_handle = thread::Builder::new()
-            .name("anulus-daemon-sub".into())
-            .spawn(move || {
-                let mut should_unsubscribe = false;
-                while !thread_closed.load(Ordering::Acquire) {
-                    match read_frame_buffered::<SubscribeFrame>(
-                        &mut reader,
-                        MAX_STREAM_FRAME_BYTES,
-                        None,
-                    ) {
-                        Ok(Some(SubscribeFrame::Event { event })) => {
-                            if tx.send(event).is_err() {
-                                should_unsubscribe = true;
-                                break;
+        {
+            let mut guard = self.subscriptions.lock().unwrap();
+            guard.inflight.remove(&inflight_id);
+            if guard.detached || self.detached.load(Ordering::Acquire) {
+                drop(guard);
+                canceler.cancel();
+                drop(reader);
+                let _ = rpc_call_transport(
+                    &self.transport,
+                    RpcRequest::Unsubscribe { sub_id },
+                    Duration::from_millis(500),
+                );
+                return None;
+            }
+            guard
+                .active
+                .retain(|_, entry| entry.reader.as_ref().is_none_or(|h| !h.is_finished()));
+            let Ok(reader_handle) = thread::Builder::new()
+                .name("anulus-daemon-sub".into())
+                .spawn(move || {
+                    let mut should_unsubscribe = false;
+                    while !thread_closed.load(Ordering::Acquire) {
+                        match read_frame_buffered::<SubscribeFrame>(
+                            &mut reader,
+                            MAX_STREAM_FRAME_BYTES,
+                            None,
+                        ) {
+                            Ok(Some(SubscribeFrame::Event { event })) => {
+                                if tx.send(event).is_err() {
+                                    should_unsubscribe = true;
+                                    break;
+                                }
+                                if let Some(wake) = &wake {
+                                    wake();
+                                }
                             }
-                            if let Some(wake) = &wake {
-                                wake();
-                            }
+                            Ok(Some(SubscribeFrame::Ended)) | Ok(None) | Err(_) => break,
+                            Ok(Some(
+                                SubscribeFrame::Initial { .. }
+                                | SubscribeFrame::NotFound
+                                | SubscribeFrame::Unauthorized,
+                            )) => break,
                         }
-                        Ok(Some(SubscribeFrame::Ended)) | Ok(None) | Err(_) => break,
-                        Ok(Some(
-                            SubscribeFrame::Initial { .. }
-                            | SubscribeFrame::NotFound
-                            | SubscribeFrame::Unauthorized,
-                        )) => break,
                     }
-                }
-                drop(tx);
-                if let Some(wake) = &wake {
-                    wake();
-                }
-                if should_unsubscribe && !thread_closed.load(Ordering::Acquire) {
+                    drop(tx);
+                    if let Some(wake) = &wake {
+                        wake();
+                    }
+                    if should_unsubscribe && !thread_closed.load(Ordering::Acquire) {
+                        let _ = rpc_call_transport(
+                            &transport,
+                            RpcRequest::Unsubscribe { sub_id },
+                            Duration::from_secs(2),
+                        );
+                    }
+                    registry.lock().unwrap().active.remove(&sub_id);
+                })
+            else {
+                drop(guard);
+                canceler.cancel();
+                let _ = rpc_call_transport(
+                    &self.transport,
+                    RpcRequest::Unsubscribe { sub_id },
+                    Duration::from_millis(500),
+                );
+                return None;
+            };
+            guard.active.insert(
+                sub_id,
+                ActiveSubscription {
+                    sub_id,
+                    canceler: canceler.clone(),
+                    closed: closed.clone(),
+                    reader: Some(reader_handle),
+                },
+            );
+        }
+        let close_registry = self.subscriptions.clone();
+        let close_transport = self.transport.clone();
+        let closer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (removed, already_detached) = {
+                let mut guard = close_registry.lock().unwrap();
+                (guard.active.remove(&sub_id), guard.detached)
+            };
+            if let Some(mut sub) = removed {
+                sub.closed.store(true, Ordering::Release);
+                sub.canceler.cancel();
+                if !already_detached {
                     let _ = rpc_call_transport(
-                        &transport,
-                        RpcRequest::Unsubscribe { sub_id },
+                        &close_transport,
+                        RpcRequest::Unsubscribe { sub_id: sub.sub_id },
                         Duration::from_secs(2),
                     );
                 }
-                let mut guard = registry.lock().unwrap();
-                guard.retain(|entry| entry.sub_id != sub_id);
-            })
-            .ok()?;
-        let mut guard = self.subscriptions.lock().unwrap();
-        guard.retain(|entry| entry.reader.as_ref().is_none_or(|h| !h.is_finished()));
-        guard.push(ActiveSubscription {
-            sub_id,
-            canceler,
-            closed,
-            reader: Some(reader_handle),
+                if let Some(reader) = sub.reader.take()
+                    && reader.thread().id() != thread::current().id()
+                {
+                    let _ = reader.join();
+                }
+            } else {
+                // Ensure the socket is shut down even if already popped from active.
+                closed.store(true, Ordering::Release);
+                canceler.cancel();
+            }
         });
-        Some((initial, rx))
+        Some(SessionEventSubscription::new(initial, rx, Some(closer)))
     }
 
     pub fn dismiss_exited_session(&self, session_id: &str) -> Result<(), HostError> {
@@ -1228,4 +1402,157 @@ pub(super) fn unexpected(expected: &str, actual: RpcResponse) -> HostError {
         "unexpected daemon response: expected {expected}, got {:?}",
         std::mem::discriminant(&actual)
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::daemon::{
+        protocol::{PROTOCOL_VERSION, RpcResponse, SubscribeFrame},
+        wire_types::HostHello,
+    };
+    use std::{
+        io::Read,
+        os::unix::net::UnixListener,
+        sync::{Barrier, atomic::AtomicBool},
+    };
+
+    #[test]
+    fn subscribe_handshake_and_detach_race_leaves_no_orphan_reader_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("mock.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let stop_server = Arc::new(AtomicBool::new(false));
+        let sub_socket_closed = Arc::new(AtomicBool::new(false));
+        let server_stop = stop_server.clone();
+        let server_closed = sub_socket_closed.clone();
+
+        let server = thread::spawn(move || {
+            let mut conns = Vec::new();
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !server_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let closed_flag = server_closed.clone();
+                        conns.push(thread::spawn(move || {
+                            let mut reader = BufReader::new(DaemonStream::Unix(stream));
+                            while let Ok(Some(env)) = read_frame_buffered::<AuthEnvelope>(
+                                &mut reader,
+                                MAX_RPC_FRAME_BYTES,
+                                Some(Duration::from_secs(2)),
+                            ) {
+                                match env.request {
+                                    RpcRequest::Hello => {
+                                        let _ = write_frame(
+                                            reader.get_mut(),
+                                            &RpcResponse::Hello {
+                                                value: HostHello {
+                                                    protocol_version: PROTOCOL_VERSION,
+                                                    app_version: "0.5.2".into(),
+                                                    host_id: "mock".into(),
+                                                    os: std::env::consts::OS.into(),
+                                                    arch: std::env::consts::ARCH.into(),
+                                                    capabilities: Vec::new(),
+                                                    workspaces: Vec::new(),
+                                                    repos: Vec::new(),
+                                                },
+                                            },
+                                            MAX_RPC_FRAME_BYTES,
+                                            RPC_TIMEOUT,
+                                        );
+                                    }
+                                    RpcRequest::SubscribeSessionEvents { .. } => {
+                                        let _ = write_frame(
+                                            reader.get_mut(),
+                                            &SubscribeFrame::Initial {
+                                                sub_id: 7,
+                                                events: Vec::new(),
+                                            },
+                                            MAX_STREAM_FRAME_BYTES,
+                                            RPC_TIMEOUT,
+                                        );
+                                        // Wait until client closes the subscription socket.
+                                        let mut buf = [0u8; 16];
+                                        let _ = reader
+                                            .get_mut()
+                                            .set_read_timeout(Some(Duration::from_secs(3)));
+                                        let _ = reader.read(&mut buf);
+                                        closed_flag.store(true, Ordering::Release);
+                                        return;
+                                    }
+                                    RpcRequest::Unsubscribe { .. } => {
+                                        let _ = write_frame(
+                                            reader.get_mut(),
+                                            &RpcResponse::Unit,
+                                            MAX_RPC_FRAME_BYTES,
+                                            RPC_TIMEOUT,
+                                        );
+                                        return;
+                                    }
+                                    _ => return,
+                                }
+                            }
+                        }));
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            for h in conns {
+                let _ = h.join();
+            }
+        });
+
+        let transport = DaemonTransport::unix(sock_path, "test-token".into());
+        let client = DaemonClient::attach_transport(transport, dir.path().to_path_buf(), false)
+            .expect("attach mock transport");
+
+        let entered_hook = Arc::new(Barrier::new(2));
+        let release_hook = Arc::new(Barrier::new(2));
+        let hook_enter = entered_hook.clone();
+        let hook_release = release_hook.clone();
+        *client.subscribe_handshake_hook.lock().unwrap() = Some(Arc::new(move || {
+            hook_enter.wait();
+            hook_release.wait();
+        }));
+
+        let sub_client = client.clone();
+        let sub_thread =
+            thread::spawn(move || sub_client.subscribe_session_events_handle("sess_race", None));
+
+        // Wait until subscribe_session_events_handle has finished Initial handshake and is
+        // paused right before registering in SubscriptionRegistry.
+        entered_hook.wait();
+        // Concurrently detach the client!
+        client.detach();
+        // Let subscribe thread proceed into the critical section.
+        release_hook.wait();
+
+        let sub_result = sub_thread.join().unwrap();
+        assert!(
+            sub_result.is_none(),
+            "subscription completing after detach must be rejected without spawning a reader"
+        );
+        {
+            let reg = client.subscriptions.lock().unwrap();
+            assert!(reg.detached);
+            assert!(reg.inflight.is_empty());
+            assert!(reg.active.is_empty());
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !sub_socket_closed.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            sub_socket_closed.load(Ordering::Acquire),
+            "rejected post-detach subscription must immediately close its socket"
+        );
+
+        stop_server.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
 }

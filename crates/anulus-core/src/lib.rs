@@ -25,7 +25,7 @@ pub use config::{
     discover_protocol_agents, protocol_agent_presets, resolve_default_config_path,
     resolve_default_data_dir,
 };
-pub use daemon::PeerSummary;
+pub use daemon::{PeerSummary, SessionEventSubscription};
 pub use engine_catalog::{EngineCatalogEntry, EngineCatalogStore};
 pub use engines::EngineAdapter;
 pub use guardrails::{BriefVersion, ErrorCode, GuardrailError, WorkspaceLockTable};

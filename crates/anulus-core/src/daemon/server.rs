@@ -42,6 +42,7 @@ use subtle::ConstantTimeEq;
 const MAX_CONNECTIONS: usize = 128;
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const PERSISTENT_RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const SUBSCRIPTION_PEER_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Options required to run the single-instance shared host daemon.
 pub struct DaemonServeOptions {
@@ -314,6 +315,7 @@ impl SharedDaemon {
             active_sessions: self.host.active_session_count(),
             running_work: self.host.has_running_work(),
             connected_clients: inner.active_leases.len(),
+            active_streams: inner.subscriptions.len(),
             socket_path: Some(self.socket_path.clone()),
             config_path: self.config_path.clone(),
             data_dir: self.data_dir.clone(),
@@ -1099,17 +1101,42 @@ fn handle_subscription(
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        let mut guard = control.state.lock().unwrap();
-        while !guard.0 && !guard.1 {
-            guard = control.cv.wait(guard).unwrap();
-        }
-        let closed = guard.1;
-        guard.0 = false;
-        drop(guard);
-        if closed {
+        let mut peer_closed = false;
+        let closed = {
+            let mut guard = control.state.lock().unwrap();
+            loop {
+                if guard.0 || guard.1 {
+                    let closed = guard.1;
+                    guard.0 = false;
+                    break closed;
+                }
+                let (next, wait_res) = control
+                    .cv
+                    .wait_timeout(guard, SUBSCRIPTION_PEER_CHECK_INTERVAL)
+                    .unwrap();
+                guard = next;
+                if guard.0 || guard.1 {
+                    let closed = guard.1;
+                    guard.0 = false;
+                    break closed;
+                }
+                if wait_res.timed_out() {
+                    drop(guard);
+                    if stream.is_peer_closed_nonblocking() {
+                        peer_closed = true;
+                        break true;
+                    }
+                    guard = control.state.lock().unwrap();
+                }
+            }
+        };
+        if closed || peer_closed {
             break;
         }
     }
-    shared.inner.lock().unwrap().subscriptions.remove(&sub_id);
+    {
+        shared.inner.lock().unwrap().subscriptions.remove(&sub_id);
+        shared.cv.notify_all();
+    }
     let _ = stream.shutdown(Shutdown::Both);
 }

@@ -17,7 +17,7 @@ pub use crate::orchestrator::{
     FederationOverview, PeerConnectionStatus, format_peer_session_id, parse_peer_session_id,
 };
 pub use bridge::{BridgeOptions, bridge_stdio};
-pub use client::DaemonClient;
+pub use client::{DaemonClient, SessionEventSubscription};
 pub use clients::{
     PairedClientInfo, PairingBundle, list_paired_clients, pair_client, revoke_paired_client,
 };
@@ -343,6 +343,7 @@ fn stopped_status(config_path: &Path, data_dir: &Path) -> DaemonStatus {
         active_sessions: 0,
         running_work: false,
         connected_clients: 0,
+        active_streams: 0,
         socket_path: None,
         config_path: canonicalize_key_path(config_path)
             .unwrap_or_else(|_| config_path.to_path_buf()),

@@ -497,6 +497,84 @@ impl DaemonStream {
             stdio.close_stdin();
         }
     }
+
+    /// Non-blockingly probe whether the remote peer has closed/reset the connection without
+    /// writing any bytes to the stream. Restores blocking mode before returning.
+    pub(crate) fn is_peer_closed_nonblocking(&mut self) -> bool {
+        const MAX_PROBE_READS: usize = 16;
+        match self {
+            Self::Unix(stream) => {
+                if stream.set_nonblocking(true).is_err() {
+                    return true;
+                }
+                let mut closed = false;
+                let mut buf = [0u8; 64];
+                for _ in 0..MAX_PROBE_READS {
+                    match stream.read(&mut buf) {
+                        Ok(0) => {
+                            closed = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            closed = true;
+                            break;
+                        }
+                    }
+                }
+                let _ = stream.set_nonblocking(false);
+                closed
+            }
+            Self::TlsServer(stream) => probe_tls_peer_closed(&mut stream.conn, &mut stream.sock),
+            Self::TlsClient(stream) => probe_tls_peer_closed(&mut stream.conn, &mut stream.sock),
+            Self::Stdio(_) => false,
+        }
+    }
+}
+
+fn probe_tls_peer_closed<C>(conn: &mut rustls::ConnectionCommon<C>, sock: &mut TcpStream) -> bool
+where
+    C: rustls::SideData,
+{
+    const MAX_PROBE_READS: usize = 16;
+    if sock.set_nonblocking(true).is_err() {
+        return true;
+    }
+    let mut closed = false;
+    let mut discard = [0u8; 256];
+    for _ in 0..MAX_PROBE_READS {
+        match conn.read_tls(sock) {
+            Ok(0) => {
+                closed = true;
+                break;
+            }
+            Ok(_) => match conn.process_new_packets() {
+                Ok(io_state) => {
+                    if io_state.peer_has_closed() {
+                        closed = true;
+                        break;
+                    }
+                    if io_state.plaintext_bytes_to_read() > 0 {
+                        let _ = conn.reader().read(&mut discard);
+                    }
+                }
+                Err(_) => {
+                    closed = true;
+                    break;
+                }
+            },
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                closed = true;
+                break;
+            }
+        }
+    }
+    let _ = sock.set_nonblocking(false);
+    closed
 }
 
 pub(crate) struct StdioDeadlineGuard {
