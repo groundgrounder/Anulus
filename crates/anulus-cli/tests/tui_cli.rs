@@ -1728,3 +1728,138 @@ on_ui_close = "auto_stop"
         .output();
     let _ = daemon.wait();
 }
+
+#[test]
+fn pty_disconnect_sighup_eof_burst_and_editor_hangup_exit_zero() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = CliFixture::new();
+    let sample_file = fixture.home_dir.join("root/sample.txt");
+    fs::write(&sample_file, "HANGUP_TEST_FILE\n").unwrap();
+
+    // 1. Repeated PTY EOF (SIGHUP ignored) and real SIGHUP-on-master-close both exit 0 cleanly
+    //    even while background HostSync is delivering initial HostWake frames.
+    let disconnect_script = r#"
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+bin_path, cfg_path, home_dir, data_dir, mode = sys.argv[1:]
+iters = 5 if mode == "eof_burst" else 3
+for i in range(iters):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x24\x00\x78\x00\x00\x00\x00\x00")
+    env = os.environ.copy()
+    env["HOME"] = home_dir
+    env["ANULUS_DATA_DIR"] = data_dir
+    env["TERM"] = "xterm-256color"
+    def child_setup():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        if mode == "eof_burst":
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        else:
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+    proc = subprocess.Popen(
+        [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+        stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+    )
+    os.close(slave)
+    buf = bytearray()
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            buf.extend(os.read(master, 4096))
+            if b"\x1b[?2026l" in buf:
+                break
+    assert b"\x1b[?2026l" in buf, f"{mode}[{i}]: initial frame missing"
+    t0 = time.monotonic()
+    os.close(master)
+    rc = proc.wait(timeout=1.5)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 1.5, f"{mode}[{i}]: exit took {elapsed:.3f}s"
+    assert rc == 0, f"{mode}[{i}]: expected rc=0, got rc={rc}"
+"#;
+    for mode in ["eof_burst", "sighup_close"] {
+        let out = run_py_pty(
+            disconnect_script,
+            &[
+                BIN,
+                fixture.config_path.to_str().unwrap(),
+                fixture.home_dir.to_str().unwrap(),
+                fixture.data_dir.to_str().unwrap(),
+                mode,
+            ],
+        );
+        assert!(
+            out.status.success(),
+            "mode={mode} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // 2. PTY master closes while external editor is active -> editor exits -> parent resumes
+    //    onto closed PTY and terminates cleanly with rc=0 instead of panicking on EIO.
+    let hangup_editor = fixture.home_dir.join("hangup_editor.sh");
+    fs::write(
+        &hangup_editor,
+        "#!/bin/sh\ntrap 'exit 0' HUP\nprintf 'EDITOR_HANGUP_READY\\n'\nsleep 2\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&hangup_editor, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let editor_hangup_script = r#"
+import fcntl, os, pty, select, signal, subprocess, sys, termios, time
+bin_path, cfg_path, home_dir, data_dir, editor_path = sys.argv[1:]
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, b"\x2a\x00\x9c\x00\x00\x00\x00\x00")
+env = os.environ.copy()
+env["HOME"] = home_dir
+env["ANULUS_DATA_DIR"] = data_dir
+env["TERM"] = "xterm-256color"
+env["VISUAL"] = editor_path
+env.pop("EDITOR", None)
+def child_setup():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+proc = subprocess.Popen(
+    [bin_path, "tui", cfg_path, "--standalone", "--proto", "ascii"],
+    stdin=slave, stdout=slave, stderr=slave, env=env, preexec_fn=child_setup, close_fds=True
+)
+os.close(slave)
+buf = bytearray()
+def wait_for(needle, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if needle in buf:
+            return True
+        r, _, _ = select.select([master], [], [], 0.05)
+        if r:
+            buf.extend(os.read(master, 4096))
+    return needle in buf
+assert wait_for(b"\x1b[?2026l"), "no initial frame"
+os.write(master, b"\x10sample.txt\r")
+assert wait_for(b"HANGUP_TEST_FILE"), "file preview missing"
+os.write(master, b"\x07")
+assert wait_for(b"EDITOR_HANGUP_READY"), "editor did not start"
+os.close(master)
+rc = proc.wait(timeout=4.0)
+assert rc == 0, f"editor hangup exit rc={rc}"
+"#;
+    let out = run_py_pty(
+        editor_hangup_script,
+        &[
+            BIN,
+            fixture.config_path.to_str().unwrap(),
+            fixture.home_dir.to_str().unwrap(),
+            fixture.data_dir.to_str().unwrap(),
+            hangup_editor.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "editor hangup test failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

@@ -2054,3 +2054,33 @@ general = [{{ engine = "mock" }}]
     let _ = stop_daemon(&r_cfg_path, &r_data, Duration::from_secs(5));
     let _ = daemon_b.join();
 }
+
+#[test]
+fn host_sync_cooperative_shutdown_stops_worker_and_is_idempotent() {
+    let fix = build_local_fixture("general", "tui-sync-shutdown", false);
+    let (wake_tx, wake_rx) = mpsc::channel::<()>();
+    let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = wake_tx.send(());
+    });
+    let mut sync = HostSync::new(fix.host.clone(), Some(wake_cb));
+    assert!(sync.is_async());
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        Some("alpha".into()),
+        None,
+    );
+
+    // Queue initial Poll + RefreshHistory, then immediately tear down with wake receiver dropped.
+    sync.bootstrap(&mut state);
+    drop(wake_rx);
+    sync.request_shutdown();
+    assert!(!sync.poll(&mut state));
+    sync.refresh_history(&mut state);
+    sync.shutdown();
+    // Repeated shutdown and subsequent Drop must remain safe no-ops.
+    sync.shutdown();
+    drop(sync);
+}
