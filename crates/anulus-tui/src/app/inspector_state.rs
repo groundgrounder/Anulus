@@ -145,10 +145,10 @@ impl InspectorState {
             return;
         }
         let was_remote = self.remote_session_id.take().is_some();
-        if !was_remote
-            && self.root.as_ref() == Some(&root)
-            && (!self.tree_rows.is_empty() || self.dir_error)
-        {
+        if !was_remote && self.root.as_ref() == Some(&root) {
+            if self.tree_rows.is_empty() && !self.dir_error {
+                self.rebuild_tree();
+            }
             return;
         }
         self.root = Some(root);

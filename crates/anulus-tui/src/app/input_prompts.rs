@@ -269,9 +269,25 @@ pub(crate) fn apply_picker_choice(sync: &mut HostSync, state: &mut AppState, ind
                             .remote_only_peer(ws_role, &ws_id)
                             .map(str::to_owned)
                     {
-                        actions::create_session_on_peer(sync, state, &peer_id, ws_id);
+                        if !actions::create_session_on_peer(sync, state, &peer_id, ws_id) {
+                            state.picker = Some(PickerState::NewSession {
+                                step,
+                                selected: index,
+                                workspace,
+                                workspaces,
+                                engines,
+                            });
+                        }
                     } else if engines.len() == 1 {
-                        actions::create_session(sync, state, ws_id, engines[0].clone());
+                        if !actions::create_session(sync, state, ws_id, engines[0].clone()) {
+                            state.picker = Some(PickerState::NewSession {
+                                step,
+                                selected: index,
+                                workspace,
+                                workspaces,
+                                engines,
+                            });
+                        }
                     } else if engines.is_empty() {
                         state.set_toast(text(state.lang, Key::NewSessionNoTools), false);
                     } else {
@@ -288,9 +304,17 @@ pub(crate) fn apply_picker_choice(sync: &mut HostSync, state: &mut AppState, ind
             NewSessionStep::Tool => {
                 if engines.is_empty() {
                     state.set_toast(text(state.lang, Key::NewSessionNoTools), false);
-                } else if let (Some(ws_id), Some(engine)) = (workspace, engines.get(index).cloned())
+                } else if let (Some(ws_id), Some(engine)) =
+                    (workspace.clone(), engines.get(index).cloned())
+                    && !actions::create_session(sync, state, ws_id, engine)
                 {
-                    actions::create_session(sync, state, ws_id, engine);
+                    state.picker = Some(PickerState::NewSession {
+                        step,
+                        selected: index,
+                        workspace,
+                        workspaces,
+                        engines,
+                    });
                 }
             }
         },

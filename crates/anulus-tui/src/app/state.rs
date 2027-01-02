@@ -189,6 +189,10 @@ pub enum DirtyConfirmKind {
     OpenEditor,
     SwitchSession(String),
     SwitchWorkspace(String),
+    CreateSession {
+        workspace_id: String,
+        peer_id: Option<String>,
+    },
     RevokeClient(String),
 }
 
@@ -251,6 +255,7 @@ pub struct AppState {
     pub last_session_parent: Option<String>,
     pub last_session_workspace: Option<String>,
     pub initial_session_hint: Option<String>,
+    pub pending_confirmed_session: Option<String>,
     pub pending_editor: Option<PendingEditorLaunch>,
     pub pending_clipboard: Option<String>,
     pub probe_tx: Option<mpsc::Sender<ProbeOutcomeMessage>>,
@@ -339,6 +344,7 @@ impl AppState {
             last_session_parent: None,
             last_session_workspace: None,
             initial_session_hint: session_hint,
+            pending_confirmed_session: None,
             pending_editor: None,
             pending_clipboard: None,
             probe_tx: None,
@@ -520,83 +526,14 @@ impl AppState {
         true
     }
 
-    fn would_change_inspector_for_session(&self, session_id: &str) -> bool {
-        let Some(session) = self
-            .overview
-            .sessions
-            .iter()
-            .find(|s| s.session_id == session_id)
-        else {
-            return false;
-        };
-        if self.is_remote_peer || self.session_peer_id(session_id).is_some() {
-            self.inspector.remote_session_id.as_deref() != Some(session_id)
-        } else {
-            self.inspector.remote_session_id.is_some()
-                || self.inspector.root.as_ref() != Some(&session.cwd)
+    pub(super) fn select_session_inner(
+        &mut self,
+        session_id: String,
+        allow_inspector_replace: bool,
+    ) {
+        if allow_inspector_replace {
+            self.pending_confirmed_session = None;
         }
-    }
-
-    fn would_change_inspector_for_workspace(&self, workspace_id: &str) -> bool {
-        if self.is_remote_peer {
-            return false;
-        }
-        let Some(ws) = self
-            .overview
-            .workspaces
-            .iter()
-            .find(|w| w.id == workspace_id)
-        else {
-            return false;
-        };
-        if self.federation.remote_only_peer(ws.role, &ws.id).is_some() {
-            self.inspector.remote_session_id.is_some() || self.inspector.root.is_some()
-        } else {
-            self.inspector.remote_session_id.is_some()
-                || self.inspector.root.as_ref() != Some(&ws.path)
-        }
-    }
-
-    /// Guarded user-initiated session switch that confirms before discarding dirty inspector edits.
-    pub fn select_session_guarded(&mut self, session_id: String) -> bool {
-        if self.inspector.editor_dirty()
-            && self.would_change_inspector_for_session(&session_id)
-            && !self.consume_dirty_confirm(&DirtyConfirmKind::SwitchSession(session_id.clone()))
-        {
-            self.arm_dirty_confirm(DirtyConfirmKind::SwitchSession(session_id));
-            self.set_toast(
-                crate::i18n::text(self.lang, Key::StatusUnsavedSwitchConfirm),
-                false,
-            );
-            return false;
-        }
-        self.select_session(session_id);
-        true
-    }
-
-    /// Guarded user-initiated workspace switch that confirms before discarding dirty inspector edits.
-    pub fn select_workspace_guarded(&mut self, workspace_id: String) -> bool {
-        if self.inspector.editor_dirty()
-            && self.would_change_inspector_for_workspace(&workspace_id)
-            && !self.consume_dirty_confirm(&DirtyConfirmKind::SwitchWorkspace(workspace_id.clone()))
-        {
-            self.arm_dirty_confirm(DirtyConfirmKind::SwitchWorkspace(workspace_id));
-            self.set_toast(
-                crate::i18n::text(self.lang, Key::StatusUnsavedSwitchConfirm),
-                false,
-            );
-            return false;
-        }
-        self.selected_workspace = Some(workspace_id);
-        self.refresh_inspector_root();
-        true
-    }
-
-    pub fn select_session(&mut self, session_id: String) {
-        self.select_session_inner(session_id, true);
-    }
-
-    fn select_session_inner(&mut self, session_id: String, allow_inspector_replace: bool) {
         self.history_preview = None;
         if let Some(session) = self
             .overview
@@ -702,6 +639,18 @@ impl AppState {
             if session.protocol.active_turn.is_none() {
                 entry.active_turn = None;
             }
+        }
+
+        if let Some(pending) = self.pending_confirmed_session.as_deref()
+            && self
+                .overview
+                .sessions
+                .iter()
+                .any(|s| s.session_id == pending)
+        {
+            let target = self.pending_confirmed_session.take().unwrap();
+            self.select_session_inner(target, true);
+            return;
         }
 
         if let Some(hint) = self.initial_session_hint.take()

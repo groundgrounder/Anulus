@@ -162,9 +162,15 @@ pub fn activate_quick_jump(sync: &mut HostSync, state: &mut AppState) {
             QuickJumpCommand::Detach => actions::request_quit(state),
         },
         QuickJumpTarget::Session(id) => {
-            state.select_session_guarded(id);
+            if !state.select_session_guarded(id) {
+                state.overlay = Some(OverlayState::QuickJump(qj));
+            }
         }
-        QuickJumpTarget::History(entry) => activate_history_entry(sync, state, &entry),
+        QuickJumpTarget::History(entry) => {
+            if !activate_history_entry(sync, state, &entry) {
+                state.overlay = Some(OverlayState::QuickJump(qj));
+            }
+        }
         QuickJumpTarget::File(path) => settings_actions::open_inspector_path(state, path, None),
     }
 }
@@ -281,13 +287,17 @@ fn resolve_export_dir(state: &AppState) -> PathBuf {
 }
 
 /// Activate a history entry: interactive entries resume live; dispatched child jobs open read-only preview.
+/// Returns `false` when intercepted by the dirty-buffer confirmation guard.
 pub fn activate_history_entry(
     sync: &mut HostSync,
     state: &mut AppState,
     entry: &SessionHistoryEntry,
-) {
+) -> bool {
     match entry.role {
         Role::L1 | Role::L2Interactive => {
+            if !state.confirm_history_resume(entry) {
+                return false;
+            }
             let profile = match anulus_core::parse_peer_session_id(&entry.session_id) {
                 Some((peer_id, _)) => actions::resolve_peer_profile(sync.host(), peer_id),
                 None => actions::resolve_default_profile(sync.host()),
@@ -305,13 +315,14 @@ pub fn activate_history_entry(
                     state.left_tab = LeftTab::Workspaces;
                     state.set_toast(text(state.lang, Key::StatusSessionResumed), false);
                     sync.poll(state);
-                    state.select_session(id);
+                    state.select_confirmed_session(id);
                 }
                 Err(error) => state.set_toast(
                     fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
                     false,
                 ),
             }
+            true
         }
         Role::L3 | Role::Verify | Role::L2Handoff => {
             let fallback_title = if entry.title.trim().is_empty() {
@@ -354,6 +365,7 @@ pub fn activate_history_entry(
                     false,
                 ),
             }
+            true
         }
     }
 }

@@ -273,13 +273,17 @@ pub(crate) fn dispatch_hit(sync: &mut HostSync, state: &mut AppState, action: Hi
                 state.focus = Focus::Composer;
             }
         }
-        HitAction::RetryExited(id) => actions::retry_exited_session(sync, state, id),
+        HitAction::RetryExited(id) => {
+            let _ = actions::retry_exited_session(sync, state, id);
+        }
         HitAction::DismissExited(id) => actions::dismiss_exited_session(sync, state, id),
         HitAction::ConfirmDispatch { job_id, allow } => {
             actions::confirm_dispatch(sync, state, job_id, allow);
         }
         HitAction::DismissReceipt(id) => actions::dismiss_receipt(sync, state, id),
-        HitAction::ActivateHistory(entry) => actions::activate_history_entry(sync, state, &entry),
+        HitAction::ActivateHistory(entry) => {
+            let _ = actions::activate_history_entry(sync, state, &entry);
+        }
         HitAction::CloseHistoryPreview => state.history_preview = None,
         HitAction::ToggleThought { turn, thought } => {
             if let Some(transcript) = state.active_transcript_mut() {

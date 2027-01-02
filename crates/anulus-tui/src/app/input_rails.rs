@@ -224,12 +224,14 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
                 exited: true,
                 ..
             } => {
-                actions::retry_exited_session(sync, state, session_id);
-                clamp_sidebar_selection(state);
+                if actions::retry_exited_session(sync, state, session_id) {
+                    clamp_sidebar_selection(state);
+                }
             }
             SidebarItem::History { entry } => {
-                actions::activate_history_entry(sync, state, &entry);
-                state.focus = Focus::Composer;
+                if actions::activate_history_entry(sync, state, &entry) {
+                    state.focus = Focus::Composer;
+                }
             }
         },
         KeyCode::Char('y') => {
@@ -265,8 +267,8 @@ pub(crate) fn handle_sidebar_key(sync: &mut HostSync, state: &mut AppState, key:
                 exited: true,
                 ..
             } = &items[idx]
+                && actions::retry_exited_session(sync, state, session_id.clone())
             {
-                actions::retry_exited_session(sync, state, session_id.clone());
                 clamp_sidebar_selection(state);
             }
         }

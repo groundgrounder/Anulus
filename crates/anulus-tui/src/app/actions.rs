@@ -644,12 +644,14 @@ pub(super) fn resolve_peer_profile(host: &anulus_core::AnulusHost, peer_id: &str
     resolve_default_profile(host)
 }
 
+/// Create a new local session (or delegate remote-only workspaces to the owning peer).
+/// Returns `false` when intercepted by the dirty-buffer confirmation guard.
 pub fn create_session(
     sync: &mut HostSync,
     state: &mut AppState,
     workspace_id: String,
     engine: String,
-) {
+) -> bool {
     let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
     if !state.is_remote_peer
         && let Some(peer_id) = state
@@ -657,8 +659,10 @@ pub fn create_session(
             .remote_only_peer(role, &workspace_id)
             .map(str::to_owned)
     {
-        create_session_on_peer(sync, state, &peer_id, workspace_id);
-        return;
+        return create_session_on_peer(sync, state, &peer_id, workspace_id);
+    }
+    if !state.confirm_create_session(&workspace_id, Some(role), None) {
+        return false;
     }
     let profile = resolve_default_profile(sync.host());
     let mut req = SessionRequest::new(role, workspace_id, profile);
@@ -672,29 +676,35 @@ pub fn create_session(
         Ok(session_id) => {
             state.set_toast(text(state.lang, Key::StatusSessionStarted), false);
             sync.poll(state);
-            state.select_session(session_id);
+            state.select_confirmed_session(session_id);
         }
         Err(error) => state.set_toast(
             fmt1(state.lang, Key::StatusActionFailed, &error.to_string()),
             false,
         ),
     }
+    true
 }
 
+/// Create a new session on a remote federated peer.
+/// Returns `false` when intercepted by the dirty-buffer confirmation guard.
 pub fn create_session_on_peer(
     sync: &mut HostSync,
     state: &mut AppState,
     peer_id: &str,
     workspace_id: String,
-) {
+) -> bool {
     let role = workspace_role_for(&state.overview, &workspace_id).unwrap_or(Role::L2Interactive);
+    if !state.confirm_create_session(&workspace_id, Some(role), Some(peer_id)) {
+        return false;
+    }
     let profile = resolve_peer_profile(sync.host(), peer_id);
     let req = SessionRequest::new(role, workspace_id, profile);
     match sync.host().open_session_on_peer(peer_id, req) {
         Ok(session_id) => {
             state.set_toast(text(state.lang, Key::StatusSessionStarted), false);
             sync.poll(state);
-            state.select_session(session_id);
+            state.select_confirmed_session(session_id);
             state.focus = Focus::Composer;
             state.compact_pane = CompactPane::Session;
         }
@@ -703,9 +713,12 @@ pub fn create_session_on_peer(
             false,
         ),
     }
+    true
 }
 
-pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_id: String) {
+/// Retry an exited session from the sidebar.
+/// Returns `false` when intercepted by the dirty-buffer confirmation guard.
+pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_id: String) -> bool {
     let Some(session) = state
         .overview
         .sessions
@@ -713,8 +726,11 @@ pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_i
         .find(|s| s.session_id == session_id)
         .cloned()
     else {
-        return;
+        return true;
     };
+    if !state.confirm_session_switch(&session_id) {
+        return false;
+    }
     let profile = match anulus_core::parse_peer_session_id(&session_id) {
         Some((peer_id, _)) => resolve_peer_profile(sync.host(), peer_id),
         None => resolve_default_profile(sync.host()),
@@ -730,7 +746,7 @@ pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_i
         Ok(resumed_id) => {
             state.set_toast(text(state.lang, Key::StatusSessionResumed), false);
             sync.poll(state);
-            state.select_session(resumed_id);
+            state.select_confirmed_session(resumed_id);
             state.focus = Focus::Composer;
         }
         Err(error) => state.set_toast(
@@ -738,6 +754,7 @@ pub fn retry_exited_session(sync: &mut HostSync, state: &mut AppState, session_i
             false,
         ),
     }
+    true
 }
 
 pub fn dismiss_exited_session(sync: &mut HostSync, state: &mut AppState, session_id: String) {

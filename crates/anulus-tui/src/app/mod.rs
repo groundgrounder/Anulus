@@ -3,6 +3,7 @@
 pub mod actions;
 mod actions_history;
 mod composer_state;
+mod dirty_guard;
 pub mod editor_state;
 pub mod external_editor;
 pub mod federation_state;

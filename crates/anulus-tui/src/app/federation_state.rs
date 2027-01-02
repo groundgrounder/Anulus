@@ -3,7 +3,7 @@
 use super::{
     actions,
     input_rails::{SidebarItem, selected_sidebar_item},
-    state::{AppState, CompactPane, Focus, LeftTab},
+    state::{AppState, CompactPane, LeftTab},
     sync::HostSync,
 };
 use crate::i18n::{Key, text};
@@ -178,12 +178,13 @@ pub fn handle_remote_peer_picker_key(
 
 /// Confirm the selected peer in `state.remote_peer_picker` and open the remote session.
 pub fn apply_remote_peer_choice(sync: &mut HostSync, state: &mut AppState, index: usize) {
-    let Some(picker) = state.remote_peer_picker.take() else {
+    let Some(mut picker) = state.remote_peer_picker.take() else {
         return;
     };
-    if let Some(peer_id) = picker.peers.get(index) {
-        actions::create_session_on_peer(sync, state, peer_id, picker.workspace_id);
-        state.focus = Focus::Composer;
-        state.compact_pane = CompactPane::Session;
+    if let Some(peer_id) = picker.peers.get(index).cloned()
+        && !actions::create_session_on_peer(sync, state, &peer_id, picker.workspace_id.clone())
+    {
+        picker.selected = index;
+        state.remote_peer_picker = Some(picker);
     }
 }
