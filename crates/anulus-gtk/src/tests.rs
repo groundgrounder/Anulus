@@ -2753,6 +2753,7 @@ fn xvfb_chat_composer_controls_thought_hide_busy_guard_narrow_merge_and_permissi
                 let selected_perms = selected_perms.clone();
                 move |mode| selected_perms.borrow_mut().push(mode)
             }),
+            on_toast: Rc::new(|_| {}),
         });
 
         let win = gtk4::Window::builder()
@@ -4491,6 +4492,7 @@ fn xvfb_chat_composer_large_model_popover_search_disambiguation_bounds_and_esc()
                 move |id| selected_thoughts.borrow_mut().push(id)
             }),
             on_select_permission: Rc::new(|_| {}),
+            on_toast: Rc::new(|_| {}),
         });
         let weak_composer = Rc::downgrade(&composer);
 
@@ -7610,6 +7612,7 @@ general = [{{ engine = "primary" }}]
                 move |id| picked_thoughts.borrow_mut().push(id)
             }),
             on_select_permission: Rc::new(|_| {}),
+            on_toast: Rc::new(|_| {}),
         });
         composer.set_ready(true);
         composer.set_output_filter(Some(filter.clone()));
@@ -8071,6 +8074,7 @@ general = [{ engine = "primary" }]
                 home: home.clone(),
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: window.ui_prefs.clone(),
@@ -8258,6 +8262,7 @@ general = [{ engine = "primary" }]
                 home: home.clone(),
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: window.ui_prefs.clone(),
@@ -9604,6 +9609,7 @@ code = [{{ engine = "beta" }}]
                 home: home.clone(),
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: isolated_prefs.clone(),
@@ -9646,6 +9652,7 @@ code = [{{ engine = "beta" }}]
                 home: home.clone(),
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: isolated_prefs.clone(),
@@ -9668,6 +9675,7 @@ code = [{{ engine = "beta" }}]
                 home: home.clone(),
                 job_id: Some("job-dispatched-1".into()),
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: isolated_prefs.clone(),
@@ -10186,6 +10194,7 @@ fn xvfb_sticky_bottom_error_detail_dispatched_retry_guard_and_clipboard_paste() 
                 home: dir.path().to_path_buf(),
                 job_id: Some("job-99".into()),
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: Rc::new(prefs::UiPrefsStore::in_memory()),
@@ -10902,6 +10911,7 @@ general = [{{ engine = "acp-history-mock" }}]
                 home: home.clone(),
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: reloaded_prefs.clone(),
@@ -10932,6 +10942,7 @@ general = [{{ engine = "acp-history-mock" }}]
                 home,
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: true,
                 history_preview: false,
                 ui_prefs: reloaded_prefs,
@@ -14750,6 +14761,7 @@ general = [{{ engine = "acp-serial" }}]
                 home,
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: prefs_store,
@@ -16123,6 +16135,7 @@ general = [{{ engine = "acp-qcancel" }}]
                 home,
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: Rc::new(prefs::UiPrefsStore::in_memory()),
@@ -28076,6 +28089,7 @@ fn anl_lnx_19_streaming_incremental_freeze_and_tool_truncation() {
             },
             dir.path().to_path_buf(),
             dir.path().to_path_buf(),
+            false,
             false,
             Rc::new(|_| {}),
         );

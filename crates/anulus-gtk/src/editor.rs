@@ -161,6 +161,24 @@ struct Entry {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub enum EditorContextTarget {
+    LocalRoot(PathBuf),
+    LocalFile {
+        root: Option<PathBuf>,
+        location: Location,
+    },
+    RemoteSession {
+        peer_id: String,
+        session_id: String,
+        cwd: PathBuf,
+    },
+    RemoteNoSession {
+        peer_id: Option<String>,
+    },
+    ClearLocal,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 struct RemoteSessionContext {
     peer_id: String,
     session_id: String,
@@ -727,6 +745,125 @@ impl Editor {
             || self.remote_context.borrow().is_some()
     }
 
+    pub fn has_root(&self) -> bool {
+        self.root.borrow().is_some()
+    }
+
+    /// Single right-column context switching entry point with monotonic generation invalidation
+    /// and dirty-buffer confirmation before discarding local unsaved edits.
+    pub fn switch_context(
+        self: &Rc<Self>,
+        target: EditorContextTarget,
+        then: impl FnOnce() + 'static,
+    ) {
+        match &target {
+            EditorContextTarget::LocalRoot(root) => {
+                if !self.is_remote_mode() && self.root.borrow().as_ref() == Some(root) {
+                    then();
+                    return;
+                }
+            }
+            EditorContextTarget::LocalFile {
+                root: None,
+                location,
+            } if !self.is_remote_mode() => {
+                if self.try_focus_same_local_document(location) {
+                    then();
+                    return;
+                }
+            }
+            EditorContextTarget::RemoteSession {
+                peer_id,
+                session_id,
+                cwd,
+            } => {
+                if self.remote_context.borrow().as_ref().is_some_and(|cur| {
+                    cur.peer_id == *peer_id && cur.session_id == *session_id && cur.cwd == *cwd
+                }) {
+                    then();
+                    return;
+                }
+            }
+            EditorContextTarget::RemoteNoSession { peer_id } => {
+                if self.is_remote_mode()
+                    && self.remote_context.borrow().is_none()
+                    && *self.remote_peer_id.borrow() == *peer_id
+                {
+                    then();
+                    return;
+                }
+            }
+            EditorContextTarget::ClearLocal => {
+                if !self.is_remote_mode()
+                    && self.root.borrow().is_none()
+                    && self.document.borrow().is_none()
+                {
+                    then();
+                    return;
+                }
+            }
+            EditorContextTarget::LocalFile { .. } => {}
+        }
+
+        if !self.is_remote_mode() && self.buffer.is_modified() {
+            self.confirm_discard(move |this| {
+                this.apply_context_target(target);
+                then();
+            });
+        } else {
+            self.apply_context_target(target);
+            then();
+        }
+    }
+
+    fn apply_context_target(self: &Rc<Self>, target: EditorContextTarget) {
+        match target {
+            EditorContextTarget::LocalRoot(root) => {
+                self.remote_mode.set(false);
+                *self.remote_peer_id.borrow_mut() = None;
+                self.remote_context.borrow_mut().take();
+                self.remote_rel_path.borrow_mut().take();
+                *self.root.borrow_mut() = Some(root.clone());
+                self.update_root_path_hint();
+                self.browse(root);
+            }
+            EditorContextTarget::LocalFile { root, location } => {
+                let was_remote = self.is_remote_mode();
+                self.remote_mode.set(false);
+                *self.remote_peer_id.borrow_mut() = None;
+                self.remote_context.borrow_mut().take();
+                self.remote_rel_path.borrow_mut().take();
+                self.tree_revision.set(self.tree_revision.get() + 1);
+                self.root_load_gen
+                    .set(self.root_load_gen.get().wrapping_add(1));
+                if let Some(root_dir) = root {
+                    *self.root.borrow_mut() = Some(root_dir.clone());
+                    self.update_root_path_hint();
+                    self.browse(root_dir);
+                } else if was_remote {
+                    self.show_tree();
+                    super::window::clear(&self.listing);
+                    self.listing.append(&centered_message(Key::SelectFile));
+                    self.update_root_path_hint();
+                }
+                self.load(location, None);
+            }
+            EditorContextTarget::RemoteSession {
+                peer_id,
+                session_id,
+                cwd,
+            } => {
+                self.set_remote_session(peer_id, session_id, cwd);
+            }
+            EditorContextTarget::RemoteNoSession { peer_id } => {
+                self.show_remote_no_session(peer_id);
+            }
+            EditorContextTarget::ClearLocal => {
+                self.set_remote_peer_mode(false);
+            }
+        }
+    }
+
     pub fn set_remote_peer_mode(&self, enabled: bool) {
         if !enabled && !self.is_remote_mode() {
             return;
@@ -775,24 +912,6 @@ impl Editor {
         self.update_header();
     }
 
-    pub fn enter_remote_session(
-        self: &Rc<Self>,
-        peer_id: String,
-        session_id: String,
-        cwd: PathBuf,
-        then: impl FnOnce() + 'static,
-    ) {
-        if !self.is_remote_mode() && self.buffer.is_modified() {
-            self.confirm_discard(move |this| {
-                this.set_remote_session(peer_id, session_id, cwd);
-                then();
-            });
-        } else {
-            self.set_remote_session(peer_id, session_id, cwd);
-            then();
-        }
-    }
-
     pub fn set_remote_session(self: &Rc<Self>, peer_id: String, session_id: String, cwd: PathBuf) {
         let next = RemoteSessionContext {
             peer_id: peer_id.clone(),
@@ -809,6 +928,8 @@ impl Editor {
         self.update_root_path_hint();
         self.show_tree();
         self.tree_revision.set(self.tree_revision.get() + 1);
+        self.root_load_gen
+            .set(self.root_load_gen.get().wrapping_add(1));
         self.load_remote_directory(
             next,
             ".".to_owned(),
@@ -824,6 +945,9 @@ impl Editor {
         self.root.borrow_mut().take();
         self.remote_context.borrow_mut().take();
         self.remote_rel_path.borrow_mut().take();
+        self.tree_revision.set(self.tree_revision.get() + 1);
+        self.root_load_gen
+            .set(self.root_load_gen.get().wrapping_add(1));
         self.show_tree();
         super::window::clear(&self.listing);
         self.listing
@@ -849,16 +973,7 @@ impl Editor {
             then();
             return;
         }
-        if self.root.borrow().as_ref() == Some(&root) {
-            then();
-            return;
-        }
-        self.confirm_discard(move |this| {
-            *this.root.borrow_mut() = Some(root.clone());
-            this.update_root_path_hint();
-            this.browse(root);
-            then();
-        });
+        self.switch_context(EditorContextTarget::LocalRoot(root), then);
     }
 
     fn confirm_discard(self: &Rc<Self>, next: impl FnOnce(&Rc<Self>) + 'static) {
@@ -913,7 +1028,7 @@ impl Editor {
     fn controls(&self, document: bool, editable: bool, previewable: bool) {
         if self.is_remote_mode() {
             self.list_button.set_visible(document);
-            self.mode_toggle.set_visible(false);
+            self.mode_toggle.set_visible(document && previewable);
             self.external.set_visible(false);
             self.save.set_visible(false);
             self.save.set_sensitive(false);
@@ -1020,6 +1135,9 @@ impl Editor {
 
     fn update_mode_toggle(&self) {
         let (icon, key) = match self.view_mode.get() {
+            ViewMode::Preview if self.is_remote_mode() => {
+                ("text-x-generic-symbolic", Key::ViewSourceBtn)
+            }
             ViewMode::Preview => ("document-edit-symbolic", Key::EditSourceBtn),
             ViewMode::Source => ("view-reveal-symbolic", Key::ReadPreviewBtn),
         };
@@ -1038,9 +1156,6 @@ impl Editor {
     }
 
     pub fn toggle_mode(self: &Rc<Self>) {
-        if self.is_remote_mode() {
-            return;
-        }
         if self.current_preview_kind().is_none() {
             return;
         }
@@ -1090,6 +1205,14 @@ impl Editor {
                 self.bump_preview();
                 self.release_preview_focus();
                 self.mode_stack.set_visible_child_name("source");
+                let pango_chunked = self
+                    .cached_text
+                    .borrow()
+                    .as_deref()
+                    .is_some_and(|text| has_pango_hazard_line(text));
+                if !pango_chunked {
+                    self.highlight_window(None);
+                }
                 self.view.grab_focus();
             }
         }
@@ -1220,7 +1343,8 @@ impl Editor {
                 #[weak]
                 target,
                 move |result| {
-                    if this.tree_revision.get() != revision
+                    if this.is_remote_mode()
+                        || this.tree_revision.get() != revision
                         || node_gen.get() != expected_node_gen
                         || (require_visible && !target.is_visible())
                     {
@@ -1650,11 +1774,13 @@ impl Editor {
     fn map_path_to_remote_rel(&self, target: &Path) -> Option<String> {
         let ctx = self.remote_context.borrow();
         let ctx = ctx.as_ref()?;
-        let rel = if target.is_absolute() {
-            target.strip_prefix(&ctx.cwd).ok()?
+        let normalized_cwd = normalize_path(&ctx.cwd);
+        let normalized_target = if target.is_absolute() {
+            normalize_path(target)
         } else {
-            target
+            normalize_path(&normalized_cwd.join(target))
         };
+        let rel = normalized_target.strip_prefix(&normalized_cwd).ok()?;
         if rel.as_os_str().is_empty() {
             return None;
         }
@@ -1791,7 +1917,7 @@ impl Editor {
         });
         self.preview_scroll.vadjustment().set_value(0.0);
         self.stack.set_visible_child_name("source");
-        self.controls(true, false, false);
+        self.controls(true, false, previewable);
         self.update_header();
         self.view_mode.set(mode);
         self.update_mode_toggle();
@@ -1813,16 +1939,7 @@ impl Editor {
         }
     }
 
-    pub fn open(self: &Rc<Self>, location: Location) {
-        if self.is_remote_mode() {
-            if let Some(rel) = self.map_path_to_remote_rel(&location.path) {
-                self.open_remote(rel, location.line, location.col);
-            } else {
-                let on_toast = self.callbacks.borrow().on_toast.clone();
-                on_toast(Key::RemotePathUnavailableToast);
-            }
-            return;
-        }
+    fn try_focus_same_local_document(self: &Rc<Self>, location: &Location) -> bool {
         let normalized = normalize_path(&location.path);
         let same_document = self.document.borrow().as_ref().and_then(|doc| {
             if doc.path != normalized {
@@ -1841,9 +1958,28 @@ impl Editor {
                 self.set_view_mode(ViewMode::Source);
             }
             self.locate(location.line, location.col);
+            return true;
+        }
+        false
+    }
+
+    pub fn open(self: &Rc<Self>, location: Location) {
+        if self.is_remote_mode() {
+            if let Some(rel) = self.map_path_to_remote_rel(&location.path) {
+                self.open_remote(rel, location.line, location.col);
+            } else {
+                let on_toast = self.callbacks.borrow().on_toast.clone();
+                on_toast(Key::RemotePathUnavailableToast);
+            }
             return;
         }
-        self.confirm_discard(move |this| this.load(location, None));
+        self.switch_context(
+            EditorContextTarget::LocalFile {
+                root: None,
+                location,
+            },
+            || {},
+        );
     }
 
     fn load(self: &Rc<Self>, location: Location, forced_mode: Option<ViewMode>) {
@@ -1864,7 +2000,7 @@ impl Editor {
                 #[weak(rename_to = this)]
                 self,
                 move |result| {
-                    if this.revision.get() != revision {
+                    if this.is_remote_mode() || this.revision.get() != revision {
                         return;
                     }
                     let current_doc_path =
@@ -2085,13 +2221,22 @@ impl Editor {
         let mmd = kind == PreviewKind::Mermaid;
         let dark = adw::StyleManager::default().is_dark();
         let base_dir = if self.is_remote_mode() {
-            None
+            let ctx = self.remote_context.borrow();
+            let rel = self.remote_rel_path.borrow();
+            match (ctx.as_ref(), rel.as_deref()) {
+                (Some(ctx), Some(rel_path)) => normalize_path(&ctx.cwd.join(rel_path))
+                    .parent()
+                    .map(Path::to_path_buf),
+                (Some(ctx), None) => Some(normalize_path(&ctx.cwd)),
+                _ => None,
+            }
         } else {
             path.parent().map(Path::to_path_buf)
         };
         let content_width = f64::from(self.preview_scroll.width())
             .max(f64::from(self.widget.width()))
             .max(320.0);
+        let probe_local_fs = !self.is_remote_mode();
         let options = RenderOptions {
             style: RenderStyle::Document,
             dark,
@@ -2104,7 +2249,12 @@ impl Editor {
             self,
             async move {
                 let (prepared, engine) = gio::spawn_blocking(move || {
-                    markdown::prepare_markdown_auto(&source, mmd, options)
+                    markdown::prepare_markdown_auto_with_probe(
+                        &source,
+                        mmd,
+                        options,
+                        probe_local_fs,
+                    )
                 })
                 .await
                 .unwrap_or_else(|_| {
@@ -2753,6 +2903,21 @@ impl Editor {
     #[cfg(test)]
     pub fn test_set_buffer_text(&self, text: &str) {
         self.buffer.set_text(text);
+    }
+
+    #[cfg(test)]
+    pub fn test_tree_revision(&self) -> u64 {
+        self.tree_revision.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_root_load_gen(&self) -> u64 {
+        self.root_load_gen.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_map_path_to_remote_rel(&self, target: &Path) -> Option<String> {
+        self.map_path_to_remote_rel(target)
     }
 
     #[cfg(test)]

@@ -61,6 +61,7 @@ pub struct ComposerCallbacks {
     pub on_select_model: Rc<dyn Fn(String)>,
     pub on_select_thought: Rc<dyn Fn(String)>,
     pub on_select_permission: Rc<dyn Fn(ProtocolPermissionMode)>,
+    pub on_toast: Rc<dyn Fn(String)>,
 }
 
 #[cfg(test)]
@@ -73,6 +74,7 @@ impl ComposerCallbacks {
             on_select_model: Rc::new(|_| {}),
             on_select_thought: Rc::new(|_| {}),
             on_select_permission: Rc::new(|_| {}),
+            on_toast: Rc::new(|_| {}),
         }
     }
 }
@@ -114,6 +116,7 @@ pub struct ChatComposer {
     ready: Cell<bool>,
     busy: Cell<bool>,
     enabled: Cell<bool>,
+    is_remote: Cell<bool>,
     narrow: Cell<bool>,
     callbacks: ComposerCallbacks,
 }
@@ -309,6 +312,7 @@ impl ChatComposer {
             ready: Cell::new(false),
             busy: Cell::new(false),
             enabled: Cell::new(true),
+            is_remote: Cell::new(false),
             narrow: Cell::new(false),
             callbacks,
         });
@@ -544,7 +548,35 @@ impl ChatComposer {
         true
     }
 
+    pub fn set_remote(&self, remote: bool) {
+        self.is_remote.set(remote);
+    }
+
+    pub fn set_draft_if_empty(&self, draft: &str) -> bool {
+        let trimmed = draft.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let buffer = self.input_view.buffer();
+        let (start, end) = buffer.bounds();
+        if !buffer.text(&start, &end, false).trim().is_empty() {
+            return false;
+        }
+        buffer.set_text(draft);
+        self.edit_generation
+            .set(self.edit_generation.get().wrapping_add(1));
+        self.sync_state();
+        true
+    }
+
     pub fn insert_files(&self, files: &gdk::FileList) -> bool {
+        if !self.enabled.get() {
+            return false;
+        }
+        if self.is_remote.get() {
+            (self.callbacks.on_toast)(text(Key::RemoteLocalPasteUnsupportedToast).to_owned());
+            return false;
+        }
         let paths: Vec<PathBuf> = files.files().iter().filter_map(gio::File::path).collect();
         self.insert_paths(&paths)
     }
@@ -594,6 +626,10 @@ impl ChatComposer {
         }
         let formats = clipboard.formats();
         if formats.contains_type(gdk::FileList::static_type()) {
+            if self.is_remote.get() {
+                (self.callbacks.on_toast)(text(Key::RemoteLocalPasteUnsupportedToast).to_owned());
+                return true;
+            }
             let weak = Rc::downgrade(self);
             clipboard.read_value_async(
                 gdk::FileList::static_type(),
@@ -619,6 +655,10 @@ impl ChatComposer {
             || formats.contain_mime_type("image/webp")
             || formats.contain_mime_type("image/bmp");
         if !has_plain_text && has_image {
+            if self.is_remote.get() {
+                (self.callbacks.on_toast)(text(Key::RemoteLocalPasteUnsupportedToast).to_owned());
+                return true;
+            }
             let weak = Rc::downgrade(self);
             let temp_root = std::env::temp_dir();
             clipboard.read_texture_async(gio::Cancellable::NONE, move |result| {

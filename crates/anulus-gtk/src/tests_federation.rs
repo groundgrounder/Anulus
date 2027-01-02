@@ -133,6 +133,10 @@ struct LoopbackTlsDaemon {
 
 impl LoopbackTlsDaemon {
     fn start(host_id: &str) -> Self {
+        Self::start_with_profile(host_id, "general")
+    }
+
+    fn start_with_profile(host_id: &str, profile_name: &str) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let l1_dir = root.join("l1");
@@ -181,7 +185,7 @@ protocol_args = ["-u", {mock:?}, "acp", "interactive", "--cred-dir", {cred_dir:?
 enforce_landlock = false
 
 [profiles]
-general = [{{ engine = "example" }}]
+{profile_name} = [{{ engine = "example" }}]
 
 [host]
 shared_daemon = true
@@ -685,13 +689,13 @@ fn federation_unified_tree_mixed_sessions_context_menu_and_right_pane_switching(
         });
         assert_eq!(editor.test_remote_rel_path(), None);
 
-        // Preview remote Markdown.
+        // Preview remote Markdown (read-only Preview / Source toggle enabled for previewable text).
         editor.open_remote("docs/guide.md".to_owned(), None, None);
         pump_until("remote markdown opened", Duration::from_secs(8), || {
             editor.test_remote_rel_path().as_deref() == Some("docs/guide.md")
                 && editor.test_mode_stack_name().as_deref() == Some("preview")
         });
-        assert!(!editor.test_mode_toggle_visible());
+        assert!(editor.test_mode_toggle_visible());
         assert!(!editor.test_save_visible());
         assert!(!editor.test_reveal_visible());
         assert!(!editor.test_external_visible());
@@ -701,14 +705,18 @@ fn federation_unified_tree_mixed_sessions_context_menu_and_right_pane_switching(
         assert_eq!(editor.test_header_title(), "guide.md");
         assert!(editor.test_header_subtitle().contains("@remote_peer"));
         editor.toggle_mode();
+        assert_eq!(editor.test_mode_stack_name().as_deref(), Some("source"));
+        assert!(editor.test_is_read_only());
+        editor.toggle_mode();
         assert_eq!(editor.test_mode_stack_name().as_deref(), Some("preview"));
 
-        // Preview remote code.
+        // Preview remote code (non-previewable code hides mode toggle).
         editor.open_remote("src/main.rs".to_owned(), None, None);
         pump_until("remote source opened", Duration::from_secs(8), || {
             editor.test_remote_rel_path().as_deref() == Some("src/main.rs")
                 && editor.test_mode_stack_name().as_deref() == Some("source")
         });
+        assert!(!editor.test_mode_toggle_visible());
         assert!(editor.test_value().contains("fn main()"));
         assert!(editor.test_is_read_only());
         assert!(!editor.test_mode_toggle_visible());
@@ -1137,6 +1145,506 @@ fn federation_pairing_lifecycle_local_and_shared_daemon() {
         run_pairing_lifecycle(&window, &shared.data_dir);
 
         drop(shared_host);
+        window.widget.close();
+        window.test_shutdown(&app);
+    });
+}
+
+#[test]
+fn wave_e_gtk_dirty_guard_async_dir_receipt_report_and_remote_preview() {
+    run_on_test_gtk(|| {
+        let _locale = LocaleGuard::enter(Locale::En);
+        let remote = LoopbackTlsDaemon::start("peer-wave-e-a");
+        let token = remote.pair("local-gtk");
+
+        // Create remote nested markdown docs (`docs/guide.md`, `docs/api.md`, `README.md`).
+        let remote_docs = remote.dev_dir.join("docs");
+        fs::create_dir_all(&remote_docs).unwrap();
+        fs::write(
+            remote_docs.join("guide.md"),
+            "# Remote Guide\n\nSee [API](api.md) and [Root](../README.md).\n",
+        )
+        .unwrap();
+        fs::write(remote_docs.join("api.md"), "# Remote API\n").unwrap();
+        fs::write(remote.dev_dir.join("README.md"), "# Remote Root\n").unwrap();
+
+        let remote_host = remote.attach_local_shared();
+        let remote_raw_sid = remote_host
+            .open_session(SessionRequest::new(Role::L2Interactive, "dev", "general"))
+            .unwrap();
+        let remote_sid = format_peer_session_id("remote_peer", &remote_raw_sid);
+
+        let local_tmp = tempfile::tempdir().unwrap();
+        let local_home = local_tmp.path().canonicalize().unwrap();
+        let local_data = test_data_dir(&local_home);
+        let local_dev = local_home.join("dev");
+        fs::create_dir_all(&local_dev).unwrap();
+        let local_note = local_dev.join("draft.txt");
+        fs::write(&local_note, "initial local content\n").unwrap();
+        let local_report = local_dev.join("receipt-report.md");
+        fs::write(&local_report, "# Local Receipt Report\nVerified locally.\n").unwrap();
+
+        let local_cfg = write_local_config(
+            &local_home,
+            &local_data,
+            &[(
+                "remote_peer",
+                &remote.listen_addr,
+                &remote.cert_sha256,
+                &token,
+            )],
+            false,
+        );
+        let app = new_test_app("WaveEDirtyGuard");
+        let window = crate::window::Window::new(
+            &app,
+            Options {
+                config: local_cfg,
+                home: local_home.clone(),
+                color: adw::ColorScheme::Default,
+            },
+        );
+        window.widget.present();
+
+        pump_until(
+            "remote session visible in overview",
+            Duration::from_secs(10),
+            || {
+                window.test_overview().is_some_and(|ov| {
+                    ov.sessions.iter().any(|s| s.session_id == remote_sid)
+                        && ov.workspaces.iter().any(|w| w.id == "remote_only_ws")
+                })
+            },
+        );
+
+        let remote_only_ws = window
+            .test_overview()
+            .unwrap()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == "remote_only_ws")
+            .unwrap();
+
+        // 1. Open local file and dirty the buffer.
+        let editor = window.test_editor().clone();
+        editor.set_root(local_dev.clone(), || {});
+        editor.open(Location {
+            path: local_note.clone(),
+            line: None,
+            col: None,
+        });
+        pump_until("local file loaded", Duration::from_secs(5), || {
+            !editor.test_is_remote_mode() && editor.test_header_title() == "draft.txt"
+        });
+        editor.test_set_buffer_text("unsaved edits!");
+        assert!(editor.test_is_dirty());
+
+        // 2. Clicking remote-only workspace (WITHOUT session) must guard dirty edits via confirm_discard
+        // and must NOT silently discard or switch into remote mode!
+        window.browse_workspace(&remote_only_ws);
+        pump_until(
+            "discard confirmation dialog presented",
+            Duration::from_secs(5),
+            || window.widget.visible_dialog().is_some(),
+        );
+        assert!(
+            !editor.test_is_remote_mode(),
+            "dirty local editor must stay in local mode until user confirms discard"
+        );
+        assert!(editor.test_is_dirty());
+        if let Some(dialog) = window.widget.visible_dialog() {
+            let _ = dialog.close();
+        }
+        pump_until("discard dialog closed", Duration::from_secs(5), || {
+            window.widget.visible_dialog().is_none()
+        });
+        assert!(editor.test_is_dirty());
+
+        // 3. After saving/cleaning, switching to RemoteNoSession bumps tree_revision & root_load_gen
+        // so any in-flight local directory read is strictly dropped!
+        let rev_before = editor.test_tree_revision();
+        let gen_before = editor.test_root_load_gen();
+        editor.switch_context(
+            crate::editor::EditorContextTarget::LocalRoot(local_dev.clone()),
+            || {},
+        );
+        editor.show_remote_no_session(Some("remote_peer".into()));
+        assert!(editor.test_is_remote_mode());
+        assert!(editor.test_tree_revision() > rev_before);
+        assert!(editor.test_root_load_gen() > gen_before);
+        let mut labels = Vec::new();
+        collect_labels(editor.widget.upcast_ref(), &mut labels);
+        assert!(
+            labels.iter().any(|l| l == text(Key::RemoteNoSessionEmpty)),
+            "RemoteNoSessionEmpty must remain visible without local dir clobber: {labels:?}"
+        );
+
+        // 4. Select remote session, open `docs/guide.md`:
+        // verify remote Preview/Source toggle is visible and works read-only,
+        // and relative paths resolve from `docs/` parent (`api.md` -> `docs/api.md`, `../README.md` -> `README.md`).
+        window.select(&remote_sid);
+        pump_until(
+            "editor entered remote session",
+            Duration::from_secs(5),
+            || editor.test_is_remote_mode(),
+        );
+        editor.open_remote("docs/guide.md".into(), None, None);
+        pump_until(
+            "remote docs/guide.md loaded",
+            Duration::from_secs(5),
+            || editor.test_remote_rel_path().as_deref() == Some("docs/guide.md"),
+        );
+        assert!(
+            editor.test_mode_toggle_visible(),
+            "remote previewable markdown must expose read-only Preview/Source toggle"
+        );
+        assert_eq!(editor.test_view_mode(), crate::editor::ViewMode::Preview);
+        assert!(!editor.test_save_visible());
+        editor.toggle_mode();
+        assert_eq!(editor.test_view_mode(), crate::editor::ViewMode::Source);
+        editor.toggle_mode();
+        assert_eq!(editor.test_view_mode(), crate::editor::ViewMode::Preview);
+
+        let remote_docs_api = remote.dev_dir.join("docs").join("api.md");
+        let remote_parent_readme = remote.dev_dir.join("docs").join("../README.md");
+        assert_eq!(
+            editor
+                .test_map_path_to_remote_rel(&remote_docs_api)
+                .as_deref(),
+            Some("docs/api.md")
+        );
+        assert_eq!(
+            editor
+                .test_map_path_to_remote_rel(&remote_parent_readme)
+                .as_deref(),
+            Some("README.md")
+        );
+
+        // 5. While in remote mode, clicking local undelivered receipt "View Report" must exit remote mode,
+        // restore local workspace root, and open the LOCAL report file!
+        let receipt = anulus_core::UndeliveredReceipt {
+            receipt_id: "rcpt-local-1".into(),
+            workspace: "dev".into(),
+            caller_session_id: "sess-parent".into(),
+            job_id: "job-local-1".into(),
+            batch_id: None,
+            role: Role::L3,
+            task_id: "TASK-1".into(),
+            brief_version: None,
+            status: "delivered".into(),
+            reason_code: anulus_core::ReasonCode::Ok,
+            engine: "example".into(),
+            model: None,
+            report_path: Some(local_report.clone()),
+            artifact_version: None,
+            execution_cwd: local_dev.clone(),
+            summary: "local summary".into(),
+            envelope: "[ANULUS OUTCOME] status=delivered".into(),
+            created_at: serde_json::from_str("\"2027-01-02T00:00:00Z\"").unwrap(),
+        };
+        window.open_receipt_report(&receipt);
+        pump_until(
+            "local receipt report opened in local mode",
+            Duration::from_secs(5),
+            || !editor.test_is_remote_mode() && editor.test_header_title() == "receipt-report.md",
+        );
+        assert!(!editor.test_is_remote_mode());
+
+        drop(remote_host);
+        window.widget.close();
+        window.test_shutdown(&app);
+    });
+}
+
+#[test]
+fn wave_e_gtk_remote_profile_adapt_retry_jump_card_initial_draft_and_stream_resubscribe() {
+    run_on_test_gtk(|| {
+        let _locale = LocaleGuard::enter(Locale::En);
+        // Remote peer has ONLY `[profiles] peer_custom = [...]` (NO `"general"` profile!).
+        let remote = LoopbackTlsDaemon::start_with_profile("peer-custom-prof", "peer_custom");
+        let token = remote.pair("local-gtk");
+
+        let local_tmp = tempfile::tempdir().unwrap();
+        let local_home = local_tmp.path().canonicalize().unwrap();
+        let local_data = test_data_dir(&local_home);
+        let local_cfg = write_local_config(
+            &local_home,
+            &local_data,
+            &[(
+                "remote_peer",
+                &remote.listen_addr,
+                &remote.cert_sha256,
+                &token,
+            )],
+            false,
+        );
+
+        let app = new_test_app("WaveERemotePeer");
+        let window = crate::window::Window::new(
+            &app,
+            Options {
+                config: local_cfg,
+                home: local_home.clone(),
+                color: adw::ColorScheme::Default,
+            },
+        );
+        window.widget.present();
+
+        pump_until(
+            "peer online and remote_only_ws discovered",
+            Duration::from_secs(10),
+            || {
+                window
+                    .test_overview()
+                    .is_some_and(|ov| ov.workspaces.iter().any(|w| w.id == "remote_only_ws"))
+            },
+        );
+
+        let remote_only_ws = window
+            .test_overview()
+            .unwrap()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == "remote_only_ws")
+            .unwrap();
+
+        // 1. `new_session_on_peer` adapts to target peer's `peer_custom` profile (not local `"general"`).
+        window.new_session_on_peer(remote_only_ws, "remote_peer".into());
+        pump_until(
+            "remote session opened with adapted profile",
+            Duration::from_secs(10),
+            || {
+                window.test_overview().is_some_and(|ov| {
+                    ov.sessions.iter().any(|s| {
+                        s.workspace == "remote_only_ws"
+                            && s.session_id.starts_with("peer:remote_peer:")
+                    })
+                })
+            },
+        );
+
+        let remote_sid = window
+            .test_overview()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .find(|s| {
+                s.workspace == "remote_only_ws" && s.session_id.starts_with("peer:remote_peer:")
+            })
+            .unwrap()
+            .session_id;
+        window.select(&remote_sid);
+        pump_until(
+            "remote session view mounted",
+            Duration::from_secs(5),
+            || window.test_stage().test_session_view(&remote_sid).is_some(),
+        );
+
+        // 2. Single-stream disconnect on live ChatSessionView triggers backoff resubscribe and recovers!
+        let view = window.test_stage().test_session_view(&remote_sid).unwrap();
+        pump_until(
+            "initial event stream active",
+            Duration::from_secs(5),
+            || view.test_has_poll_source(),
+        );
+        let gen_before_drop = view.test_sub_generation();
+        view.test_simulate_stream_disconnect();
+        pump_until(
+            "single-stream disconnect auto-resubscribed with incremented generation",
+            Duration::from_secs(8),
+            || view.test_sub_generation() > gen_before_drop && view.test_has_poll_source(),
+        );
+
+        // 3. Remote ChatComposer rejects local FileList drops with toast (never inserts local path).
+        let toasts: Rc<std::cell::RefCell<Vec<String>>> =
+            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let remote_composer =
+            crate::chat::composer::ChatComposer::new(crate::chat::composer::ComposerCallbacks {
+                on_toast: Rc::new({
+                    let toasts = toasts.clone();
+                    move |msg| toasts.borrow_mut().push(msg)
+                }),
+                ..crate::chat::composer::ComposerCallbacks::basic(Rc::new(|_| {}), Rc::new(|| {}))
+            });
+        remote_composer.set_remote(true);
+        let dummy_file = local_home.join("secret_local.png");
+        fs::write(&dummy_file, b"png").unwrap();
+        let files = gtk4::gdk::FileList::from_array(&[gtk4::gio::File::for_path(&dummy_file)]);
+        assert!(!remote_composer.insert_files(&files));
+        assert!(
+            toasts
+                .borrow()
+                .iter()
+                .any(|t| t == text(Key::RemoteLocalPasteUnsupportedToast)),
+            "remote composer must reject local file drops with toast"
+        );
+
+        // 4. `[ANULUS SESSION OPENED]` governance card renders clickable jump button invoking `on_open_session`.
+        let jumped: Rc<std::cell::RefCell<Vec<String>>> =
+            Rc::new(std::cell::RefCell::new(Vec::new()));
+        let gov = crate::chat::cards::GovernanceCard::new_with_options(
+            anulus_core::TurnOrigin::Receipt,
+            &format!(
+                "[ANULUS SESSION OPENED] host=remote_peer workspace=remote_only_ws session_id={remote_sid}"
+            ),
+            local_home.clone(),
+            local_home.clone(),
+            false,
+            false,
+            Rc::new(|_| {}),
+            Some(Rc::new({
+                let jumped = jumped.clone();
+                move |sid| jumped.borrow_mut().push(sid)
+            })),
+        );
+        let jump_btn = gov
+            .test_jump_button()
+            .expect("[ANULUS SESSION OPENED] card must render clickable jump button");
+        jump_btn.emit_clicked();
+        assert_eq!(
+            jumped.borrow().as_slice(),
+            std::slice::from_ref(&remote_sid)
+        );
+
+        // 5. `auto_submit = false` `initial_draft` prefills new ChatSessionView composer!
+        let opened_draft_sid = Arc::new(std::sync::Mutex::new(None::<String>));
+        let opened_draft_slot = opened_draft_sid.clone();
+        let cred_dir = local_home.join("creds");
+        window.worker.call(
+            move |state| {
+                let host = state.host.as_ref().unwrap();
+                let l1_sid = host
+                    .open_session(SessionRequest::new(Role::L1, "root", "general"))
+                    .unwrap();
+                // Wait for mock engine creds written by mock_protocol_engine.py.
+                let cred_path = cred_dir.join(format!("{l1_sid}.cred"));
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let creds: anulus_core::bus::Credentials = loop {
+                    if let Ok(raw) = fs::read(&cred_path)
+                        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw)
+                        && let Ok(c) = serde_json::from_value(serde_json::json!({
+                            "session_id": val.get("ANULUS_SESSION_ID"),
+                            "role": val.get("ANULUS_ROLE"),
+                            "workspace": val.get("ANULUS_WORKSPACE"),
+                            "token": val.get("ANULUS_SESSION_TOKEN"),
+                        }))
+                    {
+                        break c;
+                    }
+                    assert!(Instant::now() < deadline, "L1 creds missing");
+                    thread::sleep(Duration::from_millis(15));
+                };
+                let resp = anulus_core::bus::invoke(
+                    &host.bus_address(),
+                    creds,
+                    anulus_core::guardrails::Tool::AnulusOpenSession,
+                    serde_json::json!({
+                        "target_workspace": "dev",
+                        "initial_prompt": "Prefilled Wave E GTK Draft",
+                        "auto_submit": false
+                    }),
+                )
+                .unwrap();
+                *opened_draft_slot.lock().unwrap() = resp
+                    .get("session_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned);
+            },
+            |()| {},
+        );
+        pump_until(
+            "auto_submit=false session opened via L1",
+            Duration::from_secs(10),
+            || {
+                let sid = opened_draft_sid.lock().unwrap().clone();
+                sid.is_some_and(|id| {
+                    window
+                        .test_overview()
+                        .is_some_and(|ov| ov.sessions.iter().any(|s| s.session_id == id))
+                })
+            },
+        );
+        let draft_sid = opened_draft_sid.lock().unwrap().clone().unwrap();
+        window.select(&draft_sid);
+        pump_until(
+            "GTK composer prefilled from Wave D initial_draft",
+            Duration::from_secs(8),
+            || {
+                window
+                    .test_stage()
+                    .test_session_view(&draft_sid)
+                    .is_some_and(|v| v.test_composer_text() == "Prefilled Wave E GTK Draft")
+            },
+        );
+
+        // 6. Retrying a remote `@peer` session (without external_id -> Reopen path) stays on `remote_peer`
+        // (NEVER silently reopens on local host!).
+        let fake_handshake_fail_id = format_peer_session_id("remote_peer", "sess_handshake_fail");
+        let reopened_ids_before: std::collections::BTreeSet<String> = window
+            .test_overview()
+            .unwrap()
+            .sessions
+            .iter()
+            .map(|s| s.session_id.clone())
+            .collect();
+        let fake_session = anulus_core::SessionOverview {
+            session_id: fake_handshake_fail_id.clone(),
+            label: Some("remote-retry-test".into()),
+            title: None,
+            brief_version: None,
+            role: Role::L2Interactive,
+            workspace: "remote_only_ws".into(),
+            cwd: remote.root.join("remote_only_ws"),
+            engine: "example".into(),
+            model: None,
+            requested_model: None,
+            job_id: None,
+            task_id: None,
+            governance_workspace: None,
+            parent_session_id: None,
+            parent_job_id: None,
+            handoff_origin: None,
+            batch_id: None,
+            waiting_reply: false,
+            protocol: anulus_core::ProtocolSessionOverview {
+                protocol: anulus_core::ProtocolKind::Acp,
+                state: anulus_core::agent::SessionState::Exited,
+                pending_approvals: Vec::new(),
+                pending_inbox_count: 0,
+                queued_user_turns: Vec::new(),
+                permission_mode: anulus_core::agent::PermissionMode::Interactive,
+                access_mode: anulus_core::AccessMode::Write,
+                permission_locked: false,
+                can_switch_permission_live: true,
+                controls: Default::default(),
+                active_turn: None,
+                capabilities: None,
+                engine_session_id: None,
+                exit: None,
+            },
+        };
+        window.test_retry_session(
+            &fake_session,
+            crate::chat::RetryTarget {
+                session_id: fake_handshake_fail_id,
+                external_id: None,
+                can_resume: false,
+            },
+        );
+        pump_until(
+            "retried remote session reopened on remote_peer (not local)",
+            Duration::from_secs(10),
+            || {
+                window.test_overview().is_some_and(|ov| {
+                    ov.sessions.iter().any(|s| {
+                        !reopened_ids_before.contains(&s.session_id)
+                            && s.workspace == "remote_only_ws"
+                            && s.session_id.starts_with("peer:remote_peer:")
+                    })
+                })
+            },
+        );
+
         window.widget.close();
         window.test_shutdown(&app);
     });

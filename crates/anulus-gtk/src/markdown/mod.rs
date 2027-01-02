@@ -162,15 +162,27 @@ pub fn prepare_markdown(
     engine: Option<&Arc<DiagramEngine>>,
 ) -> PreparedMarkdown {
     let document = parser::parse_document(source, mmd);
-    prepare_document(document, options, engine)
+    prepare_document(document, options, engine, true)
 }
 
-/// Parse Markdown/Mermaid and initialize the shared diagram engine lazily only when the parsed
-/// document actually contains a diagram block.
+#[cfg(test)]
 pub fn prepare_markdown_auto(
     source: &str,
     mmd: bool,
     options: RenderOptions,
+) -> (PreparedMarkdown, Option<Arc<DiagramEngine>>) {
+    prepare_markdown_auto_with_probe(source, mmd, options, true)
+}
+
+/// Parse Markdown/Mermaid and initialize the shared diagram engine lazily only when the parsed
+/// document actually contains a diagram block, allowing callers (such as remote sessions and
+/// remote previews) to suppress local filesystem `stat` probing while retaining `base_dir`
+/// link resolution.
+pub fn prepare_markdown_auto_with_probe(
+    source: &str,
+    mmd: bool,
+    options: RenderOptions,
+    probe_local_fs: bool,
 ) -> (PreparedMarkdown, Option<Arc<DiagramEngine>>) {
     let document = parser::parse_document(source, mmd);
     let needs_diagram_engine = document
@@ -178,7 +190,7 @@ pub fn prepare_markdown_auto(
         .iter()
         .any(|block| matches!(block, ParsedBlock::Diagram(_)));
     let engine = needs_diagram_engine.then(shared_diagram_engine).flatten();
-    let prepared = prepare_document(document, options, engine.as_ref());
+    let prepared = prepare_document(document, options, engine.as_ref(), probe_local_fs);
     (prepared, engine)
 }
 
@@ -186,6 +198,7 @@ fn prepare_document(
     mut document: ParsedDocument,
     options: RenderOptions,
     engine: Option<&Arc<DiagramEngine>>,
+    probe_local_fs: bool,
 ) -> PreparedMarkdown {
     let theme = if options.dark {
         Theme::Dark
@@ -197,7 +210,11 @@ fn prepare_document(
     let mut diagram_results = Vec::new();
     let mut diagram_fallback_spans = Vec::new();
     let mut diagram_wikilinks = Vec::new();
-    let mut remaining_stat_probes = location::DEFAULT_MAX_STAT_PROBES;
+    let mut remaining_stat_probes = if probe_local_fs {
+        location::DEFAULT_MAX_STAT_PROBES
+    } else {
+        0
+    };
 
     for block in &mut document.blocks {
         match block {
@@ -229,10 +246,12 @@ fn prepare_document(
                 };
                 match &result {
                     Ok(scene) => {
-                        diagram_wikilinks.push(diagram::resolve_scene_wikilinks(
-                            scene,
-                            options.base_dir.as_deref(),
-                        ));
+                        let wikilinks = if probe_local_fs {
+                            diagram::resolve_scene_wikilinks(scene, options.base_dir.as_deref())
+                        } else {
+                            BTreeMap::new()
+                        };
+                        diagram_wikilinks.push(wikilinks);
                         diagram_fallback_spans.push(Vec::new());
                     }
                     Err(_) => {

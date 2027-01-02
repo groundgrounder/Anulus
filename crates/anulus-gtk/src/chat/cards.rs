@@ -33,6 +33,7 @@ use std::{
 };
 
 pub type OpenLocationCallback = Rc<dyn Fn(Location)>;
+pub type OpenSessionCallback = Rc<dyn Fn(String)>;
 pub type ApprovalDecisionCallback = Rc<dyn Fn(ApprovalId, ApprovalDecision)>;
 
 const STREAM_MARKDOWN_THROTTLE_MS: u64 = 40;
@@ -101,12 +102,14 @@ fn drain_markdown_preps() {
 }
 
 /// Linkify plain text with zero main-thread filesystem `stat`: confident paths link immediately,
-/// and ambiguous candidates are verified off-thread with generation guarding.
+/// and ambiguous candidates are verified off-thread with generation guarding when `probe_local_fs`
+/// is enabled (remote sessions skip local filesystem probing completely).
 fn apply_linkified_text(
     label: &gtk4::Label,
     text: &str,
     cwd: &Path,
     dark: bool,
+    probe_local_fs: bool,
     gen_slot: &Rc<Cell<u64>>,
     cached_paths: &Rc<RefCell<Vec<location::DetectedPath>>>,
 ) {
@@ -124,7 +127,7 @@ fn apply_linkified_text(
     *cached_paths.borrow_mut() = confident.clone();
     label.set_markup(&markup);
 
-    if !has_ambiguous {
+    if !probe_local_fs || !has_ambiguous {
         return;
     }
     let weak_label = label.downgrade();
@@ -585,11 +588,23 @@ pub struct UserBubble {
 }
 
 impl UserBubble {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         content: &str,
         cwd: PathBuf,
         home: PathBuf,
         dark: bool,
+        on_open: OpenLocationCallback,
+    ) -> Self {
+        Self::new_with_remote(content, cwd, home, dark, false, on_open)
+    }
+
+    pub fn new_with_remote(
+        content: &str,
+        cwd: PathBuf,
+        home: PathBuf,
+        dark: bool,
+        is_remote: bool,
         on_open: OpenLocationCallback,
     ) -> Self {
         let row = ui::hbox(0, &["chat-user-row"]);
@@ -609,7 +624,15 @@ impl UserBubble {
         label.set_use_markup(true);
         let cached_paths = Rc::new(RefCell::new(Vec::new()));
         let link_gen = Rc::new(Cell::new(0u64));
-        apply_linkified_text(&label, content, &cwd, dark, &link_gen, &cached_paths);
+        apply_linkified_text(
+            &label,
+            content,
+            &cwd,
+            dark,
+            !is_remote,
+            &link_gen,
+            &cached_paths,
+        );
         crate::selection::enable_exclusive_selection(&label);
         label.set_vexpand(false);
         connect_path_links(&label, cwd, home, on_open);
@@ -638,9 +661,12 @@ pub struct GovernanceCard {
     raw: String,
     cached_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
     _link_gen: Rc<Cell<u64>>,
+    #[cfg(test)]
+    jump_button: Option<gtk4::Button>,
 }
 
 impl GovernanceCard {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         origin: TurnOrigin,
         content: &str,
@@ -649,8 +675,23 @@ impl GovernanceCard {
         dark: bool,
         on_open: OpenLocationCallback,
     ) -> Self {
+        Self::new_with_options(origin, content, cwd, home, dark, false, on_open, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        origin: TurnOrigin,
+        content: &str,
+        cwd: PathBuf,
+        home: PathBuf,
+        dark: bool,
+        is_remote: bool,
+        on_open: OpenLocationCallback,
+        on_open_session: Option<OpenSessionCallback>,
+    ) -> Self {
         let (title_key, icon_name, tone_class) = classify_governance(origin, content);
         let summary_line = summarize_governance_header(content);
+        let opened_session_id = parse_session_opened_id(content);
 
         let card = ui::vbox(6, &["chat-gov-card"]);
         card.add_css_class(tone_class);
@@ -685,6 +726,22 @@ impl GovernanceCard {
             head.append(&spacer);
         }
 
+        let mut jump_button: Option<gtk4::Button> = None;
+        if let (Some(target_session_id), Some(on_open_session)) =
+            (opened_session_id, on_open_session)
+        {
+            let jump = gtk4::Button::with_label(text(Key::ChatOpenSessionBtn));
+            jump.add_css_class("compact-btn");
+            jump.add_css_class("suggested-action");
+            jump.add_css_class("chat-gov-jump-btn");
+            jump.set_valign(gtk4::Align::Center);
+            jump.connect_clicked(move |_| {
+                on_open_session(target_session_id.clone());
+            });
+            head.append(&jump);
+            jump_button = Some(jump);
+        }
+
         let toggle = gtk4::Button::new();
         toggle.add_css_class("flat");
         toggle.add_css_class("chat-gov-toggle");
@@ -703,7 +760,15 @@ impl GovernanceCard {
         body_label.set_use_markup(true);
         let cached_paths = Rc::new(RefCell::new(Vec::new()));
         let link_gen = Rc::new(Cell::new(0u64));
-        apply_linkified_text(&body_label, content, &cwd, dark, &link_gen, &cached_paths);
+        apply_linkified_text(
+            &body_label,
+            content,
+            &cwd,
+            dark,
+            !is_remote,
+            &link_gen,
+            &cached_paths,
+        );
         crate::selection::enable_exclusive_selection(&body_label);
         body_label.set_vexpand(false);
         connect_path_links(&body_label, cwd, home, on_open);
@@ -734,13 +799,23 @@ impl GovernanceCard {
             }
         ));
 
+        #[cfg(not(test))]
+        let _ = jump_button;
+
         Self {
             widget: card,
             body_label,
             raw: content.to_owned(),
             cached_paths,
             _link_gen: link_gen,
+            #[cfg(test)]
+            jump_button,
         }
+    }
+
+    #[cfg(test)]
+    pub fn test_jump_button(&self) -> Option<&gtk4::Button> {
+        self.jump_button.as_ref()
     }
 
     pub fn apply_theme(&self, dark: bool) {
@@ -749,7 +824,31 @@ impl GovernanceCard {
     }
 }
 
+fn parse_session_opened_id(content: &str) -> Option<String> {
+    let trimmed = content.trim_start();
+    if !trimmed.starts_with("[ANULUS SESSION OPENED]") {
+        return None;
+    }
+    let head = trimmed.split('|').next().unwrap_or(trimmed);
+    for token in head.split_whitespace() {
+        if let Some(id) = token.strip_prefix("session_id=") {
+            let cleaned = id.trim();
+            if !cleaned.is_empty() {
+                return Some(cleaned.to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn classify_governance(origin: TurnOrigin, content: &str) -> (Key, &'static str, &'static str) {
+    if content.trim_start().starts_with("[ANULUS SESSION OPENED]") {
+        return (
+            Key::ChatSessionOpenedCardTitle,
+            "go-jump-symbolic",
+            "chat-gov-receipt",
+        );
+    }
     if content.starts_with("[ANULUS BATCH OUTCOME]") {
         return (
             Key::ChatBatchReceiptCardTitle,
@@ -812,6 +911,8 @@ fn summarize_governance_header(content: &str) -> String {
                     | "status"
                     | "reason"
                     | "origin"
+                    | "host"
+                    | "workspace"
                     | "target_workspace"
                     | "total"
                     | "passed"
@@ -1176,6 +1277,7 @@ pub struct ToolRow {
     cached_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
     link_gen: Rc<Cell<u64>>,
     cwd: PathBuf,
+    is_remote: bool,
     dark: Cell<bool>,
 }
 
@@ -1185,6 +1287,7 @@ impl ToolRow {
         cwd: PathBuf,
         home: PathBuf,
         dark: bool,
+        is_remote: bool,
         on_open: OpenLocationCallback,
     ) -> Rc<Self> {
         let widget = ui::vbox(4, &["chat-tool-row"]);
@@ -1256,6 +1359,7 @@ impl ToolRow {
             cached_paths: Rc::new(RefCell::new(Vec::new())),
             link_gen: Rc::new(Cell::new(0u64)),
             cwd,
+            is_remote,
             dark: Cell::new(dark),
         });
         expand_output_btn.connect_clicked(glib::clone!(
@@ -1369,6 +1473,7 @@ impl ToolRow {
             &displayed,
             &self.cwd,
             self.dark.get(),
+            !self.is_remote,
             &self.link_gen,
             &self.cached_paths,
         );
@@ -1419,10 +1524,12 @@ pub struct SubagentCard {
     output_paths: Rc<RefCell<Vec<location::DetectedPath>>>,
     output_link_gen: Rc<Cell<u64>>,
     cwd: PathBuf,
+    is_remote: bool,
     dark: Cell<bool>,
 }
 
 impl SubagentCard {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         item_id: ItemId,
         tool: TranscriptTool,
@@ -1430,6 +1537,7 @@ impl SubagentCard {
         cwd: PathBuf,
         home: PathBuf,
         dark: bool,
+        is_remote: bool,
         on_open: OpenLocationCallback,
     ) -> Rc<Self> {
         let widget = ui::vbox(6, &["chat-subagent-card"]);
@@ -1528,6 +1636,7 @@ impl SubagentCard {
             output_paths: Rc::new(RefCell::new(Vec::new())),
             output_link_gen: Rc::new(Cell::new(0u64)),
             cwd,
+            is_remote,
             dark: Cell::new(dark),
         });
         card.sync_ui();
@@ -1682,6 +1791,7 @@ impl SubagentCard {
                 &prompt,
                 &self.cwd,
                 dark,
+                !self.is_remote,
                 &self.prompt_link_gen,
                 &self.prompt_paths,
             );
@@ -1697,6 +1807,7 @@ impl SubagentCard {
                 &output_text,
                 &self.cwd,
                 dark,
+                !self.is_remote,
                 &self.output_link_gen,
                 &self.output_paths,
             );
@@ -1864,6 +1975,7 @@ impl TraceGroup {
         cwd: &Path,
         home: &Path,
         dark: bool,
+        is_remote: bool,
         on_open: &OpenLocationCallback,
     ) {
         let row = ToolRow::new(
@@ -1871,6 +1983,7 @@ impl TraceGroup {
             cwd.to_path_buf(),
             home.to_path_buf(),
             dark,
+            is_remote,
             on_open.clone(),
         );
         let widget = row.widget.clone();
@@ -2333,6 +2446,7 @@ pub struct TextSegmentBlock {
     surface: RefCell<Option<Rc<MarkdownSurface>>>,
     raw_text: RefCell<String>,
     cwd: PathBuf,
+    is_remote: bool,
     dark: Cell<bool>,
     content_width: Cell<f64>,
     text_version: Cell<u64>,
@@ -2347,6 +2461,7 @@ impl TextSegmentBlock {
     fn new(
         item_id: Option<ItemId>,
         cwd: PathBuf,
+        is_remote: bool,
         dark: bool,
         content_width: f64,
         on_open: OpenLocationCallback,
@@ -2390,6 +2505,7 @@ impl TextSegmentBlock {
             surface: RefCell::new(None),
             raw_text: RefCell::new(String::new()),
             cwd,
+            is_remote,
             dark: Cell::new(dark),
             content_width: Cell::new(content_width.max(240.0)),
             text_version: Cell::new(0),
@@ -2489,6 +2605,7 @@ impl TextSegmentBlock {
         let dark = self.dark.get();
         let content_width = self.content_width.get().max(240.0);
         let base_dir = Some(self.cwd.clone());
+        let probe_local_fs = !self.is_remote;
         let weak_self = Rc::downgrade(self);
 
         enqueue_markdown_prep(
@@ -2519,15 +2636,23 @@ impl TextSegmentBlock {
                     let (frozen_prep, tail_prep, engine) = gio::spawn_blocking(move || {
                         let (frozen_prep, frozen_engine) = match delta_frozen_src {
                             Some(src) => {
-                                let (prep, eng) =
-                                    markdown::prepare_markdown_auto(&src, false, options_frozen);
+                                let (prep, eng) = markdown::prepare_markdown_auto_with_probe(
+                                    &src,
+                                    false,
+                                    options_frozen,
+                                    probe_local_fs,
+                                );
                                 (Some(prep), eng)
                             }
                             None => (None, None),
                         };
                         let (tail_prep, tail_engine) = if !tail_src.is_empty() {
-                            let (prep, eng) =
-                                markdown::prepare_markdown_auto(&tail_src, false, options_tail);
+                            let (prep, eng) = markdown::prepare_markdown_auto_with_probe(
+                                &tail_src,
+                                false,
+                                options_tail,
+                                probe_local_fs,
+                            );
                             (Some(prep), eng)
                         } else {
                             (None, None)
@@ -2742,6 +2867,7 @@ pub struct AssistantTurnCard {
     meta_label: gtk4::Label,
     cwd: PathBuf,
     home: PathBuf,
+    is_remote: bool,
     dark: Cell<bool>,
     content_width: Cell<f64>,
     finalized: Cell<bool>,
@@ -2756,11 +2882,25 @@ pub struct AssistantTurnCard {
 }
 
 impl AssistantTurnCard {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         cwd: PathBuf,
         home: PathBuf,
         dark: bool,
         content_width: f64,
+        on_open: OpenLocationCallback,
+        on_decide: ApprovalDecisionCallback,
+    ) -> Rc<Self> {
+        Self::new_with_remote(cwd, home, dark, content_width, false, on_open, on_decide)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_remote(
+        cwd: PathBuf,
+        home: PathBuf,
+        dark: bool,
+        content_width: f64,
+        is_remote: bool,
         on_open: OpenLocationCallback,
         on_decide: ApprovalDecisionCallback,
     ) -> Rc<Self> {
@@ -2798,6 +2938,7 @@ impl AssistantTurnCard {
             meta_label,
             cwd,
             home,
+            is_remote,
             dark: Cell::new(dark),
             content_width: Cell::new(content_width.max(240.0)),
             finalized: Cell::new(false),
@@ -2935,6 +3076,7 @@ impl AssistantTurnCard {
                 self.cwd.clone(),
                 self.home.clone(),
                 self.dark.get(),
+                self.is_remote,
                 self.on_open.clone(),
             );
             let mut rep = Vec::new();
@@ -2976,6 +3118,7 @@ impl AssistantTurnCard {
                 self.cwd.clone(),
                 self.home.clone(),
                 self.dark.get(),
+                self.is_remote,
                 self.on_open.clone(),
             );
             self.append_block(TurnBlockEntry::Subagent(card));
@@ -2986,6 +3129,7 @@ impl AssistantTurnCard {
                 &self.cwd,
                 &self.home,
                 self.dark.get(),
+                self.is_remote,
                 &self.on_open,
             );
         }
@@ -3153,6 +3297,7 @@ impl AssistantTurnCard {
             let seg = TextSegmentBlock::new(
                 Some(item),
                 self.cwd.clone(),
+                self.is_remote,
                 self.dark.get(),
                 self.content_width.get(),
                 self.on_open.clone(),

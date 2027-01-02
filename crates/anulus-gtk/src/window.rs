@@ -1,7 +1,7 @@
 use crate::{
     Options,
     chat::{ChatSessionCallbacks, ChatSessionInit, RetryTarget},
-    editor::{Editor, EditorCallbacks},
+    editor::{Editor, EditorCallbacks, EditorContextTarget},
     i18n::{self, Key, text},
     location::Location,
     prefs::UiPrefsStore,
@@ -1186,21 +1186,18 @@ impl Window {
         parse_peer_session_id(session_id).map(|(peer_id, _)| peer_id.to_owned())
     }
 
-    pub fn remote_only_workspace_peer(&self, workspace_id: &str) -> Option<String> {
+    pub fn remote_only_workspace_peer(&self, role: Role, workspace_id: &str) -> Option<String> {
         self.federation
             .borrow()
-            .remote_only_workspaces
-            .get(workspace_id)
-            .cloned()
+            .remote_only_peer(role, workspace_id)
+            .map(str::to_owned)
     }
 
-    pub fn workspace_online_peers(&self, workspace_id: &str) -> Vec<String> {
+    pub fn workspace_online_peers(&self, role: Role, workspace_id: &str) -> Vec<String> {
         self.federation
             .borrow()
-            .workspace_online_peers
-            .get(workspace_id)
-            .cloned()
-            .unwrap_or_default()
+            .online_peers_for(role, workspace_id)
+            .to_vec()
     }
 
     fn apply_federation_overview(&self, federation: FederationOverview) -> bool {
@@ -2050,27 +2047,51 @@ impl Window {
         else {
             return;
         };
+        let local_workspace_root = self.overview.borrow().as_ref().and_then(|overview| {
+            overview
+                .workspaces
+                .iter()
+                .find(|ws| {
+                    ws.id == receipt.workspace
+                        && self.remote_only_workspace_peer(ws.role, &ws.id).is_none()
+                })
+                .map(|ws| ws.path.clone())
+        });
         let resolved = if report_path.is_absolute() {
             report_path.clone()
         } else {
-            self.overview
-                .borrow()
+            local_workspace_root
                 .as_ref()
-                .and_then(|overview| {
-                    overview
-                        .workspaces
-                        .iter()
-                        .find(|ws| ws.id == receipt.workspace)
-                        .map(|ws| ws.path.join(report_path))
-                })
+                .map(|root| root.join(report_path))
                 .unwrap_or_else(|| receipt.execution_cwd.join(report_path))
         };
-        self.right.set_show_sidebar(true);
-        self.editor.open(Location {
-            path: resolved,
-            line: None,
-            col: None,
-        });
+        let switch_root = if self.editor.is_remote_mode() || !self.editor.has_root() {
+            local_workspace_root
+                .or_else(|| {
+                    (!receipt.execution_cwd.as_os_str().is_empty())
+                        .then(|| receipt.execution_cwd.clone())
+                })
+                .or_else(|| resolved.parent().map(std::path::Path::to_path_buf))
+        } else {
+            None
+        };
+        self.editor.switch_context(
+            EditorContextTarget::LocalFile {
+                root: switch_root,
+                location: Location {
+                    path: resolved,
+                    line: None,
+                    col: None,
+                },
+            },
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.right.set_show_sidebar(true);
+                }
+            ),
+        );
     }
 
     fn session_by_id(&self, id: &str) -> Option<anulus_core::SessionOverview> {
@@ -2564,8 +2585,10 @@ impl Window {
         y: f64,
     ) {
         self.dismiss_workspace_context_popover();
-        let is_remote_only = self.remote_only_workspace_peer(&workspace.id).is_some();
-        let online_peers = self.workspace_online_peers(&workspace.id);
+        let is_remote_only = self
+            .remote_only_workspace_peer(workspace.role, &workspace.id)
+            .is_some();
+        let online_peers = self.workspace_online_peers(workspace.role, &workspace.id);
         let mut actions = Vec::new();
         if !is_remote_only {
             let ws_local = workspace.clone();
@@ -3080,6 +3103,14 @@ impl Window {
                 this.show_toast(&message);
             }
         ));
+        let on_open_session = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |session_id: String| {
+                this.open_or_select_session(session_id);
+            }
+        ));
+        let is_remote = self.session_peer_id(&entry.session_id).is_some();
         *self.transient_preview.borrow_mut() = Some(preview.clone());
         self.stage.open_session_view(
             &self.worker,
@@ -3090,19 +3121,24 @@ impl Window {
                 home: self.home.clone(),
                 job_id,
                 requested_model: preview.requested_model,
+                is_remote,
                 is_resumed: false,
                 history_preview: true,
                 ui_prefs: self.ui_prefs.clone(),
             },
             ChatSessionCallbacks {
                 on_open,
+                on_open_session,
                 on_resume: Rc::new(|_| {}),
                 on_retry: Rc::new(|_| {}),
                 on_toast,
             },
         );
         *self.active.borrow_mut() = Some(entry.session_id.clone());
-        self.editor.set_remote_peer_mode(false);
+        if self.editor.is_remote_mode() {
+            self.editor
+                .switch_context(EditorContextTarget::ClearLocal, || {});
+        }
         self.stage.select_session(&entry.session_id);
         self.render_tree();
         self.render_context();
@@ -3248,7 +3284,10 @@ impl Window {
             } else {
                 *self.active.borrow_mut() = None;
                 self.stage.show_welcome();
-                self.editor.set_remote_peer_mode(false);
+                if self.editor.is_remote_mode() {
+                    self.editor
+                        .switch_context(EditorContextTarget::ClearLocal, || {});
+                }
             }
         }
         if self.editor.widget.is_visible()
@@ -3259,7 +3298,7 @@ impl Window {
                 overview
                     .workspaces
                     .iter()
-                    .find(|ws| self.remote_only_workspace_peer(&ws.id).is_none())
+                    .find(|ws| self.remote_only_workspace_peer(ws.role, &ws.id).is_none())
                     .cloned()
             });
             if let Some(root) = root {
@@ -3360,38 +3399,17 @@ impl Window {
         let Some(session) = session else {
             return;
         };
-        if let Some(peer_id) = self.session_peer_id(&session.session_id) {
-            self.editor.enter_remote_session(
+        let target = if let Some(peer_id) = self.session_peer_id(&session.session_id) {
+            EditorContextTarget::RemoteSession {
                 peer_id,
-                session.session_id.clone(),
-                session.cwd.clone(),
-                glib::clone!(
-                    #[weak(rename_to = this)]
-                    self,
-                    move || {
-                        let id = session.session_id.clone();
-                        let previous_active = this.active.borrow().clone();
-                        this.evict_transient_preview_except(Some(&id));
-                        this.ensure_session(&session);
-                        this.stage.select_session(&id);
-                        *this.active.borrow_mut() = Some(id.clone());
-                        if let Some(prev) = previous_active
-                            && prev != id
-                            && !this.restarting_sessions.borrow().contains(&prev)
-                            && this.session_by_id(&prev).is_none()
-                        {
-                            this.stage.evict_missing_session(&this.worker, &prev);
-                        }
-                        this.render_tree();
-                        this.render_context();
-                    }
-                ),
-            );
-            return;
-        }
-        self.editor.set_remote_peer_mode(false);
-        self.editor.set_root(
-            session.cwd.clone(),
+                session_id: session.session_id.clone(),
+                cwd: session.cwd.clone(),
+            }
+        } else {
+            EditorContextTarget::LocalRoot(session.cwd.clone())
+        };
+        self.editor.switch_context(
+            target,
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -3416,6 +3434,18 @@ impl Window {
         );
     }
 
+    pub fn open_or_select_session(self: &Rc<Self>, session_id: String) {
+        if session_id.trim().is_empty() {
+            return;
+        }
+        if self.session_by_id(&session_id).is_some() {
+            self.select(&session_id);
+        } else {
+            *self.selecting.borrow_mut() = Some(session_id);
+            self.refresh();
+        }
+    }
+
     fn ensure_session(self: &Rc<Self>, session: &anulus_core::SessionOverview) {
         let on_open = Rc::new(glib::clone!(
             #[weak(rename_to = this)]
@@ -3423,6 +3453,13 @@ impl Window {
             move |location| {
                 this.right.set_show_sidebar(true);
                 this.editor.open(location);
+            }
+        ));
+        let on_open_session = Rc::new(glib::clone!(
+            #[weak(rename_to = this)]
+            self,
+            move |session_id: String| {
+                this.open_or_select_session(session_id);
             }
         ));
         let template_resume = session.clone();
@@ -3455,6 +3492,7 @@ impl Window {
             }
         ));
         let is_resumed = self.resumed_sessions.borrow().contains(&session.session_id);
+        let is_remote = self.session_peer_id(&session.session_id).is_some();
         self.stage.open_session_view(
             &self.worker,
             ChatSessionInit {
@@ -3464,12 +3502,14 @@ impl Window {
                 home: self.home.clone(),
                 job_id: session.job_id.clone(),
                 requested_model: session.requested_model.clone(),
+                is_remote,
                 is_resumed,
                 history_preview: false,
                 ui_prefs: self.ui_prefs.clone(),
             },
             ChatSessionCallbacks {
                 on_open,
+                on_open_session,
                 on_resume,
                 on_retry,
                 on_toast,
@@ -3700,8 +3740,9 @@ impl Window {
                         }
                         RestartPrep::Resume(entry) => {
                             let entry = *entry;
-                            let missing_engine =
-                                this.choices.borrow().as_ref().is_some_and(|choices| {
+                            let is_remote_peer = parse_peer_session_id(&session_id).is_some();
+                            let missing_engine = !is_remote_peer
+                                && this.choices.borrow().as_ref().is_some_and(|choices| {
                                     !choices.engines.iter().any(|e| e == &entry.engine)
                                 });
                             if missing_engine {
@@ -3971,6 +4012,12 @@ impl Window {
                 register_timer,
                 on_launch_result,
             );
+        } else if let Some((peer_id, _)) = parse_peer_session_id(&restart_id) {
+            let peer_id = peer_id.to_owned();
+            self.worker.call::<Outcome<String>>(
+                move |state| state.open_session_on_peer(&peer_id, worker_spec.build_request()),
+                on_launch_result,
+            );
         } else {
             self.worker.call::<Outcome<String>>(
                 move |state| {
@@ -3985,8 +4032,7 @@ impl Window {
     }
 
     pub fn browse_workspace(self: &Rc<Self>, workspace: &WorkspaceOverview) {
-        if let Some(remote_peer) = self.remote_only_workspace_peer(&workspace.id) {
-            self.right.set_show_sidebar(true);
+        if let Some(remote_peer) = self.remote_only_workspace_peer(workspace.role, &workspace.id) {
             let remote_session = self
                 .current()
                 .filter(|s| {
@@ -4011,20 +4057,34 @@ impl Window {
                             .cloned()
                     })
                 });
-            if let Some(session) = remote_session {
+            let target = if let Some(session) = remote_session {
                 let peer_id = self
                     .session_peer_id(&session.session_id)
                     .unwrap_or(remote_peer);
-                self.editor
-                    .set_remote_session(peer_id, session.session_id, session.cwd);
+                EditorContextTarget::RemoteSession {
+                    peer_id,
+                    session_id: session.session_id,
+                    cwd: session.cwd,
+                }
             } else {
-                self.editor.show_remote_no_session(Some(remote_peer));
-            }
+                EditorContextTarget::RemoteNoSession {
+                    peer_id: Some(remote_peer),
+                }
+            };
+            self.editor.switch_context(
+                target,
+                glib::clone!(
+                    #[weak(rename_to = this)]
+                    self,
+                    move || {
+                        this.right.set_show_sidebar(true);
+                    }
+                ),
+            );
             return;
         }
-        self.editor.set_remote_peer_mode(false);
-        self.editor.set_root(
-            workspace.path.clone(),
+        self.editor.switch_context(
+            EditorContextTarget::LocalRoot(workspace.path.clone()),
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
@@ -4109,7 +4169,18 @@ impl Window {
                 #[weak(rename_to = this)]
                 self,
                 move |result| match result {
-                    Ok(_) => this.refresh(),
+                    Ok(value) => {
+                        if allow
+                            && let Some(session_id) = value
+                                .get("session_id")
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                        {
+                            *this.selecting.borrow_mut() = Some(session_id.to_owned());
+                        }
+                        this.refresh();
+                    }
                     Err(error) => {
                         alert(&this.widget, Key::GenericError, Some(&error));
                     }
@@ -4119,7 +4190,7 @@ impl Window {
     }
 
     pub fn new_session(self: &Rc<Self>, workspace: WorkspaceOverview) {
-        if let Some(peer_id) = self.remote_only_workspace_peer(&workspace.id) {
+        if let Some(peer_id) = self.remote_only_workspace_peer(workspace.role, &workspace.id) {
             self.new_session_on_peer(workspace, peer_id);
         } else {
             self.new_session_local(workspace);

@@ -423,8 +423,26 @@ impl Backend {
         Ok(federation)
     }
 
-    pub fn open_session_on_peer(&self, peer_id: &str, request: SessionRequest) -> Outcome<String> {
+    pub fn open_session_on_peer(
+        &self,
+        peer_id: &str,
+        mut request: SessionRequest,
+    ) -> Outcome<String> {
         let host = self.host()?;
+        if let Ok(peer_profiles) = host.peer_configured_profiles(peer_id)
+            && !peer_profiles.is_empty()
+            && !peer_profiles.contains_key(&request.profile)
+        {
+            request.profile = if peer_profiles.contains_key("general") {
+                "general".to_owned()
+            } else {
+                peer_profiles
+                    .keys()
+                    .next()
+                    .cloned()
+                    .unwrap_or(request.profile)
+            };
+        }
         host.open_session_on_peer(peer_id, request)
             .map_err(|error| self.error(error))
     }

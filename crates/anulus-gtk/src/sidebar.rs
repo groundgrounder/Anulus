@@ -255,7 +255,7 @@ fn workspace_rows(
         head.append(&disclosure);
     }
 
-    let remote_only_peer = window.remote_only_workspace_peer(&workspace.id);
+    let remote_only_peer = window.remote_only_workspace_peer(workspace.role, &workspace.id);
     let row = gtk4::Button::new();
     row.add_css_class("flat");
     row.add_css_class("workspace-root");

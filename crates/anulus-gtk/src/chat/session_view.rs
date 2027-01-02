@@ -1,7 +1,7 @@
 use super::{
     cards::{
         ApprovalDecisionCallback, AssistantTurnCard, GovernanceCard, OpenLocationCallback,
-        PlanChecklistBar, UserBubble,
+        OpenSessionCallback, PlanChecklistBar, UserBubble,
     },
     composer::{ChatComposer, ComposerCallbacks, SubmittedDraft, is_unmodified_escape},
     errors::{LocalizedError, localize_host_error_with_filter, localize_runtime_error_with_filter},
@@ -49,6 +49,8 @@ const INITIAL_RESTORED_ENTRIES: usize = 32;
 const RESTORED_LOAD_BATCH: usize = 24;
 const HISTORY_AUTOLOAD_TOP_MARGIN_PX: f64 = 200.0;
 const EVENT_PUMP_MAX_BATCH: usize = 64;
+const RESUBSCRIBE_BASE_BACKOFF_MS: u64 = 100;
+const RESUBSCRIBE_MAX_BACKOFF_MS: u64 = 5_000;
 
 static NEXT_EVENT_PUMP_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -94,6 +96,7 @@ pub struct ChatSessionInit {
     pub home: PathBuf,
     pub job_id: Option<String>,
     pub requested_model: Option<String>,
+    pub is_remote: bool,
     pub is_resumed: bool,
     pub history_preview: bool,
     pub ui_prefs: Rc<UiPrefsStore>,
@@ -102,6 +105,7 @@ pub struct ChatSessionInit {
 #[derive(Clone)]
 pub struct ChatSessionCallbacks {
     pub on_open: OpenLocationCallback,
+    pub on_open_session: OpenSessionCallback,
     pub on_resume: ResumeSessionCallback,
     pub on_retry: RetrySessionCallback,
     pub on_toast: ToastCallback,
@@ -112,6 +116,7 @@ impl ChatSessionCallbacks {
     pub fn noop() -> Self {
         Self {
             on_open: Rc::new(|_| {}),
+            on_open_session: Rc::new(|_| {}),
             on_resume: Rc::new(|_| {}),
             on_retry: Rc::new(|_| {}),
             on_toast: Rc::new(|_| {}),
@@ -197,6 +202,7 @@ type BootstrapData = (
         Arc<EventPumpShared>,
     ),
     Vec<UserInputRequest>,
+    Option<String>,
 );
 
 enum TimelineItem {
@@ -221,9 +227,15 @@ pub struct ChatSessionView {
     home: PathBuf,
     worker: Worker,
     ui_prefs: Rc<UiPrefsStore>,
+    is_remote: bool,
     is_dispatched_job: Cell<bool>,
     is_resumed: Cell<bool>,
     history_preview: Cell<bool>,
+    initial_draft_applied: Cell<bool>,
+    initial_subscribed: Cell<bool>,
+    sub_generation: Cell<u64>,
+    resubscribe_attempt: Cell<u32>,
+    resubscribe_timer: RefCell<Option<glib::SourceId>>,
     explicit_requested_model: RefCell<Option<String>>,
     error_banner: gtk4::Box,
     error_label: gtk4::Label,
@@ -330,6 +342,7 @@ impl ChatSessionView {
                 home,
                 job_id: None,
                 requested_model: None,
+                is_remote: false,
                 is_resumed: false,
                 history_preview: false,
                 ui_prefs: Rc::new(UiPrefsStore::in_memory()),
@@ -522,7 +535,9 @@ impl ChatSessionView {
             on_select_model,
             on_select_thought,
             on_select_permission,
+            on_toast: callbacks.on_toast.clone(),
         });
+        composer.set_remote(init.is_remote);
         composer.set_output_filter(worker.output_filter());
         widget.append(&composer.widget);
 
@@ -541,9 +556,15 @@ impl ChatSessionView {
             home: init.home,
             worker: worker.clone(),
             ui_prefs: init.ui_prefs,
+            is_remote: init.is_remote,
             is_dispatched_job: Cell::new(init.job_id.is_some() || init.history_preview),
             is_resumed: Cell::new(init.is_resumed),
             history_preview: Cell::new(init.history_preview),
+            initial_draft_applied: Cell::new(false),
+            initial_subscribed: Cell::new(false),
+            sub_generation: Cell::new(0),
+            resubscribe_attempt: Cell::new(0),
+            resubscribe_timer: RefCell::new(None),
             explicit_requested_model: RefCell::new(requested_model),
             error_banner,
             error_label,
@@ -894,17 +915,108 @@ impl ChatSessionView {
         );
     }
 
+    fn cancel_resubscribe(&self) {
+        self.sub_generation
+            .set(self.sub_generation.get().wrapping_add(1));
+        if let Some(source) = self.resubscribe_timer.borrow_mut().take() {
+            source.remove();
+        }
+    }
+
+    fn schedule_resubscribe(self: &Rc<Self>) {
+        if self.torn_down.get() || self.exited.get() || self.history_preview.get() {
+            return;
+        }
+        if let Some(old) = self.resubscribe_timer.borrow_mut().take() {
+            old.remove();
+        }
+        let attempt = self.resubscribe_attempt.get();
+        let shift = attempt.min(6);
+        let delay_ms = RESUBSCRIBE_BASE_BACKOFF_MS
+            .saturating_mul(1u64 << shift)
+            .min(RESUBSCRIBE_MAX_BACKOFF_MS);
+        self.resubscribe_attempt.set(attempt.saturating_add(1));
+        let expected_gen = self.sub_generation.get();
+        let source = glib::timeout_add_local_once(
+            Duration::from_millis(delay_ms),
+            glib::clone!(
+                #[weak(rename_to = this)]
+                self,
+                move || {
+                    this.resubscribe_timer.borrow_mut().take();
+                    if this.torn_down.get()
+                        || this.exited.get()
+                        || this.history_preview.get()
+                        || this.sub_generation.get() != expected_gen
+                    {
+                        return;
+                    }
+                    this.subscribe_events();
+                }
+            ),
+        );
+        *self.resubscribe_timer.borrow_mut() = Some(source);
+    }
+
+    fn reconcile_live_turns_for_resubscribe(&self) {
+        let incomplete_turns: Vec<TurnId> = {
+            let completed = self.completed_turns.borrow();
+            self.turns
+                .borrow()
+                .keys()
+                .copied()
+                .filter(|turn| !completed.contains(turn))
+                .collect()
+        };
+        for turn in &incomplete_turns {
+            if let Some(card) = self.turns.borrow_mut().remove(turn) {
+                card.teardown();
+                self.messages_box.remove(&card.widget);
+            }
+            self.turn_usage.borrow_mut().remove(turn);
+        }
+        if !incomplete_turns.is_empty() {
+            let incomplete_set: BTreeSet<TurnId> = incomplete_turns.into_iter().collect();
+            self.timeline.borrow_mut().retain(|item| match item {
+                TimelineItem::LiveAssistant(turn) => !incomplete_set.contains(turn),
+                _ => true,
+            });
+        }
+        self.active_turn.set(None);
+        self.pending_approvals.borrow_mut().clear();
+        self.hidden_auto_approvals.borrow_mut().clear();
+        self.pending_user_inputs.borrow_mut().clear();
+        self.pending_user_input_summaries.borrow_mut().clear();
+        self.resolved_user_inputs.borrow_mut().clear();
+    }
+
     fn subscribe_events(self: &Rc<Self>) {
+        if self.torn_down.get() || self.exited.get() || self.history_preview.get() {
+            return;
+        }
+        if let Some(old) = self.resubscribe_timer.borrow_mut().take() {
+            old.remove();
+        }
+        let expected_gen = self.sub_generation.get().wrapping_add(1);
+        self.sub_generation.set(expected_gen);
         let id = self.session_id.clone();
+        let is_resubscribe = self.initial_subscribed.get();
         self.worker.call(
             move |state| {
-                let transcript = state
-                    .host
-                    .as_ref()?
-                    .load_session_transcript(&id)
-                    .ok()
-                    .flatten()
-                    .map(|raw| transcript::parse_transcript(&raw));
+                let host = state.host.as_ref()?;
+                let transcript = if is_resubscribe {
+                    None
+                } else {
+                    host.load_session_transcript(&id)
+                        .ok()
+                        .flatten()
+                        .map(|raw| transcript::parse_transcript(&raw))
+                };
+                let initial_draft = if is_resubscribe {
+                    None
+                } else {
+                    host.session_initial_draft(&id)
+                };
                 let shared = Arc::new(EventPumpShared {
                     state: Mutex::new(EventPumpState {
                         queue: VecDeque::new(),
@@ -924,29 +1036,54 @@ impl ChatSessionView {
                         }
                     }) as Arc<dyn Fn() + Send + Sync>
                 };
-                let (history, receiver) = state
-                    .host
-                    .as_ref()?
-                    .subscribe_session_events_with_wake(&id, Some(wake_cb))?;
+                let (history, receiver) =
+                    host.subscribe_session_events_with_wake(&id, Some(wake_cb))?;
                 let pending_inputs = state.pending_user_inputs(&id);
-                Some((transcript, (history, receiver, shared), pending_inputs))
+                Some((
+                    transcript,
+                    (history, receiver, shared),
+                    pending_inputs,
+                    initial_draft,
+                ))
             },
             glib::clone!(
                 #[weak(rename_to = this)]
                 self,
                 move |loaded: Option<BootstrapData>| {
-                    if this.torn_down.get() || this.exited.get() {
+                    if this.torn_down.get()
+                        || this.exited.get()
+                        || this.sub_generation.get() != expected_gen
+                    {
                         return;
                     }
-                    if let Some((parsed_transcript, (history, receiver, shared), pending_inputs)) =
-                        loaded
+                    if let Some((
+                        parsed_transcript,
+                        (history, receiver, shared),
+                        pending_inputs,
+                        initial_draft,
+                    )) = loaded
                     {
-                        if let Some(parsed) = parsed_transcript {
-                            this.restore_parsed_transcript(parsed);
+                        this.resubscribe_attempt.set(0);
+                        if this.initial_subscribed.get() {
+                            this.reconcile_live_turns_for_resubscribe();
+                        } else {
+                            if let Some(parsed) = parsed_transcript {
+                                this.restore_parsed_transcript(parsed);
+                            }
+                            this.initial_subscribed.set(true);
                         }
                         this.apply_initial_events(history);
                         this.apply_pending_user_inputs(pending_inputs);
+                        if !this.initial_draft_applied.get()
+                            && this.timeline.borrow().is_empty()
+                            && let Some(draft) = initial_draft
+                            && this.composer.set_draft_if_empty(&draft)
+                        {
+                            this.initial_draft_applied.set(true);
+                        }
                         this.start_polling(receiver, shared);
+                    } else {
+                        this.schedule_resubscribe();
                     }
                 }
             ),
@@ -1192,6 +1329,9 @@ impl ChatSessionView {
             });
         } else if disconnected {
             this.stop_event_pump();
+            if !this.torn_down.get() && !this.exited.get() && !this.history_preview.get() {
+                this.schedule_resubscribe();
+            }
         }
     }
 
@@ -1314,11 +1454,12 @@ impl ChatSessionView {
         for entry in entries {
             match entry {
                 TranscriptEntry::User { text } => {
-                    let bubble = UserBubble::new(
+                    let bubble = UserBubble::new_with_remote(
                         text,
                         self.cwd.clone(),
                         self.home.clone(),
                         dark,
+                        self.is_remote,
                         self.callbacks.on_open.clone(),
                     );
                     widgets.push(bubble.widget.clone().upcast());
@@ -1326,24 +1467,27 @@ impl ChatSessionView {
                     new_timeline.push(TimelineItem::User(text.clone()));
                 }
                 TranscriptEntry::Governance { origin, text } => {
-                    let card = GovernanceCard::new(
+                    let card = GovernanceCard::new_with_options(
                         *origin,
                         text,
                         self.cwd.clone(),
                         self.home.clone(),
                         dark,
+                        self.is_remote,
                         self.callbacks.on_open.clone(),
+                        Some(self.callbacks.on_open_session.clone()),
                     );
                     widgets.push(card.widget.clone().upcast());
                     new_gov_cards.push(card);
                     new_timeline.push(TimelineItem::Governance(*origin, text.clone()));
                 }
                 TranscriptEntry::Assistant(assistant) => {
-                    let card = AssistantTurnCard::new(
+                    let card = AssistantTurnCard::new_with_remote(
                         self.cwd.clone(),
                         self.home.clone(),
                         dark,
                         width,
+                        self.is_remote,
                         self.callbacks.on_open.clone(),
                         self.on_decide.clone(),
                     );
@@ -1691,11 +1835,12 @@ impl ChatSessionView {
                 self.begin_plan_turn(turn);
                 self.welcome_box.set_visible(false);
                 if origin == TurnOrigin::User {
-                    let bubble = UserBubble::new(
+                    let bubble = UserBubble::new_with_remote(
                         &content,
                         self.cwd.clone(),
                         self.home.clone(),
                         self.dark.get(),
+                        self.is_remote,
                         self.callbacks.on_open.clone(),
                     );
                     self.messages_box.append(&bubble.widget);
@@ -1703,13 +1848,15 @@ impl ChatSessionView {
                     self.timeline.borrow_mut().push(TimelineItem::User(content));
                     self.bottom_tracking.borrow_mut().on_force_bottom();
                 } else {
-                    let card = GovernanceCard::new(
+                    let card = GovernanceCard::new_with_options(
                         origin,
                         &content,
                         self.cwd.clone(),
                         self.home.clone(),
                         self.dark.get(),
+                        self.is_remote,
                         self.callbacks.on_open.clone(),
+                        Some(self.callbacks.on_open_session.clone()),
                     );
                     self.messages_box.append(&card.widget);
                     self.gov_cards.borrow_mut().push(card);
@@ -2118,11 +2265,12 @@ impl ChatSessionView {
             return existing;
         }
         let width = self.current_measure_width();
-        let card = AssistantTurnCard::new(
+        let card = AssistantTurnCard::new_with_remote(
             self.cwd.clone(),
             self.home.clone(),
             self.dark.get(),
             width,
+            self.is_remote,
             self.callbacks.on_open.clone(),
             self.on_decide.clone(),
         );
@@ -2279,6 +2427,7 @@ impl ChatSessionView {
         self.pending_permission_modes.borrow_mut().clear();
         self.plan_bar.clear();
         self.exited.set(true);
+        self.cancel_resubscribe();
         self.session_state.set(SessionState::Exited);
         self.abnormal_exit
             .set(!exit.requested && exit.code != Some(0));
@@ -3440,6 +3589,7 @@ impl ChatSessionView {
         if self.history_preview.get() {
             return;
         }
+        self.cancel_resubscribe();
         self.stop_event_pump();
         if let Some(source) = self.resize_source.borrow_mut().take() {
             source.remove();
@@ -3472,6 +3622,7 @@ impl ChatSessionView {
     pub fn teardown_resources(&self) {
         self.torn_down.set(true);
         self.composer.popdown_all();
+        self.cancel_resubscribe();
         self.stop_event_pump();
         if let Some(source) = self.resize_source.borrow_mut().take() {
             source.remove();
@@ -3677,6 +3828,33 @@ impl ChatSessionView {
     }
 
     #[cfg(test)]
+    pub fn test_sub_generation(&self) -> u64 {
+        self.sub_generation.get()
+    }
+
+    #[cfg(test)]
+    pub fn test_composer_text(&self) -> String {
+        let buf = self.composer.input_view.buffer();
+        let (start, end) = buf.bounds();
+        buf.text(&start, &end, false).to_string()
+    }
+
+    #[cfg(test)]
+    pub fn test_simulate_stream_disconnect(&self) {
+        if let Some(handle) = self.event_pump.borrow().as_ref() {
+            let pump_id = handle.id;
+            if let Ok(mut guard) = handle.shared.state.lock() {
+                guard.disconnected = true;
+                guard.wake_pending = true;
+                handle.shared.condvar.notify_all();
+            }
+            glib::idle_add_local_once(move || {
+                ChatSessionView::drain_event_pump(pump_id);
+            });
+        }
+    }
+
+    #[cfg(test)]
     pub fn test_wake_count(&self) -> usize {
         self.wake_count.get()
     }
@@ -3822,6 +4000,7 @@ fn is_transient_restore_error(error: &str) -> bool {
 
 impl Drop for ChatSessionView {
     fn drop(&mut self) {
+        self.cancel_resubscribe();
         self.stop_event_pump();
     }
 }
