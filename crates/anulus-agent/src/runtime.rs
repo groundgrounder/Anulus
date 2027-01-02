@@ -392,6 +392,9 @@ struct Worker {
     user_input_serial: u64,
     late_controls: BTreeMap<u64, &'static str>,
     active: Option<Active>,
+    last_completed_turn: Option<TurnId>,
+    idle_items: BTreeMap<String, Item>,
+    idle_text_bytes: usize,
     previous_turns: VecDeque<String>,
     identity: Option<SessionIdentity>,
     caps: Capabilities,
@@ -568,6 +571,9 @@ impl Worker {
             user_input_serial: 0,
             late_controls: BTreeMap::new(),
             active: None,
+            last_completed_turn: None,
+            idle_items: BTreeMap::new(),
+            idle_text_bytes: 0,
             previous_turns: VecDeque::new(),
             identity: None,
             caps: Capabilities::default(),
@@ -1218,6 +1224,8 @@ impl Worker {
         }
         let now = self.clock.now();
         let prompt = self.request(method, params)?;
+        self.idle_items.clear();
+        self.idle_text_bytes = 0;
         self.turn_serial += 1;
         let id = TurnId(self.turn_serial);
         self.active = Some(Active {
@@ -2011,7 +2019,13 @@ impl Worker {
     fn update(&mut self, update: Update) -> RuntimeResult<()> {
         match update {
             Update::Usage(usage) => self.usage(usage),
-            _ if self.active.is_none() => {}
+            update if self.active.is_none() => {
+                if self.protocol.adapter == Adapter::Acp
+                    && let Some(turn) = self.last_completed_turn
+                {
+                    self.idle_acp_update(turn, update);
+                }
+            }
             Update::Text {
                 item,
                 text,
@@ -2068,6 +2082,89 @@ impl Worker {
             Update::Finished(finish) => self.finish(finish, true)?,
         }
         Ok(())
+    }
+
+    fn idle_acp_update(&mut self, turn: TurnId, update: Update) {
+        match update {
+            Update::Text {
+                item,
+                text,
+                thought,
+            } => {
+                if self.idle_text_bytes.saturating_add(text.len()) > MAX_TEXT {
+                    return;
+                }
+                let Some(item_id) = self.idle_item(&item).map(|entry| entry.id) else {
+                    return;
+                };
+                self.idle_text_bytes += text.len();
+                self.events.emit(if thought {
+                    AgentEvent::ThoughtDelta {
+                        turn,
+                        item: item_id,
+                        text,
+                    }
+                } else {
+                    AgentEvent::TextDelta {
+                        turn,
+                        item: item_id,
+                        text,
+                    }
+                });
+            }
+            Update::Tool { item, tool } => {
+                let Some(entry) = self.idle_item(&item) else {
+                    return;
+                };
+                entry.is_tool = true;
+                entry.kind = tool.kind.or(entry.kind.take());
+                entry.title = tool.title.or(entry.title.take());
+                entry.status = tool.status.or(entry.status.take());
+                let update = ToolUpdate {
+                    turn,
+                    item: entry.id,
+                    kind: entry.kind.clone(),
+                    title: entry.title.clone(),
+                    status: entry.status.clone(),
+                    structured_content: tool.structured,
+                    content: tool.content,
+                    subagent: tool.subagent,
+                };
+                self.events.emit(AgentEvent::ToolUpdated(update));
+            }
+            Update::ClearTool { item } => {
+                if let Some(entry) = self.idle_items.get_mut(&item) {
+                    entry.is_tool = false;
+                }
+            }
+            Update::Plan {
+                explanation,
+                entries,
+            } => {
+                self.events.emit(AgentEvent::PlanUpdated {
+                    turn,
+                    explanation,
+                    entries,
+                });
+            }
+            Update::Usage(_) | Update::Finished(_) => {}
+        }
+    }
+
+    fn idle_item(&mut self, raw: &str) -> Option<&mut Item> {
+        if self.idle_items.len() >= MAX_ITEMS && !self.idle_items.contains_key(raw) {
+            return None;
+        }
+        Some(self.idle_items.entry(raw.into()).or_insert_with(|| {
+            self.item_serial += 1;
+            Item {
+                id: ItemId(self.item_serial),
+                is_tool: false,
+                kind: None,
+                title: None,
+                status: None,
+            }
+        }))
     }
 
     fn item(&mut self, raw: &str) -> RuntimeResult<&mut Item> {
@@ -2147,6 +2244,7 @@ impl Worker {
                 }
                 self.previous_turns.push_back(external);
             }
+            self.last_completed_turn = Some(active.id);
             self.turn_model(finish.model.clone());
             if self.state() != SessionState::Closing {
                 self.set_state(SessionState::Ready);

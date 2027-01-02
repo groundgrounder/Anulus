@@ -5750,3 +5750,78 @@ for raw in sys.stdin:
     let exit = transport.shutdown(&Timeouts::default()).unwrap();
     assert!(exit.group_reaped);
 }
+
+#[test]
+fn acp_spontaneous_session_update_after_turn_finished_streams_on_last_turn() {
+    let (engine, peer) = mock(ACP);
+    let session = runtime([engine]).start(config(Adapter::Acp)).unwrap();
+    peer.init(Adapter::Acp, "session/new");
+    ready(&session);
+    let turn = started(&session, "run background build");
+    let prompt = peer.call("session/prompt");
+    peer.text("waiting for background task");
+    peer.acp_finish(&prompt, "end_turn", None);
+    let mut saw_finished = false;
+    while let Ok(event) = session.events().recv_timeout(WAIT) {
+        if matches!(
+            event,
+            AgentEvent::TurnFinished {
+                turn: actual,
+                status: TurnStatus::Completed,
+                ..
+            } if actual == turn
+        ) {
+            saw_finished = true;
+            break;
+        }
+    }
+    assert!(saw_finished);
+    assert_eq!(session.state(), SessionState::Ready);
+
+    // After TurnFinished, simulate spontaneous background task wakeup notifications while idle.
+    peer.update(
+        "acp-engine",
+        json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "bg-cmd-1",
+            "title": "cargo test",
+            "status": "completed",
+            "content": [{"type":"content","content":{"type":"text","text":"test result: ok"}}]
+        }),
+    );
+    peer.text("background task finished");
+
+    let mut saw_tool = false;
+    let mut saw_text = false;
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline && !(saw_tool && saw_text) {
+        match session
+            .events()
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        {
+            Ok(AgentEvent::ToolUpdated(update))
+                if update.turn == turn
+                    && update.title.as_deref() == Some("cargo test")
+                    && update.status.as_deref() == Some("completed") =>
+            {
+                saw_tool = true;
+            }
+            Ok(AgentEvent::TextDelta {
+                turn: actual, text, ..
+            }) if actual == turn && text.contains("background task finished") => {
+                saw_text = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_tool,
+        "spontaneous ACP tool update after TurnFinished must be emitted"
+    );
+    assert!(
+        saw_text,
+        "spontaneous ACP text delta after TurnFinished must be emitted"
+    );
+    peer.close_acp(&session);
+}
