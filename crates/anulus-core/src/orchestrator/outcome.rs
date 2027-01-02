@@ -122,7 +122,10 @@ impl State {
         {
             if job.read_only_snapshot.is_some() || job.role == Role::L2Handoff {
                 crate::ledger::validate_report_artifact(artifact).map_err(HostError::operation)?;
-                fs::read_to_string(report).map_err(HostError::operation)?;
+                let content = fs::read_to_string(report).map_err(HostError::operation)?;
+                if job.read_only_snapshot.is_some() && content.trim().is_empty() {
+                    return Err(HostError::invalid("outcome report file is empty"));
+                }
             } else {
                 add_report_header(report, &job, artifact, status)?;
             }

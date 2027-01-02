@@ -154,6 +154,8 @@ pub(super) struct ProtocolLaunch {
     pub home_mode: HomeMode,
     pub isolate_omp: bool,
     pub read_only_launcher: Option<PathBuf>,
+    landlock_writable_dirs: Vec<PathBuf>,
+    landlock_writable_files: Vec<PathBuf>,
     pub secret_token: Option<String>,
     error_filter: RuntimeOutputFilter,
     path_env: Option<OsString>,
@@ -194,18 +196,22 @@ impl ProtocolLaunch {
                 .collect(),
             auto_approve: true,
         };
-        let writable_roots = launch
+        let (writable_roots, landlock_writable_dirs, landlock_writable_files) = launch
             .job
             .filter(|job| job.role != Role::L2Handoff)
             .map(|job| {
                 let report = dispatch::result_path(job.role, &job.paths);
-                vec![
-                    report
-                        .parent()
-                        .expect("resolved report has a parent")
-                        .into(),
-                    job.paths.evidence.clone(),
-                ]
+                (
+                    vec![
+                        report
+                            .parent()
+                            .expect("resolved report has a parent")
+                            .into(),
+                        job.paths.evidence.clone(),
+                    ],
+                    vec![job.paths.evidence.clone()],
+                    vec![report.to_path_buf()],
+                )
             })
             .unwrap_or_default();
         let engine = &state.config.engines[engine_id];
@@ -233,6 +239,8 @@ impl ProtocolLaunch {
             permission_mode,
             clear_never_approval,
             writable_roots,
+            landlock_writable_dirs,
+            landlock_writable_files,
             launch.job.map(|job| job.id.clone()),
         )
     }
@@ -274,6 +282,8 @@ impl ProtocolLaunch {
             PermissionMode::Interactive,
             true,
             Vec::new(),
+            Vec::new(),
+            Vec::new(),
             None,
         )
     }
@@ -296,6 +306,8 @@ impl ProtocolLaunch {
         permission_mode: PermissionMode,
         clear_never_approval: bool,
         writable_roots: Vec<PathBuf>,
+        landlock_writable_dirs: Vec<PathBuf>,
+        landlock_writable_files: Vec<PathBuf>,
         job_temp_id: Option<String>,
     ) -> Result<Self> {
         let engine = &state.config.engines[engine_id];
@@ -407,6 +419,8 @@ impl ProtocolLaunch {
             .then(|| state.options.mcp_program.clone()),
             #[cfg(not(target_os = "linux"))]
             read_only_launcher: None,
+            landlock_writable_dirs,
+            landlock_writable_files,
             secret_token,
             error_filter,
             path_env: state.options.path_env.clone(),
@@ -504,15 +518,25 @@ impl ProtocolLaunch {
             arg.push(path);
             self.config.args.push(arg);
         }
+        let mut created_empty_files = Vec::new();
         if let Some(launcher) = &self.read_only_launcher {
-            let writable = self
-                .config
-                .writable_roots
+            let writable_dirs = self
+                .landlock_writable_dirs
                 .iter()
                 .map(PathBuf::as_path)
                 .collect::<Vec<_>>();
-            let mut argv =
-                crate::engines::read_only_arguments(&self.config.cwd, directory.path(), &writable)?;
+            let writable_files = self
+                .landlock_writable_files
+                .iter()
+                .map(PathBuf::as_path)
+                .collect::<Vec<_>>();
+            let (mut argv, precreated) = crate::engines::read_only_arguments(
+                &self.config.cwd,
+                directory.path(),
+                &writable_dirs,
+                &writable_files,
+            )?;
+            created_empty_files = precreated;
             argv.push(self.config.command.as_os_str().into());
             argv.append(&mut self.config.args);
             self.config.command = launcher.clone();
@@ -521,6 +545,7 @@ impl ProtocolLaunch {
         Ok(Some(SessionScratchGuard {
             directory: Some(directory),
             lock,
+            created_empty_files,
         }))
     }
 }
@@ -528,6 +553,7 @@ impl ProtocolLaunch {
 struct SessionScratchGuard {
     directory: Option<tempfile::TempDir>,
     lock: Option<File>,
+    created_empty_files: Vec<PathBuf>,
 }
 
 pub(super) fn prepare_isolated_home(
@@ -565,6 +591,11 @@ pub(super) fn prepare_isolated_home(
 
 impl Drop for SessionScratchGuard {
     fn drop(&mut self) {
+        for path in self.created_empty_files.drain(..) {
+            if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() == 0) {
+                let _ = fs::remove_file(&path);
+            }
+        }
         if let Some(directory) = self.directory.take() {
             let _ = directory.close();
         }
@@ -2951,6 +2982,7 @@ mod tests {
         let guard = SessionScratchGuard {
             directory: Some(directory),
             lock: Some(lock_file),
+            created_empty_files: Vec::new(),
         };
         assert!(path.exists());
         drop(guard);
@@ -3179,6 +3211,8 @@ mod tests {
             home_mode: HomeMode::Isolated,
             isolate_omp: false,
             read_only_launcher: None,
+            landlock_writable_dirs: Vec::new(),
+            landlock_writable_files: Vec::new(),
             secret_token: None,
             error_filter: RuntimeOutputFilter::default(),
             path_env: None,

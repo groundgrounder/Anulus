@@ -7,9 +7,11 @@ use std::process::{Command, ExitStatus};
 mod imp {
     use super::*;
     use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
     use std::os::unix::process::CommandExt;
+    use std::path::Component;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -135,18 +137,123 @@ mod imp {
         }
     }
 
+    fn open_parent_directory_nofollow(path: &Path) -> io::Result<(OwnedFd, CString)> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nofollow path must be absolute",
+            ));
+        }
+        let mut parts = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(part) => {
+                    let c_part = CString::new(part.as_bytes()).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL byte")
+                    })?;
+                    parts.push(c_part);
+                }
+                Component::CurDir | Component::ParentDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "nofollow path must not contain relative or traversal components",
+                    ));
+                }
+            }
+        }
+        let last = parts.pop().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "nofollow path must not be root",
+            )
+        })?;
+        // SAFETY: "/" is a valid static NUL-terminated path passed to open(2).
+        let root_fd = unsafe {
+            libc::open(
+                c"/".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if root_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: root_fd is a newly opened valid file descriptor.
+        let mut current = unsafe { OwnedFd::from_raw_fd(root_fd) };
+        for part in parts {
+            // SAFETY: current is a valid open directory FD and part is a NUL-terminated component.
+            let next_fd = unsafe {
+                libc::openat(
+                    current.as_raw_fd(),
+                    part.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if next_fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: next_fd is a newly opened valid file descriptor.
+            current = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        }
+        Ok((current, last))
+    }
+
     pub fn open_directory_nofollow(path: &Path) -> io::Result<File> {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
+        let (parent, last) = open_parent_directory_nofollow(path)?;
+        // SAFETY: parent is a valid open directory FD and last is a NUL-terminated component.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                last.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a newly opened valid file descriptor.
+        Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    pub fn open_regular_file_nofollow(path: &Path) -> io::Result<File> {
+        let (parent, last) = open_parent_directory_nofollow(path)?;
+        // SAFETY: parent is a valid open directory FD and last is a NUL-terminated component.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                last.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a newly opened valid file descriptor.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a regular file",
+            ));
+        }
+        Ok(file)
     }
 
     pub fn open_char_device_nofollow(path: &Path) -> io::Result<File> {
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
-            .open(path)?;
+        let (parent, last) = open_parent_directory_nofollow(path)?;
+        // SAFETY: parent is a valid open directory FD and last is a NUL-terminated component.
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                last.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fd is a newly opened valid file descriptor.
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         if !file.metadata()?.file_type().is_char_device() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -297,6 +404,13 @@ mod imp {
         ))
     }
 
+    pub fn open_regular_file_nofollow(_path: &Path) -> io::Result<File> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "regular file nofollow open requires Unix",
+        ))
+    }
+
     pub fn open_char_device_nofollow(_path: &Path) -> io::Result<File> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -327,7 +441,8 @@ mod imp {
 
 pub use imp::{
     TerminationSignalGuard, is_path_writable, open_char_device_nofollow, open_directory_nofollow,
-    open_regular_file_nonblocking, run_interactive_command_ignoring_sigint,
+    open_regular_file_nofollow, open_regular_file_nonblocking,
+    run_interactive_command_ignoring_sigint,
 };
 
 #[cfg(all(test, unix))]
@@ -348,5 +463,69 @@ mod tests {
         let next = TerminationSignalGuard::install().unwrap();
         assert!(!next.triggered());
         assert_eq!(next.signal(), None);
+    }
+
+    #[test]
+    fn step_by_step_nofollow_rejects_intermediate_and_leaf_symlinks() {
+        use std::os::unix::fs::symlink;
+        use std::path::PathBuf;
+
+        struct CleanDir(PathBuf);
+        impl Drop for CleanDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("anulus-nofollow-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let _clean = CleanDir(base.clone());
+        let root = base.canonicalize().unwrap();
+        let real_dir = root.join("real");
+        let nested_dir = real_dir.join("nested");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let real_file = nested_dir.join("report.md");
+        std::fs::write(&real_file, "ok").unwrap();
+
+        let dir_link = root.join("dir_link");
+        symlink(&real_dir, &dir_link).unwrap();
+        let file_link = nested_dir.join("file_link.md");
+        symlink(&real_file, &file_link).unwrap();
+
+        assert!(open_directory_nofollow(&nested_dir).is_ok());
+        assert!(open_regular_file_nofollow(&real_file).is_ok());
+
+        // Intermediate symlink component must be rejected (Linux returns ENOTDIR or ELOOP for O_DIRECTORY|O_NOFOLLOW).
+        let err_dir = open_directory_nofollow(&dir_link.join("nested")).unwrap_err();
+        assert!(
+            matches!(err_dir.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "unexpected errno for intermediate symlink dir: {err_dir}"
+        );
+        let err_file = open_regular_file_nofollow(&dir_link.join("nested/report.md")).unwrap_err();
+        assert!(
+            matches!(err_file.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)),
+            "unexpected errno for intermediate symlink file: {err_file}"
+        );
+
+        // Leaf symlink must be rejected.
+        let err_leaf_dir = open_directory_nofollow(&dir_link).unwrap_err();
+        assert!(
+            matches!(
+                err_leaf_dir.raw_os_error(),
+                Some(libc::ELOOP | libc::ENOTDIR)
+            ),
+            "unexpected errno for leaf symlink dir: {err_leaf_dir}"
+        );
+        let err_leaf_file = open_regular_file_nofollow(&file_link).unwrap_err();
+        assert_eq!(err_leaf_file.raw_os_error(), Some(libc::ELOOP));
+
+        // Directory passed to open_regular_file_nofollow must be rejected.
+        assert!(open_regular_file_nofollow(&nested_dir).is_err());
+        // Regular file passed to open_directory_nofollow must be rejected.
+        assert!(open_directory_nofollow(&real_file).is_err());
     }
 }

@@ -445,11 +445,12 @@ impl Fixture {
             "target/reports",
             "checkout",
             "target-repo",
-            "skills",
+            "skills/level2-core",
             "evidence",
         ] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
+        fs::write(root.join("skills/level2-core/SKILL.md"), "# skill\n").unwrap();
         for repo in [root.join("checkout"), root.join("target-repo")] {
             git(&repo, &["init", "-b", "main"]);
             fs::write(repo.join("result.txt"), "broken\n").unwrap();
@@ -1468,6 +1469,8 @@ fn handoff_uses_linked_worktree_and_cascades_on_unreceipted_exit() {
 #[test]
 fn isolated_acp_read_only_allows_the_reserved_report_but_denies_checkout_writes() {
     let fixture = Fixture::new();
+    let sibling = fixture.root().join("area/reports/SIBLING-PROTECTED.md");
+    fs::write(&sibling, "untouched sibling report\n").unwrap();
     let receipt = fixture.dispatch(
         "READ",
         json!({"profile":"general","access_mode":"read_only","auto_verify":false}),
@@ -1475,7 +1478,12 @@ fn isolated_acp_read_only_allows_the_reserved_report_but_denies_checkout_writes(
     let session = id(&receipt, "session_id");
     fixture.outcome("area", "READ", "delivered");
     assert!(fixture.has_text(&session, "WRITE_BLOCKED"));
+    assert!(fixture.has_text(&session, "SIBLING_REPORT_BLOCKED"));
     assert!(fixture.root().join("area/reports/READ-v1.md").exists());
+    assert_eq!(
+        fs::read_to_string(&sibling).unwrap(),
+        "untouched sibling report\n"
+    );
     assert!(!fixture.root().join("checkout/write-must-fail").exists());
 }
 
@@ -2357,5 +2365,112 @@ if proc.returncode != 0:
         "landlock /dev/tty write block failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&tty_check.stdout),
         String::from_utf8_lossy(&tty_check.stderr)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn landlock_single_report_file_allows_self_write_and_blocks_sibling_modify_unlink_and_symlink_parent()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let reports = root.join("reports");
+    let evidence = root.join("evidence");
+    fs::create_dir_all(&reports).unwrap();
+    fs::create_dir_all(&evidence).unwrap();
+
+    let own_report = reports.join("TASK-A-v1.md");
+    let sibling_report = reports.join("TASK-B-v1.md");
+    fs::write(&own_report, "").unwrap();
+    fs::write(&sibling_report, "sibling original content\n").unwrap();
+
+    // Intermediate symlink component in --file or directory argument must be rejected before exec.
+    let link_parent = root.join("reports-link");
+    std::os::unix::fs::symlink(&reports, &link_parent).unwrap();
+    for bad_args in [
+        vec![link_parent.join("TASK-A-v1.md")],
+        vec![PathBuf::from("--file"), link_parent.join("TASK-A-v1.md")],
+    ] {
+        let output = Command::new(BIN)
+            .arg("__exec-read-only")
+            .args(&bad_args)
+            .args(["--", "/bin/sh", "-c", "exit 0"])
+            .output()
+            .unwrap();
+        assert!(
+            !output.status.success(),
+            "expected __exec-read-only to reject intermediate symlink {bad_args:?}"
+        );
+    }
+
+    // Grant write/truncate ONLY to own_report (--file) and write access to evidence dir.
+    let output = Command::new(BIN)
+        .arg("__exec-read-only")
+        .arg(&evidence)
+        .arg("--file")
+        .arg(&own_report)
+        .args([
+            "--",
+            "python3",
+            "-c",
+            r##"
+import errno, os, pathlib, sys
+own, sibling, reports, evidence = (pathlib.Path(a) for a in sys.argv[1:5])
+
+# 1. Writing & truncating own pre-created report succeeds.
+own.write_text("# My report\nverified\n", encoding="utf-8")
+
+# 2. Modifying sibling report in the same reports/ directory MUST fail with EACCES.
+try:
+    sibling.write_text("tampered\n", encoding="utf-8")
+except PermissionError as exc:
+    assert exc.errno == errno.EACCES, f"expected EACCES on modify, got {exc.errno}"
+else:
+    sys.exit("modifying sibling report unexpectedly succeeded")
+
+# 3. Deleting sibling report in the same reports/ directory MUST fail with EACCES.
+try:
+    os.unlink(sibling)
+except PermissionError as exc:
+    assert exc.errno == errno.EACCES, f"expected EACCES on unlink, got {exc.errno}"
+else:
+    sys.exit("unlinking sibling report unexpectedly succeeded")
+
+# 4. Creating a new file in reports/ MUST fail with EACCES.
+try:
+    (reports / "rogue.md").write_text("rogue", encoding="utf-8")
+except PermissionError as exc:
+    assert exc.errno == errno.EACCES, f"expected EACCES on create, got {exc.errno}"
+else:
+    sys.exit("creating new file in reports/ unexpectedly succeeded")
+
+# 5. Writing inside evidence directory succeeds.
+(evidence / "log.txt").write_text("evidence ok", encoding="utf-8")
+"##,
+        ])
+        .arg(&own_report)
+        .arg(&sibling_report)
+        .arg(&reports)
+        .arg(&evidence)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "single-file Landlock test failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&own_report).unwrap(),
+        "# My report\nverified\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&sibling_report).unwrap(),
+        "sibling original content\n"
+    );
+    assert!(!reports.join("rogue.md").exists());
+    assert_eq!(
+        fs::read_to_string(evidence.join("log.txt")).unwrap(),
+        "evidence ok"
     );
 }

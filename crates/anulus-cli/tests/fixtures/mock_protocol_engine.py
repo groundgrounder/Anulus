@@ -140,8 +140,6 @@ def write_json_atomic(path, payload):
 def dump_credentials():
     if not CRED_DIR:
         return
-    cred_root = Path(CRED_DIR)
-    cred_root.mkdir(parents=True, exist_ok=True)
     sid = env["ANULUS_SESSION_ID"]
     keys = (
         "ANULUS_BUS_ADDR",
@@ -151,20 +149,32 @@ def dump_credentials():
         "ANULUS_SESSION_TOKEN",
     )
     cred = {k: env[k] for k in keys if k in env}
-    write_json_atomic(cred_root / f"{sid}.cred", cred)
-    write_json_atomic(cred_root / f"{sid}.env", env)
-    if MODE == "desktop":
-        write_json_atomic(
-            cred_root / f"{sid}.ready",
-            {
-                "pid": os.getpid(),
-                "proxy": os.environ.get("HTTP_PROXY"),
-                "fallback_bypass": "fallback-only.invalid" in os.environ.get("NO_PROXY", "").split(","),
-                "cwd": os.getcwd(),
-                "role": env.get("ANULUS_ROLE"),
-                "workspace": env.get("ANULUS_WORKSPACE"),
-            },
-        )
+    roots = [Path(CRED_DIR)]
+    if env.get("ANULUS_EVIDENCE_DIR"):
+        roots.append(Path(env["ANULUS_EVIDENCE_DIR"]))
+    last_err = None
+    for cred_root in roots:
+        try:
+            cred_root.mkdir(parents=True, exist_ok=True)
+            write_json_atomic(cred_root / f"{sid}.cred", cred)
+            write_json_atomic(cred_root / f"{sid}.env", env)
+            if MODE == "desktop":
+                write_json_atomic(
+                    cred_root / f"{sid}.ready",
+                    {
+                        "pid": os.getpid(),
+                        "proxy": os.environ.get("HTTP_PROXY"),
+                        "fallback_bypass": "fallback-only.invalid" in os.environ.get("NO_PROXY", "").split(","),
+                        "cwd": os.getcwd(),
+                        "role": env.get("ANULUS_ROLE"),
+                        "workspace": env.get("ANULUS_WORKSPACE"),
+                    },
+                )
+            return
+        except PermissionError as exc:
+            last_err = exc
+    if last_err is not None:
+        raise last_err
 
 
 def log_desktop_turn(entry):
@@ -520,6 +530,7 @@ def turn(text):
                 return
             elif role == "VERIFY" or env["ANULUS_ACCESS_MODE"] == "read_only":
                 assert "--readonly" in sys.argv
+                target = env["ANULUS_VERIFY_REPORT_PATH"] if role == "VERIFY" else env["ANULUS_REPORT_PATH"]
                 if sys.platform.startswith("linux"):
                     try:
                         Path("write-must-fail").write_text("unexpected", encoding="utf-8")
@@ -527,9 +538,24 @@ def turn(text):
                         say("WRITE_BLOCKED")
                     else:
                         raise AssertionError("read-only checkout was writable")
+                    sibling = Path(target).parent / "SIBLING-PROTECTED.md"
+                    if sibling.exists():
+                        import errno as _errno
+                        try:
+                            sibling.write_text("tampered", encoding="utf-8")
+                        except PermissionError as exc:
+                            assert exc.errno == _errno.EACCES, exc
+                        else:
+                            raise AssertionError("sibling report was modifiable")
+                        try:
+                            sibling.unlink()
+                        except PermissionError as exc:
+                            assert exc.errno == _errno.EACCES, exc
+                        else:
+                            raise AssertionError("sibling report was deletable")
+                        say("SIBLING_REPORT_BLOCKED")
                 else:
                     say("READONLY_ARG_ENFORCED")
-                target = env["ANULUS_VERIFY_REPORT_PATH"] if role == "VERIFY" else env["ANULUS_REPORT_PATH"]
                 report("passed" if role == "VERIFY" else "delivered", path=target)
             else:
                 if task in {"SINGLE", "HAND"}:
@@ -729,6 +755,7 @@ def handle(frame):
 
 
 buffer = b""
+cmd_seq = 0
 while True:
     if MODE == "scope" and active is not None and release is None and env["ANULUS_JOB_ID"]:
         request = Path(env["ANULUS_EVIDENCE_DIR"]) / "request-outcome"
@@ -750,10 +777,17 @@ while True:
                 report("delivered", path=env["ANULUS_REPORT_PATH"])
             finish()
     if MODE in {"interactive", "desktop"} and CRED_DIR and active is not None and env["ANULUS_JOB_ID"]:
-        control = Path(CRED_DIR) / f'{env["ANULUS_SESSION_ID"]}.command'
-        if control.exists():
-            text = control.read_text(encoding="utf-8")
-            control.unlink()
+        text = None
+        numbered = Path(CRED_DIR) / f'{env["ANULUS_SESSION_ID"]}.command.{cmd_seq}'
+        if numbered.exists():
+            text = numbered.read_text(encoding="utf-8")
+            cmd_seq += 1
+        else:
+            control = Path(CRED_DIR) / f'{env["ANULUS_SESSION_ID"]}.command'
+            if control.exists():
+                text = control.read_text(encoding="utf-8")
+                control.unlink()
+        if text is not None:
             if MODE == "interactive":
                 turn_interactive(text)
             else:

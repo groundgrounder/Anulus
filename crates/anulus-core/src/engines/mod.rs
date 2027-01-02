@@ -1,9 +1,14 @@
 //! Engine adapter identity, structured session prompts, and observability snapshots.
 
-use crate::{Role, Usage};
+use crate::{Role, Usage, paths::OPEN_NOFOLLOW_NONBLOCK};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::{collections::BTreeMap, fs, io, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,11 +115,13 @@ pub fn build_session_prompt(
 pub(crate) fn read_only_arguments(
     cwd: &Path,
     directory: &Path,
-    writable: &[&Path],
-) -> io::Result<Vec<std::ffi::OsString>> {
+    writable_dirs: &[&Path],
+    writable_files: &[&Path],
+) -> io::Result<(Vec<std::ffi::OsString>, Vec<PathBuf>)> {
     let cwd = cwd.canonicalize()?;
     let mut args = vec!["__exec-read-only".into()];
-    for path in std::iter::once(directory).chain(writable.iter().copied()) {
+    let mut created_empty_files = Vec::new();
+    for path in std::iter::once(directory).chain(writable_dirs.iter().copied()) {
         fs::create_dir_all(path)?;
         let path = path.canonicalize()?;
         if cwd.starts_with(&path) || path.starts_with(&cwd) {
@@ -125,8 +132,52 @@ pub(crate) fn read_only_arguments(
         }
         args.push(path.into_os_string());
     }
+    for file_path in writable_files {
+        let parent = file_path.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read-only writable file needs a parent directory",
+            )
+        })?;
+        let file_name = file_path.file_name().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read-only writable file needs a filename",
+            )
+        })?;
+        fs::create_dir_all(parent)?;
+        let canonical_parent = parent.canonicalize()?;
+        let target = canonical_parent.join(file_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .custom_flags(OPEN_NOFOLLOW_NONBLOCK)
+            .open(&target)
+        {
+            Ok(_) => created_empty_files.push(target.clone()),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&target)?;
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "read-only target report path must be a regular file",
+                    ));
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let canonical_file = target.canonicalize()?;
+        if cwd.starts_with(&canonical_file) || canonical_file.starts_with(&cwd) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "read-only job needs report, evidence and runtime paths outside its checkout",
+            ));
+        }
+        args.push("--file".into());
+        args.push(canonical_file.into_os_string());
+    }
     args.push("--".into());
-    Ok(args)
+    Ok((args, created_empty_files))
 }
 
 #[cfg(test)]
@@ -144,6 +195,7 @@ mod tests {
             &alias,
             &root.path().join("runtime"),
             &[&checkout.join("nested")],
+            &[],
         )
         .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
