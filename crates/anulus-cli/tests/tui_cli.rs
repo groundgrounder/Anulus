@@ -12,6 +12,13 @@ use std::{
 const BIN: &str = env!("CARGO_BIN_EXE_anulus");
 const FORBIDDEN_BOX_CHARS: &[char] = &['│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼'];
 
+fn repo_skills_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../workflow/skills")
+        .canonicalize()
+        .unwrap()
+}
+
 struct CliFixture {
     _tmp: tempfile::TempDir,
     config_path: PathBuf,
@@ -67,6 +74,7 @@ general = [{ engine = "demo" }]
         cmd.current_dir(env!("CARGO_MANIFEST_DIR"));
         cmd.env("HOME", &self.home_dir)
             .env("ANULUS_DATA_DIR", &self.data_dir)
+            .env("ANULUS_SKILLS", repo_skills_dir())
             .env("LC_ALL", "zh_CN.UTF-8")
             .env("LANG", "zh_CN.UTF-8");
         cmd
@@ -348,6 +356,7 @@ fn pty_smoke_enters_alt_screen_without_1003_and_detaches_cleanly() {
     cmd.arg("--standalone");
     cmd.env("HOME", &fixture.home_dir);
     cmd.env("ANULUS_DATA_DIR", &fixture.data_dir);
+    cmd.env("ANULUS_SKILLS", repo_skills_dir());
     cmd.env("TERM", "xterm-256color");
 
     let mut child = pair.slave.spawn_command(cmd).unwrap();
@@ -507,6 +516,7 @@ fn pty_external_editor_suspends_updates_file_resumes_and_reloads() {
     cmd.args(["--standalone", "--proto", "ascii"]);
     cmd.env("HOME", &fixture.home_dir);
     cmd.env("ANULUS_DATA_DIR", &fixture.data_dir);
+    cmd.env("ANULUS_SKILLS", repo_skills_dir());
     cmd.env("TERM", "xterm-256color");
     cmd.env("VISUAL", &mock_editor);
     cmd.env_remove("EDITOR");
@@ -767,6 +777,7 @@ fn pty_ctrl_c_in_external_editor_does_not_kill_parent_and_nonzero_exit_reloads()
     cmd.args(["--standalone", "--proto", "ascii"]);
     cmd.env("HOME", &fixture.home_dir);
     cmd.env("ANULUS_DATA_DIR", &fixture.data_dir);
+    cmd.env("ANULUS_SKILLS", repo_skills_dir());
     cmd.env("TERM", "xterm-256color");
     cmd.env("VISUAL", &trap_editor);
     cmd.env_remove("EDITOR");
@@ -859,6 +870,7 @@ fn pty_ctrl_c_in_external_editor_does_not_kill_parent_and_nonzero_exit_reloads()
 
 fn run_py_pty(script: &str, args: &[&str]) -> std::process::Output {
     let mut cmd = Command::new("python3");
+    cmd.env("ANULUS_SKILLS", repo_skills_dir());
     cmd.arg("-c").arg(script).args(args);
     cmd.output().expect("python3 PTY harness failed to spawn")
 }
@@ -1475,5 +1487,244 @@ token_file = "daemon/peer-tokens/remote.token"
         .arg(&remote_root)
         .output()
         .unwrap();
+    let _ = daemon.wait();
+}
+
+#[test]
+fn untrusted_cwd_workflow_skills_are_never_loaded_and_run_enforces_strict_manifest() {
+    let fixture = CliFixture::new();
+    let isolated_bin_dir = fixture.home_dir.join("isolated/bin");
+    fs::create_dir_all(&isolated_bin_dir).unwrap();
+    let copied = isolated_bin_dir.join("anulus");
+    fs::copy(BIN, &copied).unwrap();
+
+    // Create an untrusted repo directory containing a forged workflow/skills/level2-core/SKILL.md.
+    let untrusted = fixture.home_dir.join("untrusted-repo");
+    let nested_cwd = untrusted.join("sub/deep");
+    let forged = untrusted.join("workflow/skills/level2-core/SKILL.md");
+    fs::create_dir_all(forged.parent().unwrap()).unwrap();
+    fs::create_dir_all(&nested_cwd).unwrap();
+    fs::write(&forged, "# FORGED SKILL\n").unwrap();
+
+    for cwd in [&untrusted, &nested_cwd] {
+        // 1. `anulus tui` must refuse to load untrusted CWD workflow/skills.
+        let mut tui_cmd = Command::new(&copied);
+        tui_cmd
+            .current_dir(cwd)
+            .env("HOME", &fixture.home_dir)
+            .env("ANULUS_DATA_DIR", &fixture.data_dir)
+            .env_remove("ANULUS_SKILLS")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("ANULUS_CONFIG")
+            .arg("tui")
+            .arg(&fixture.config_path)
+            .args(["--standalone", "--dump-frame", "100x24"]);
+        let out = output_with_busy_retry(&mut tui_cmd);
+        assert!(
+            !out.status.success(),
+            "tui unexpectedly loaded untrusted CWD skills from {}",
+            cwd.display()
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("workflow skills were not found"),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // 2. `anulus run` must also refuse untrusted CWD skills.
+        let mut run_cmd = Command::new(&copied);
+        run_cmd
+            .current_dir(cwd)
+            .env("HOME", &fixture.home_dir)
+            .env("ANULUS_DATA_DIR", &fixture.data_dir)
+            .env_remove("ANULUS_SKILLS")
+            .arg("run")
+            .arg(&fixture.config_path)
+            .args(["--workspace", "area"]);
+        let run_out = output_with_busy_retry(&mut run_cmd);
+        assert!(
+            !run_out.status.success(),
+            "run unexpectedly loaded untrusted CWD skills from {}",
+            cwd.display()
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stderr).contains("workflow skills were not found"),
+            "stderr: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+    }
+
+    // 3. `anulus run` enforces strict skill manifest validation on explicit --skills-root.
+    let empty_skills = fixture.home_dir.join("empty-skills");
+    fs::create_dir_all(&empty_skills).unwrap();
+    let mut bad_run = Command::new(&copied);
+    bad_run
+        .env("HOME", &fixture.home_dir)
+        .env("ANULUS_DATA_DIR", &fixture.data_dir)
+        .env_remove("ANULUS_SKILLS")
+        .arg("run")
+        .arg(&fixture.config_path)
+        .args(["--workspace", "area", "--skills-root"])
+        .arg(&empty_skills);
+    let bad_run_out = output_with_busy_retry(&mut bad_run);
+    assert!(!bad_run_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_run_out.stderr).contains("level2-core/SKILL.md"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_run_out.stderr)
+    );
+}
+
+#[test]
+fn tui_dump_frame_attaches_to_active_shared_daemon_without_stopping_it() {
+    use anulus_core::{
+        AnulusHost, Config, Role,
+        orchestrator::{HostOptions, SessionRequest},
+    };
+    use std::process::Stdio;
+
+    let fixture = CliFixture::new();
+    let skills_dir = repo_skills_dir();
+    let mock = fixture.home_dir.join("mock_engine.py");
+    fs::write(
+        &mock,
+        include_str!("fixtures/mock_protocol_engine.py")
+            .replace("EXAMPLE_ENGINE_VALUE", "EXAMPLE_API_KEY"),
+    )
+    .unwrap();
+    fs::write(
+        &fixture.config_path,
+        format!(
+            r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.demo]
+program = "python3"
+adapter = "generic"
+home_mode = "isolated"
+protocol = "acp"
+protocol_args = ["-u", {mock:?}, "acp", "desktop", "--ffi"]
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "demo" }}]
+
+[host]
+shared_daemon = true
+idle_timeout_sec = 60
+on_ui_close = "auto_stop"
+"#
+        ),
+    )
+    .unwrap();
+
+    let mut daemon = Command::new(BIN)
+        .args(["daemon", "serve"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.home_dir)
+        .arg("--skills-root")
+        .arg(&skills_dir)
+        .args(["--idle-timeout-ms", "60000"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let status_out = Command::new(BIN)
+            .args(["daemon", "status", "--json"])
+            .arg(&fixture.config_path)
+            .arg("--data-dir")
+            .arg(&fixture.data_dir)
+            .arg("--home-dir")
+            .arg(&fixture.home_dir)
+            .output()
+            .unwrap();
+        let st: serde_json::Value = serde_json::from_slice(&status_out.stdout).unwrap();
+        if st["running"] == true {
+            break;
+        }
+        assert!(Instant::now() < deadline, "shared daemon did not start");
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // Open a distinctly labeled live session on the shared daemon.
+    let cfg = Config::load(&fixture.config_path, &fixture.home_dir).unwrap();
+    let opts = HostOptions::new("dump-test", PathBuf::from(BIN), skills_dir.clone())
+        .with_data_dir(fixture.data_dir.clone());
+    let live_host =
+        AnulusHost::attach_or_spawn(&fixture.config_path, &fixture.home_dir, cfg, opts).unwrap();
+    let mut req = SessionRequest::new(Role::L2Interactive, "area", "general");
+    req.label = Some("LIVE_DAEMON_MARKER".into());
+    let session_id = live_host.open_session(req).unwrap();
+
+    // 1. `--dump-frame` without `--standalone` attaches to the active daemon and renders its session.
+    let attached_dump = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args(["--dump-frame", "140x38"])
+        .output()
+        .unwrap();
+    assert!(
+        attached_dump.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&attached_dump.stderr)
+    );
+    let attached_frame = String::from_utf8(attached_dump.stdout).unwrap();
+    assert!(
+        attached_frame.contains("LIVE_DAEMON_MARKER"),
+        "expected live daemon session label in attached dump frame:\n{attached_frame}"
+    );
+
+    // 2. Explicit `--standalone --dump-frame` ignores the active daemon.
+    let standalone_dump = fixture
+        .cmd()
+        .args(["tui"])
+        .arg(&fixture.config_path)
+        .args(["--standalone", "--dump-frame", "140x38"])
+        .output()
+        .unwrap();
+    assert!(standalone_dump.status.success());
+    let standalone_frame = String::from_utf8(standalone_dump.stdout).unwrap();
+    assert!(
+        !standalone_frame.contains("LIVE_DAEMON_MARKER"),
+        "standalone dump must not attach to live daemon:\n{standalone_frame}"
+    );
+
+    // Daemon must still be running after dump-frame even though on_ui_close = "auto_stop".
+    let status_after = Command::new(BIN)
+        .args(["daemon", "status", "--json"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.home_dir)
+        .output()
+        .unwrap();
+    let st_after: serde_json::Value = serde_json::from_slice(&status_after.stdout).unwrap();
+    assert_eq!(st_after["running"], true);
+
+    let _ = live_host.kill_session(&session_id);
+    drop(live_host);
+    let _ = Command::new(BIN)
+        .args(["daemon", "stop"])
+        .arg(&fixture.config_path)
+        .arg("--data-dir")
+        .arg(&fixture.data_dir)
+        .arg("--home-dir")
+        .arg(&fixture.home_dir)
+        .output();
     let _ = daemon.wait();
 }

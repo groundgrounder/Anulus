@@ -23,10 +23,14 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
             break;
         }
         if line.len() as u64 > MAX_LINE {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MCP input frame too large",
-            ));
+            if !line.ends_with(b"\n") {
+                drain_until_newline(&mut input)?;
+            }
+            let response = error(Value::Null, -32600, "MCP input frame exceeds size limit");
+            serde_json::to_writer(&mut output, &response)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+            continue;
         }
         let response = match serde_json::from_slice::<Value>(&line) {
             Ok(request) => handle(&request),
@@ -39,6 +43,23 @@ pub fn serve(mut input: impl BufRead, mut output: impl Write) -> io::Result<()> 
         }
     }
     Ok(())
+}
+
+fn drain_until_newline(input: &mut impl BufRead) -> io::Result<()> {
+    loop {
+        let chunk = match input.fill_buf() {
+            Ok([]) => return Ok(()),
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if let Some(pos) = chunk.iter().position(|byte| *byte == b'\n') {
+            input.consume(pos + 1);
+            return Ok(());
+        }
+        let len = chunk.len();
+        input.consume(len);
+    }
 }
 
 fn handle(request: &Value) -> Option<Value> {
@@ -102,7 +123,7 @@ fn handle(request: &Value) -> Option<Value> {
                 .unwrap_or_else(|| json!({}));
             let address = bus_address().unwrap_or_default();
             let result = invoke(&address, Credentials::from_env(), tool, arguments)
-                .unwrap_or_else(|_| json!({"ok":false,"error_code":"ERR_BUS_UNAVAILABLE","message":"Anulus local bus is unavailable"}));
+                .unwrap_or_else(|err| bus_invoke_error(&err));
             json!({
                 "content":[{"type":"text","text":result.to_string()}],
                 "isError":result["ok"] != true
@@ -120,6 +141,74 @@ fn bus_address() -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+fn bus_invoke_error(err: &io::Error) -> Value {
+    match err.kind() {
+        io::ErrorKind::TimedOut => json!({
+            "ok": false,
+            "error_code": "ERR_BUS_TIMEOUT",
+            "message": "Anulus local bus request timed out",
+        }),
+        io::ErrorKind::InvalidData if err.to_string().contains("too large") => json!({
+            "ok": false,
+            "error_code": "ERR_BUS_FRAME_TOO_LARGE",
+            "message": "Anulus local bus frame exceeds size limit",
+        }),
+        _ => json!({
+            "ok": false,
+            "error_code": "ERR_BUS_UNAVAILABLE",
+            "message": "Anulus local bus is unavailable",
+        }),
+    }
+}
+
 fn error(id: Value, code: i32, message: &str) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn oversized_line_is_drained_and_server_handles_next_request() {
+        let mut input = vec![b'x'; MAX_LINE as usize + 64];
+        input.push(b'\n');
+        input.extend_from_slice(br#"{"jsonrpc":"2.0","id":7,"method":"ping","params":{}}"#);
+        input.push(b'\n');
+
+        let mut output = Vec::new();
+        serve(Cursor::new(input), &mut output).unwrap();
+
+        let frames: Vec<Value> = String::from_utf8(output)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        assert_eq!(frames[0]["error"]["code"], -32600);
+        assert_eq!(frames[1]["id"], 7);
+        assert_eq!(frames[1]["result"], json!({}));
+    }
+
+    #[test]
+    fn bus_invoke_error_distinguishes_timeout_oversized_frame_and_unreachable() {
+        let timeout = bus_invoke_error(&io::Error::new(
+            io::ErrorKind::TimedOut,
+            "bus frame timed out",
+        ));
+        assert_eq!(timeout["error_code"], "ERR_BUS_TIMEOUT");
+
+        let too_large = bus_invoke_error(&io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bus frame too large",
+        ));
+        assert_eq!(too_large["error_code"], "ERR_BUS_FRAME_TOO_LARGE");
+
+        let unavailable = bus_invoke_error(&io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        ));
+        assert_eq!(unavailable["error_code"], "ERR_BUS_UNAVAILABLE");
+    }
 }

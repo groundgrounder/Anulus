@@ -348,7 +348,7 @@ fn parse_positionals_and_options(
             let value = if valued.contains(&flag) {
                 args.next()
                     .and_then(|next| next.into_string().ok())
-                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .filter(|value| !value.is_empty())
                     .ok_or_else(|| format!("missing value for {flag}"))?
             } else if switches.contains(&flag) {
                 String::new()

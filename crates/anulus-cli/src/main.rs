@@ -73,7 +73,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 *target = Some(
                     args.next()
                         .and_then(|arg| arg.into_string().ok())
-                        .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                        .filter(|value| !value.is_empty())
                         .ok_or("missing stats option value")?,
                 );
             }
@@ -111,7 +111,7 @@ fn options(
         let value = if valued.contains(&flag) {
             args.next()
                 .and_then(|arg| arg.into_string().ok())
-                .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                .filter(|value| !value.is_empty())
                 .ok_or_else(|| format!("missing value for {flag}"))?
         } else if switches.contains(&flag) {
             String::new()
@@ -157,7 +157,7 @@ fn options_with_config(
             let value = if valued.contains(&flag) {
                 args.next()
                     .and_then(|next| next.into_string().ok())
-                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .filter(|value| !value.is_empty())
                     .ok_or_else(|| format!("missing value for {flag}"))?
             } else if switches.contains(&flag) {
                 String::new()
@@ -230,8 +230,6 @@ fn resolve_skills_root_checked(
             candidates.push(ancestor.join("workflow/skills"));
         }
     }
-    candidates.push(PathBuf::from("workflow/skills"));
-    candidates.push(PathBuf::from("../../workflow/skills"));
     #[cfg(target_os = "macos")]
     {
         if let Some(home) = env::var_os("HOME") {

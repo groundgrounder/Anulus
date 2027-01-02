@@ -86,8 +86,7 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
     let env_standalone = env::var("ANULUS_STANDALONE_HOST")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    let standalone =
-        standalone_flag || dump_frame.is_some() || env_standalone || !config.host.shared_daemon;
+    let standalone = standalone_flag || env_standalone || !config.host.shared_daemon;
 
     let exe = env::current_exe()?;
     let skills_root = if peer_id.is_some() {
@@ -128,6 +127,13 @@ pub(super) fn execute(args: impl Iterator<Item = OsString>) -> Result<(), Box<dy
         Arc::new(AnulusHost::attach_peer(peer, &config, Some(&data_dir))?)
     } else if standalone {
         Arc::new(AnulusHost::new(config, host_options)?)
+    } else if dump_frame.is_some() {
+        Arc::new(AnulusHost::attach_existing_or_standalone(
+            &config_path,
+            &home_dir,
+            config,
+            host_options,
+        )?)
     } else {
         Arc::new(AnulusHost::attach_or_spawn(
             &config_path,

@@ -69,12 +69,41 @@ fn read_locked_ledger(path: &Path) -> io::Result<String> {
 }
 
 // Dispatched mock agents execute test commands in the running protocol turn.
+// Use numbered read-only-safe files so Landlock-sandboxed children only need read access.
 fn engine_command(directory: &Path, session: &str, text: &str) {
-    let path = directory.join(format!("{session}.command"));
-    let temporary = path.with_extension("command.tmp");
-    assert!(!path.exists(), "previous mock command is still pending");
+    let mut seq = 0usize;
+    let path = loop {
+        let candidate = directory.join(format!("{session}.command.{seq}"));
+        if !candidate.exists() {
+            break candidate;
+        }
+        seq += 1;
+    };
+    let temporary = directory.join(format!("{session}.command.{seq}.tmp"));
     fs::write(&temporary, text).unwrap();
     fs::rename(temporary, path).unwrap();
+}
+
+fn find_session_artifact(root: &Path, primary: &Path, filename: &str) -> Option<PathBuf> {
+    let direct = primary.join(filename);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let mut stack = vec![root.join("evidence")];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().and_then(|n| n.to_str()) == Some(filename) {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 fn rpc(env: &BTreeMap<String, String>, requests: &[Value]) -> Vec<Value> {
@@ -248,14 +277,14 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn credentials(&self, session: &str) -> BTreeMap<String, String> {
-        let path = self
-            .root()
-            .join(format!("workspace/reports/{session}.cred"));
+        let filename = format!("{session}.cred");
+        let primary = self.root().join("workspace/reports");
         let mut credentials = None;
         wait(|| {
-            credentials = fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            credentials =
+                find_session_artifact(&self.root().join("workspace"), &primary, &filename)
+                    .and_then(|path| fs::read(&path).ok())
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok());
             credentials.is_some()
         });
         credentials.unwrap()
@@ -1589,11 +1618,12 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn credentials(&self, session: &str) -> BTreeMap<String, String> {
-        let path = self.root().join(format!("target/reports/{session}.cred"));
+        let filename = format!("{session}.cred");
+        let primary = self.root().join("target/reports");
         let mut credentials = None;
         wait(|| {
-            credentials = fs::read(&path)
-                .ok()
+            credentials = find_session_artifact(&self.root().join("target"), &primary, &filename)
+                .and_then(|path| fs::read(&path).ok())
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
             credentials.is_some()
         });
@@ -1601,11 +1631,12 @@ verify_cross = [{{engine = "engine-a"}}, {{engine = "engine-b"}}]
     }
 
     fn env_snapshot(&self, session: &str) -> BTreeMap<String, String> {
-        let path = self.root().join(format!("target/reports/{session}.env"));
+        let filename = format!("{session}.env");
+        let primary = self.root().join("target/reports");
         let mut snapshot = None;
         wait(|| {
-            snapshot = fs::read(&path)
-                .ok()
+            snapshot = find_session_artifact(&self.root().join("target"), &primary, &filename)
+                .and_then(|path| fs::read(&path).ok())
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok());
             snapshot.is_some()
         });
@@ -2956,4 +2987,139 @@ fn l2_handoff_lightweight_doc_direct_delivery_and_event_guardrails() {
     assert!(stats_output.status.success());
     let stats: Value = serde_json::from_slice(&stats_output.stdout).unwrap();
     assert_eq!(stats["overall"]["total_runs"], 1, "{stats}");
+}
+
+#[test]
+fn mcp_oversized_frame_returns_error_and_serves_subsequent_status() {
+    let fixture = Fixture::new(false);
+    let creds = fixture.credentials(&fixture.l2);
+
+    let mut child = Command::new(BIN)
+        .arg("mcp")
+        .env_clear()
+        .envs(&creds)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+
+    // Send a >1 MiB single line, immediately followed by a valid anulus_status call.
+    let mut huge = vec![b'a'; 1024 * 1024 + 4096];
+    huge.push(b'\n');
+    stdin.write_all(&huge).unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {"name": "anulus_status", "arguments": {}}
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "anulus mcp must stay alive after oversized line; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 2, "{responses:?}");
+    assert_eq!(responses[0]["error"]["code"], -32600, "{responses:?}");
+    assert_eq!(responses[1]["id"], 42, "{responses:?}");
+    assert_eq!(responses[1]["result"]["isError"], false, "{responses:?}");
+    let status: Value = serde_json::from_str(
+        responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["caller"]["session_id"], fixture.l2);
+}
+
+#[test]
+fn cli_valued_options_accept_double_dash_prefixed_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    for dir in ["root", "area", "data"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let config_path = root.join("config.toml");
+    fs::write(
+        &config_path,
+        r#"
+[level1]
+id = "root"
+path = "root"
+
+[[level2]]
+id = "area"
+path = "area"
+
+[engines.demo]
+program = "true"
+protocol = "acp"
+
+[profiles]
+general = [{ engine = "demo" }]
+
+[host.network]
+enabled = true
+listen = "127.0.0.1:42424"
+"#,
+    )
+    .unwrap();
+
+    // `anulus record` accepts `--`-prefixed summary values.
+    let record_out = Command::new(BIN)
+        .arg("record")
+        .arg(&config_path)
+        .args([
+            "--workspace",
+            "area",
+            "--task",
+            "DASH-01",
+            "--event",
+            "light_done",
+            "--summary",
+            "-- WIP note --",
+        ])
+        .env("HOME", &root)
+        .output()
+        .unwrap();
+    assert!(
+        record_out.status.success(),
+        "record stderr: {}",
+        String::from_utf8_lossy(&record_out.stderr)
+    );
+
+    // `anulus daemon pair` accepts `--`-prefixed label values.
+    let pair_out = Command::new(BIN)
+        .args(["daemon", "pair"])
+        .arg(&config_path)
+        .args(["--label", "-- WIP device --", "--json"])
+        .arg("--data-dir")
+        .arg(root.join("data"))
+        .arg("--home-dir")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        pair_out.status.success(),
+        "pair stderr: {}",
+        String::from_utf8_lossy(&pair_out.stderr)
+    );
+    let bundle: Value = serde_json::from_slice(&pair_out.stdout).unwrap();
+    assert_eq!(bundle["label"], "-- WIP device --");
 }

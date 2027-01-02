@@ -81,7 +81,7 @@ pub(super) fn execute(mut args: impl Iterator<Item = OsString>) -> Result<(), Bo
         None
     };
     let program = env::current_exe()?;
-    let skills = super::resolve_skills_root(&program, opts.remove("--skills-root"))?;
+    let skills = super::resolve_skills_root_strict(&program, opts.remove("--skills-root"))?;
     let signals = TerminationSignalGuard::install()?;
     let host = AnulusHost::new(
         config,

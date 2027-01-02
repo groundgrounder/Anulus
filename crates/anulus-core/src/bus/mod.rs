@@ -433,12 +433,18 @@ fn read_frame<T: serde::de::DeserializeOwned>(
             set_timeout_ignoring_closed(|value| stream.set_read_timeout(value), remaining)?;
             stream.read(&mut buffer)
         })?;
+        if count == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "bus closed connection before completing frame",
+            ));
+        }
         let delimiter = buffer[..count].iter().position(|byte| *byte == b'\n');
         let length = delimiter.map_or(count, |index| index + 1);
-        if count == 0 || (line.len() + length) as u64 > LIMIT {
+        if (line.len() + length) as u64 > LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid bus frame length",
+                "bus frame too large",
             ));
         }
         line.extend_from_slice(&buffer[..length]);
