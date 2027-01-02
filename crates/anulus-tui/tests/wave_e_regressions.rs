@@ -20,11 +20,14 @@ use anulus_core::{
 };
 use anulus_tui::{
     app::{
-        actions, input,
+        actions,
+        federation_state::RemotePeerPicker,
+        input,
+        input_rails::{SidebarItem, sidebar_items},
         overlays::{OverlayState, SettingsTab},
         settings_actions,
         state::{
-            AppState, DirtyConfirmKind, Focus, InspectorTab, NewSessionStep, PickerState,
+            AppState, DirtyConfirmKind, Focus, InspectorTab, LeftTab, NewSessionStep, PickerState,
             PreviewMode, TurnBlock,
         },
         sync::HostSync,
@@ -58,7 +61,7 @@ import json
 import os
 import sys
 
-session_id = "mock-wave-e-1"
+session_id = f"mock-wave-e-{os.getpid()}"
 cred_dir = sys.argv[1] if len(sys.argv) >= 2 else None
 
 def emit(obj):
@@ -80,6 +83,8 @@ for line in sys.stdin:
             },
         })
     elif method in ("session/new", "session/load"):
+        if method == "session/load" and msg.get("params", {}).get("sessionId"):
+            session_id = msg["params"]["sessionId"]
         if cred_dir:
             servers = msg.get("params", {}).get("mcpServers", [])
             env_map = {}
@@ -101,6 +106,8 @@ for line in sys.stdin:
     elif method == "session/prompt":
         prompt = msg.get("params", {}).get("prompt", [])
         text = "".join(item.get("text", "") for item in prompt if item.get("type") == "text")
+        if "FAIL_EXIT" in text:
+            sys.exit(2)
         emit({
             "method": "session/update",
             "params": {
@@ -1207,4 +1214,843 @@ fn kitty_unicode_placeholders_support_297_diacritics_and_clamp_overwide_columns(
             MAX_PLACEHOLDER_INDEX
         );
     }
+}
+
+fn dirty_alpha_notes(state: &mut AppState, ws_a: &Path, local_session_id: &str) -> Vec<String> {
+    state.dirty_confirm = None;
+    state.picker = None;
+    state.remote_peer_picker = None;
+    state.left_tab = LeftTab::Workspaces;
+    state.select_session(local_session_id.to_owned());
+    assert!(!state.inspector.is_remote());
+    assert_eq!(state.inspector.root.as_deref(), Some(ws_a));
+    let file_a = ws_a.join("notes.txt");
+    state.inspector.open_file_from_tree(file_a);
+    assert!(state.inspector.try_toggle_source_mode().is_ok());
+    let ed = state.inspector.editor.as_mut().unwrap();
+    ed.insert_char('Z');
+    let snapshot = ed.lines.clone();
+    assert!(state.inspector.editor_dirty());
+    snapshot
+}
+
+#[test]
+fn ui_dirty_guard_blocks_exited_retry_history_activation_and_cross_workspace_new() {
+    let fix = build_local_fixture("general", "tui-dirty-ui-local", false);
+    let sess_a = fix
+        .host
+        .open_session(SessionRequest::new(Role::L2Interactive, "alpha", "general"))
+        .unwrap();
+    let sess_b_exited = fix
+        .host
+        .open_session(SessionRequest::new(Role::L2Interactive, "beta", "general"))
+        .unwrap();
+    wait_until("initial sessions ready", Duration::from_secs(8), || {
+        fix.host
+            .session_protocol(&sess_a)
+            .is_some_and(|p| p.state == SessionState::Ready)
+            && fix
+                .host
+                .session_protocol(&sess_b_exited)
+                .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    // Force sess_b_exited to exit non-zero so it stays in overview as a retryable exited session.
+    fix.host
+        .submit_turn(&sess_b_exited, "FAIL_EXIT".into())
+        .unwrap();
+    wait_until("sess_b_exited exits", Duration::from_secs(8), || {
+        fix.host
+            .session_protocol(&sess_b_exited)
+            .is_some_and(|p| p.state == SessionState::Exited && p.exit.is_some())
+    });
+
+    // Create and dismiss a second exited session in `beta` so it lives purely in session history.
+    let hist_beta_id = fix
+        .host
+        .open_session(SessionRequest::new(Role::L2Interactive, "beta", "general"))
+        .unwrap();
+    wait_until("hist_beta_id ready", Duration::from_secs(8), || {
+        fix.host
+            .session_protocol(&hist_beta_id)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    fix.host
+        .submit_turn(&hist_beta_id, "FAIL_EXIT".into())
+        .unwrap();
+    wait_until("hist_beta_id exits", Duration::from_secs(8), || {
+        fix.host
+            .session_protocol(&hist_beta_id)
+            .is_some_and(|p| p.state == SessionState::Exited && p.exit.is_some())
+    });
+    fix.host.dismiss_exited_session(&hist_beta_id).unwrap();
+
+    let mut sync = HostSync::new(fix.host.clone(), None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        Some("alpha".into()),
+        None,
+    );
+    sync.bootstrap(&mut state);
+
+    // 1a. Sidebar Enter on cross-workspace exited session in `beta`.
+    let unsaved = dirty_alpha_notes(&mut state, &fix.ws_a, &sess_a);
+    let exited_idx = sidebar_items(&state)
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                SidebarItem::Session {
+                    session_id,
+                    exited: true,
+                    ..
+                } if session_id == &sess_b_exited
+            )
+        })
+        .expect("exited beta session must appear in sidebar");
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = exited_idx;
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some(sess_a.as_str()));
+    assert_eq!(state.focus, Focus::Sidebar);
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+    assert_eq!(state.inspector.root.as_deref(), Some(fix.ws_a.as_path()));
+    assert!(matches!(
+        state.dirty_confirm,
+        Some((DirtyConfirmKind::SwitchSession(ref id), _)) if id == &sess_b_exited
+    ));
+    assert!(
+        fix.host
+            .session_protocol(&sess_b_exited)
+            .is_some_and(|p| p.state == SessionState::Exited),
+        "first Enter must not resume exited session on host"
+    );
+
+    // Second Enter confirms: resumes on host and switches right-pane root to `beta`.
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        state.active_session_id.as_deref(),
+        Some(sess_b_exited.as_str())
+    );
+    assert_eq!(state.inspector.root.as_deref(), Some(fix.ws_b.as_path()));
+    assert!(!state.inspector.editor_dirty());
+    wait_until("resumed sess_b ready", Duration::from_secs(8), || {
+        fix.host
+            .session_protocol(&sess_b_exited)
+            .is_some_and(|p| p.state == SessionState::Ready && p.exit.is_none())
+    });
+
+    // 1b. Sidebar `r` on cross-workspace exited session in `beta`.
+    fix.host
+        .submit_turn(&sess_b_exited, "FAIL_EXIT".into())
+        .unwrap();
+    wait_until("sess_b exits second time", Duration::from_secs(8), || {
+        fix.host
+            .session_protocol(&sess_b_exited)
+            .is_some_and(|p| p.state == SessionState::Exited && p.exit.is_some())
+    });
+    sync.poll(&mut state);
+    let unsaved = dirty_alpha_notes(&mut state, &fix.ws_a, &sess_a);
+    let exited_idx = sidebar_items(&state)
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                SidebarItem::Session {
+                    session_id,
+                    exited: true,
+                    ..
+                } if session_id == &sess_b_exited
+            )
+        })
+        .unwrap();
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = exited_idx;
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some(sess_a.as_str()));
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+    assert!(
+        fix.host
+            .session_protocol(&sess_b_exited)
+            .is_some_and(|p| p.state == SessionState::Exited),
+        "first 'r' must not resume exited session on host"
+    );
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        state.active_session_id.as_deref(),
+        Some(sess_b_exited.as_str())
+    );
+    assert_eq!(state.inspector.root.as_deref(), Some(fix.ws_b.as_path()));
+    assert!(!state.inspector.editor_dirty());
+
+    // 2. Sidebar History tab Enter on cross-workspace interactive history entry.
+    let unsaved = dirty_alpha_notes(&mut state, &fix.ws_a, &sess_a);
+    state.selected_workspace = None;
+    state.left_tab = LeftTab::History;
+    sync.refresh_history(&mut state);
+    let hist_idx = sidebar_items(&state)
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                SidebarItem::History { entry } if entry.session_id == hist_beta_id
+            )
+        })
+        .expect("seeded beta history entry must appear in History tab");
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = hist_idx;
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some(sess_a.as_str()));
+    assert_eq!(state.left_tab, LeftTab::History);
+    assert_eq!(state.focus, Focus::Sidebar);
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+    assert!(
+        fix.host.session_protocol(&hist_beta_id).is_none(),
+        "first History Enter must not resume session on host"
+    );
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        state.active_session_id.as_deref(),
+        Some(hist_beta_id.as_str())
+    );
+    assert_eq!(state.left_tab, LeftTab::Workspaces);
+    assert_eq!(state.focus, Focus::Composer);
+    assert_eq!(state.inspector.root.as_deref(), Some(fix.ws_b.as_path()));
+    assert!(!state.inspector.editor_dirty());
+    assert!(fix.host.session_protocol(&hist_beta_id).is_some());
+
+    // 3. Cross-workspace `/new` driven via Composer slash keystrokes + picker Enter.
+    let unsaved = dirty_alpha_notes(&mut state, &fix.ws_a, &sess_a);
+    let sessions_before = fix.host.overview_status().unwrap().sessions.len();
+    state.focus = Focus::Composer;
+    state.composer.clear();
+    for ch in ['/', 'n', 'e', 'w'] {
+        assert!(input::handle_key(
+            &mut sync,
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        ));
+    }
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    let beta_picker_idx = match &state.picker {
+        Some(PickerState::NewSession { workspaces, .. }) => workspaces
+            .iter()
+            .position(|(id, _)| id == "beta")
+            .expect("beta must be listed in /new picker"),
+        other => panic!("expected NewSession picker, got {other:?}"),
+    };
+    if let Some(PickerState::NewSession { selected, .. }) = &mut state.picker {
+        *selected = beta_picker_idx;
+    }
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        fix.host.overview_status().unwrap().sessions.len(),
+        sessions_before,
+        "first /new Enter on cross-workspace must not create a session on host"
+    );
+    assert!(
+        state.picker.is_some(),
+        "picker must stay open for 2nd Enter"
+    );
+    assert_eq!(state.active_session_id.as_deref(), Some(sess_a.as_str()));
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+    assert!(matches!(
+        state.dirty_confirm,
+        Some((
+            DirtyConfirmKind::CreateSession {
+                ref workspace_id,
+                peer_id: None
+            },
+            _
+        )) if workspace_id == "beta"
+    ));
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert!(state.picker.is_none());
+    assert_eq!(
+        fix.host.overview_status().unwrap().sessions.len(),
+        sessions_before + 1
+    );
+    let created_beta = state.active_session_id.clone().unwrap();
+    assert_ne!(created_beta, sess_a);
+    assert_eq!(state.inspector.root.as_deref(), Some(fix.ws_b.as_path()));
+    assert!(!state.inspector.editor_dirty());
+
+    // 4. Async HostSync mode: 2nd confirming `/new` completes right-pane switch once worker delivers overview.
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wake_cb = {
+        let wakes = wakes.clone();
+        Arc::new(move || {
+            wakes.fetch_add(1, Ordering::Relaxed);
+        }) as Arc<dyn Fn() + Send + Sync>
+    };
+    let mut async_sync = HostSync::new(fix.host.clone(), Some(wake_cb));
+    assert!(async_sync.is_async());
+    let mut async_state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        Some("alpha".into()),
+        None,
+    );
+    async_sync.bootstrap(&mut async_state);
+    wait_until("async overview hydrated", Duration::from_secs(5), || {
+        async_sync.poll(&mut async_state);
+        async_state
+            .overview
+            .sessions
+            .iter()
+            .any(|s| s.session_id == sess_a)
+    });
+    let unsaved = dirty_alpha_notes(&mut async_state, &fix.ws_a, &sess_a);
+    let sessions_before_async = fix.host.overview_status().unwrap().sessions.len();
+    async_state.focus = Focus::Composer;
+    async_state.composer.clear();
+    for ch in ['/', 'n', 'e', 'w'] {
+        input::handle_key(
+            &mut async_sync,
+            &mut async_state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    input::handle_key(
+        &mut async_sync,
+        &mut async_state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    let beta_idx = match &async_state.picker {
+        Some(PickerState::NewSession { workspaces, .. }) => {
+            workspaces.iter().position(|(id, _)| id == "beta").unwrap()
+        }
+        other => panic!("expected NewSession picker, got {other:?}"),
+    };
+    if let Some(PickerState::NewSession { selected, .. }) = &mut async_state.picker {
+        *selected = beta_idx;
+    }
+    input::handle_key(
+        &mut async_sync,
+        &mut async_state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_eq!(
+        fix.host.overview_status().unwrap().sessions.len(),
+        sessions_before_async
+    );
+    assert_eq!(
+        async_state.inspector.editor.as_ref().unwrap().lines,
+        unsaved
+    );
+
+    // Second Enter confirms; async worker subsequently syncs the new session into overview and switches root.
+    input::handle_key(
+        &mut async_sync,
+        &mut async_state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    assert_eq!(
+        fix.host.overview_status().unwrap().sessions.len(),
+        sessions_before_async + 1
+    );
+    wait_until(
+        "async confirmed new session switches inspector root to beta",
+        Duration::from_secs(5),
+        || {
+            async_sync.poll(&mut async_state);
+            async_state.inspector.root.as_deref() == Some(fix.ws_b.as_path())
+                && !async_state.inspector.editor_dirty()
+                && async_state.active_session_id.as_deref() != Some(sess_a.as_str())
+        },
+    );
+}
+
+#[test]
+fn ui_dirty_guard_blocks_remote_exited_retry_remote_only_new_and_peer_picker() {
+    // Build remote peer daemon `host_b` with shared `alpha` + remote-only `remote_lab`.
+    let remote_tmp = tempfile::tempdir().unwrap();
+    let remote_root = remote_tmp.path().canonicalize().unwrap();
+    let r_home = remote_root.join("home");
+    let r_data = remote_root.join("data");
+    let r_l1 = remote_root.join("l1");
+    let r_alpha = remote_root.join("alpha");
+    let r_lab = remote_root.join("remote-lab");
+    let r_skills = remote_root.join("skills");
+    for d in [&r_home, &r_data, &r_l1, &r_alpha, &r_lab, &r_skills] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(r_lab.join("remote.txt"), "remote lab\n").unwrap();
+    let r_mock = write_mock_acp(&remote_root);
+    let r_cfg_path = remote_root.join("config.toml");
+    let r_toml = format!(
+        r#"[host]
+id = "host_b"
+shared_daemon = true
+idle_timeout_sec = 60
+on_ui_close = "detach"
+
+[host.network]
+enabled = true
+listen = "127.0.0.1:0"
+
+[level1]
+id = "hub"
+path = "{l1}"
+
+[[level2]]
+id = "alpha"
+path = "{alpha}"
+
+[[level2]]
+id = "remote_lab"
+path = "{lab}"
+
+[engines.mock]
+protocol = "acp"
+program = "python3"
+protocol_args = ["-u", "{mock}"]
+home_mode = "native"
+enforce_landlock = false
+
+[profiles]
+general = [{{ engine = "mock" }}]
+"#,
+        l1 = r_l1.display(),
+        alpha = r_alpha.display(),
+        lab = r_lab.display(),
+        mock = r_mock.display(),
+    );
+    fs::write(&r_cfg_path, r_toml).unwrap();
+
+    let stop_b = Arc::new(AtomicBool::new(false));
+    let stop_b_thread = stop_b.clone();
+    let cfg_b_thread = r_cfg_path.clone();
+    let home_b_thread = r_home.clone();
+    let data_b_thread = r_data.clone();
+    let skills_b_thread = r_skills.clone();
+    let daemon_b: JoinHandle<()> = thread::spawn(move || {
+        let config = Config::load(&cfg_b_thread, &home_b_thread).unwrap();
+        let options = HostOptions::new("host_b", PathBuf::from("/usr/bin/true"), skills_b_thread)
+            .with_data_dir(data_b_thread);
+        let _ = serve_daemon(
+            DaemonServeOptions {
+                config_path: cfg_b_thread,
+                home_dir: home_b_thread,
+                config,
+                options,
+                idle_timeout: Duration::from_secs(60),
+            },
+            || stop_b_thread.load(Ordering::Acquire),
+        );
+    });
+
+    let status_b = {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(st) = query_status(&r_cfg_path, &r_data)
+                && st.tls_listen_addr.is_some()
+            {
+                break st;
+            }
+            assert!(Instant::now() < deadline, "host_b TLS daemon did not start");
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let listen_b = status_b.tls_listen_addr.unwrap();
+    let cert_b = status_b.tls_cert_sha256.unwrap();
+    let cfg_b = Config::load(&r_cfg_path, &r_home).unwrap();
+    let bundle_b = pair_client(&r_cfg_path, &cfg_b, &r_data, "host_b", "host_a").unwrap();
+
+    // Open an exited remote session on `host_b` before connecting `host_a`.
+    let b_client = AnulusHost::attach_existing_or_standalone(
+        &r_cfg_path,
+        &r_home,
+        cfg_b,
+        HostOptions::new("host_b", PathBuf::from("/usr/bin/true"), r_skills.clone())
+            .with_data_dir(r_data.clone()),
+    )
+    .unwrap();
+    let raw_b_exited = b_client
+        .open_session(SessionRequest::new(
+            Role::L2Interactive,
+            "remote_lab",
+            "general",
+        ))
+        .unwrap();
+    wait_until("remote_lab session ready", Duration::from_secs(8), || {
+        b_client
+            .session_protocol(&raw_b_exited)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+    b_client
+        .submit_turn(&raw_b_exited, "FAIL_EXIT".into())
+        .unwrap();
+    wait_until("remote_lab session exited", Duration::from_secs(8), || {
+        b_client
+            .session_protocol(&raw_b_exited)
+            .is_some_and(|p| p.state == SessionState::Exited && p.exit.is_some())
+    });
+
+    // Build local `host_a` paired with `host_b`.
+    let local = build_local_fixture("general", "host_a", false);
+    drop(local.host);
+    let token_path = local.data.join("daemon/peer-tokens/host_b.token");
+    fs::create_dir_all(token_path.parent().unwrap()).unwrap();
+    fs::write(&token_path, &bundle_b.token).unwrap();
+    let mut local_cfg = Config::load(&local.config_path, &local.home).unwrap();
+    local_cfg.peers.insert(
+        "host_b".into(),
+        anulus_core::PeerConfig {
+            transport: anulus_core::PeerTransport::Tls,
+            ssh_target: None,
+            ssh_args: Vec::new(),
+            remote_anulus: None,
+            remote_config: None,
+            remote_data_dir: None,
+            address: Some(listen_b),
+            cert_sha256: Some(cert_b),
+            token_env: None,
+            token_file: Some(token_path.to_string_lossy().into_owned()),
+        },
+    );
+    let host_a = Arc::new(
+        AnulusHost::new(
+            local_cfg,
+            HostOptions::new(
+                "host_a",
+                PathBuf::from("/usr/bin/true"),
+                local.skills.clone(),
+            )
+            .with_data_dir(local.data.clone()),
+        )
+        .unwrap(),
+    );
+    let local_a = host_a
+        .open_session(SessionRequest::new(Role::L2Interactive, "alpha", "general"))
+        .unwrap();
+    wait_until("local_a ready", Duration::from_secs(8), || {
+        host_a
+            .session_protocol(&local_a)
+            .is_some_and(|p| p.state == SessionState::Ready)
+    });
+
+    let mut sync = HostSync::new(host_a.clone(), None);
+    let mut state = AppState::new(
+        TuiLanguage::En,
+        catppuccin_mocha(),
+        TuiGraphicsProtocol::Ascii,
+        false,
+        Some("alpha".into()),
+        None,
+    );
+    sync.bootstrap(&mut state);
+
+    let remote_exited_sid = format!("peer:host_b:{raw_b_exited}");
+    wait_until(
+        "host_a federation converges",
+        Duration::from_secs(10),
+        || {
+            sync.poll(&mut state);
+            state
+                .federation
+                .peers
+                .iter()
+                .any(|p| p.peer_id == "host_b" && p.online)
+                && state
+                    .overview
+                    .sessions
+                    .iter()
+                    .any(|s| s.session_id == remote_exited_sid && s.protocol.exit.is_some())
+                && state
+                    .federation
+                    .remote_only_peer(Role::L2Interactive, "remote_lab")
+                    == Some("host_b")
+        },
+    );
+
+    // 1. Sidebar `r` on remote exited session `@host_b`.
+    let unsaved = dirty_alpha_notes(&mut state, &local.ws_a, &local_a);
+    let remote_exited_idx = sidebar_items(&state)
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                SidebarItem::Session {
+                    session_id,
+                    exited: true,
+                    ..
+                } if session_id == &remote_exited_sid
+            )
+        })
+        .expect("remote exited session must appear in sidebar");
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = remote_exited_idx;
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    ));
+    assert_eq!(state.active_session_id.as_deref(), Some(local_a.as_str()));
+    assert!(!state.inspector.is_remote());
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+    assert!(
+        b_client
+            .session_protocol(&raw_b_exited)
+            .is_some_and(|p| p.state == SessionState::Exited),
+        "first 'r' on remote exited session must not resume on peer"
+    );
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        state.active_session_id.as_deref(),
+        Some(remote_exited_sid.as_str())
+    );
+    assert!(state.inspector.is_remote());
+    assert_eq!(
+        state.inspector.remote_session_id.as_deref(),
+        Some(remote_exited_sid.as_str())
+    );
+    assert!(!state.inspector.editor_dirty());
+
+    // 2. Sidebar `n` on remote-only workspace `remote_lab`.
+    let unsaved = dirty_alpha_notes(&mut state, &local.ws_a, &local_a);
+    let remote_before = b_client.overview_status().unwrap().sessions.len();
+    let lab_ws_idx = sidebar_items(&state)
+        .iter()
+        .position(|item| matches!(item, SidebarItem::Workspace { id } if id == "remote_lab"))
+        .expect("remote_lab workspace must appear in sidebar");
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = lab_ws_idx;
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before,
+        "first 'n' on remote-only workspace must not spawn session on peer"
+    );
+    assert!(!state.inspector.is_remote());
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+    assert!(matches!(
+        state.dirty_confirm,
+        Some((
+            DirtyConfirmKind::CreateSession {
+                ref workspace_id,
+                peer_id: Some(ref p)
+            },
+            _
+        )) if workspace_id == "remote_lab" && p == "host_b"
+    ));
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before + 1
+    );
+    let new_lab_sid = state.active_session_id.clone().unwrap();
+    assert!(new_lab_sid.starts_with("peer:host_b:"));
+    assert!(state.inspector.is_remote());
+    assert_eq!(
+        state.inspector.remote_session_id.as_deref(),
+        Some(new_lab_sid.as_str())
+    );
+    assert!(!state.inspector.editor_dirty());
+
+    // 3. `/new` picker selecting remote-only workspace `remote_lab`.
+    let unsaved = dirty_alpha_notes(&mut state, &local.ws_a, &local_a);
+    let remote_before = b_client.overview_status().unwrap().sessions.len();
+    state.focus = Focus::Composer;
+    state.composer.clear();
+    for ch in ['/', 'n', 'e', 'w'] {
+        input::handle_key(
+            &mut sync,
+            &mut state,
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+        );
+    }
+    input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    );
+    let lab_picker_idx = match &state.picker {
+        Some(PickerState::NewSession { workspaces, .. }) => workspaces
+            .iter()
+            .position(|(id, _)| id == "remote_lab")
+            .expect("remote_lab must appear in /new picker"),
+        other => panic!("expected NewSession picker, got {other:?}"),
+    };
+    if let Some(PickerState::NewSession { selected, .. }) = &mut state.picker {
+        *selected = lab_picker_idx;
+    }
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before,
+        "first /new Enter on remote-only workspace must not spawn session on peer"
+    );
+    assert!(state.picker.is_some());
+    assert!(!state.inspector.is_remote());
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert!(state.picker.is_none());
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before + 1
+    );
+    assert!(state.inspector.is_remote());
+    assert!(!state.inspector.editor_dirty());
+
+    // 4. Remote peer picker (both single-peer Shift+N and multi-peer RemotePeerPicker Enter) on shared `alpha`.
+    let unsaved = dirty_alpha_notes(&mut state, &local.ws_a, &local_a);
+    let remote_before = b_client.overview_status().unwrap().sessions.len();
+    let alpha_ws_idx = sidebar_items(&state)
+        .iter()
+        .position(|item| matches!(item, SidebarItem::Workspace { id } if id == "alpha"))
+        .unwrap();
+    state.focus = Focus::Sidebar;
+    state.sidebar_selected = alpha_ws_idx;
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+    ));
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before
+    );
+    assert!(!state.inspector.is_remote());
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Char('N'), KeyModifiers::SHIFT),
+    ));
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before + 1
+    );
+    assert!(state.inspector.is_remote());
+    assert!(!state.inspector.editor_dirty());
+
+    // Multi-peer RemotePeerPicker Enter confirmation flow.
+    let unsaved = dirty_alpha_notes(&mut state, &local.ws_a, &local_a);
+    let remote_before = b_client.overview_status().unwrap().sessions.len();
+    state.remote_peer_picker = Some(RemotePeerPicker {
+        workspace_id: "alpha".into(),
+        peers: vec!["host_b".into(), "host_c".into()],
+        selected: 0,
+    });
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert!(
+        state.remote_peer_picker.is_some(),
+        "remote peer picker must remain open until 2nd confirming Enter"
+    );
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before
+    );
+    assert!(!state.inspector.is_remote());
+    assert!(state.inspector.editor_dirty());
+    assert_eq!(state.inspector.editor.as_ref().unwrap().lines, unsaved);
+
+    assert!(input::handle_key(
+        &mut sync,
+        &mut state,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+    ));
+    assert!(state.remote_peer_picker.is_none());
+    assert_eq!(
+        b_client.overview_status().unwrap().sessions.len(),
+        remote_before + 1
+    );
+    assert!(state.inspector.is_remote());
+    assert!(!state.inspector.editor_dirty());
+
+    drop(sync);
+    drop(host_a);
+    drop(b_client);
+    stop_b.store(true, Ordering::Release);
+    let _ = stop_daemon(&r_cfg_path, &r_data, Duration::from_secs(5));
+    let _ = daemon_b.join();
 }
